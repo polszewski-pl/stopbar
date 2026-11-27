@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+`src/kernel.ts` and `package.json` are unchanged; no new dependency. `PreToolUse` still starts no git process.
+
+- **Claude Code hooks fail closed.** `init --hooks claude|claude-project` and `upgrade --hooks ...` write
+  `"onFailure": "block"` on the Stopbar PreToolUse, PostToolUse and PostToolUseFailure hooks (Claude Code command hook
+  schema, checked in 2.1.326): a hook that cannot start, times out, exits with a code other than 0 and 2 or prints
+  invalid JSON counts as exit 2. Claude Code ignores the field on Stop, so the Stop hook does not carry it. Other entries
+  of the settings file stay as they are. `claude-hooks.example.json` carries the field too.
+- **`stopbar doctor`**: `[WARN] hook onFailure` (a `[FAIL]` result with `--strict`) for a Stopbar hook without
+  `"onFailure": "block"`, with the fix `stopbar upgrade --hooks claude|claude-project`; `[FAIL] hooks disabled` for
+  `disableAllHooks: true` in `.claude/settings.json` or `.claude/settings.local.json`.
+- **`stopbar doctor` canary.** The installed hook command (the script of the Claude Code PreToolUse hook; without one,
+  the pinned runtime, else the package) runs as a separate process on a scratch repository in the temp dir (removed
+  afterwards) with an unverified change: `git commit` and the removal of `.git/hooks/pre-commit` must get `BLOCK`
+  (exit 2). Exit 0 is reported as a silent ALLOW, any other answer as a crash.
+- **Redacted secret trigger in `events.jsonl`.** A `READ_SECRET` entry carries `taintTrigger` (`pattern` from
+  `config.json` or `env:*`, `target`, `tool`, `via` file/command/env, the input `field`). The target, also in the
+  `secret` field read by `status` and `attest`, is redacted: a path in the repository relative to it, any other path or
+  URL by its last segment (`…/id_rsa`), token shapes (`sk-…`, `ghp_…`, `AKIA…`, JWT), `=values` and long runs of letters
+  and digits as `[REDACTED]`, at most 120 characters. Entries of earlier versions are read as before.
+
 ## [1.2.3] (2026-11-28)
 
 The kernel and dependencies are unchanged.

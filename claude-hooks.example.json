@@ -3,19 +3,19 @@
     "PreToolUse": [
       {
         "matcher": "*",
-        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 30}]
+        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 30, "onFailure": "block"}]
       }
     ],
     "PostToolUse": [
       {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
-        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 60}]
+        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 60, "onFailure": "block"}]
       }
     ],
     "PostToolUseFailure": [
       {
         "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
-        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 60}]
+        "hooks": [{"type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/.git/stopbar/runtime/bin/stopbar.mjs\" hook", "timeout": 60, "onFailure": "block"}]
       }
     ],
     "Stop": [

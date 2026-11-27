@@ -1,14 +1,15 @@
 // `stopbar doctor`: environment, configuration, state, hooks, and a dry run of the real hook pipeline on a scratch repo.
-import {execFileSync} from 'node:child_process'
+import {execFileSync, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
 import {isAbsolute, join, relative} from 'node:path'
 import {hasChain} from './classify.ts'
 import {fresh, HOOK_MATCHERS} from './commands.ts'
 import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
-import {gitHooksDir, portableHookHint} from './integrations.ts'
+import {CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, portableHookHint} from './integrations.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
 import {type EventEntry, paths, readConfig, readEvents, readState, VERSION, writeConfig, writeState} from './store.ts'
@@ -25,9 +26,25 @@ function hooksIn(file: string): Obj | null {
   try { const j: unknown = JSON.parse(readFileSync(file, 'utf8')); return isObj(j) && isObj(j.hooks) ? j.hooks : {} } catch { return {__invalid: []} }
 }
 
+const CLAUDE_SETTINGS = ['settings.json', 'settings.local.json'] as const
+const claudeTarget = (f: string) => (f.endsWith('settings.local.json') ? 'claude' : 'claude-project')
+const shortName = (f: string) => f.replace(/\\/g, '/').split('/').slice(-2).join('/')
+
+/** `disableAllHooks: true` in a project settings file: Claude Code then runs no hook at all, Stopbar's included. */
+function checkHooksDisabled(root: string, add: (s: Check['status'], n: string, d: string) => void) {
+  for (const n of CLAUDE_SETTINGS) {
+    const j = readJsonOrInvalid(join(root, '.claude', n))
+    if (isObj(j) && j.disableAllHooks === true) {
+      add('FAIL', 'hooks disabled', `${shortName(join(root, '.claude', n))} sets disableAllHooks: true: Claude Code runs no hook, so no tool call, commit or Stop is gated by Stopbar. A human removes the key (or sets it to false)`)
+    }
+  }
+}
+
 function checkHooks(root: string, add: (s: Check['status'], n: string, d: string) => void) {
-  const files = ['settings.json', 'settings.local.json'].map((n) => join(root, '.claude', n))
+  const files = CLAUDE_SETTINGS.map((n) => join(root, '.claude', n))
   const merged: Record<string, {matcher?: string; command: string; file: string}[]> = {}
+  // per file: the fail-closed events whose Stopbar hook has no "onFailure": "block" (a crash or timeout lets the action run)
+  const open = new Map<string, Set<string>>()
   for (const f of files) {
     const h = hooksIn(f)
     if (!h) continue
@@ -38,10 +55,19 @@ function checkHooks(root: string, add: (s: Check['status'], n: string, d: string
         for (const x of Array.isArray(e.hooks) ? e.hooks : []) {
           if (isObj(x) && typeof x.command === 'string' && /stopbar(\.mjs)?"?\s+hook\b/.test(x.command)) {
             (merged[ev] ??= []).push({matcher: typeof e.matcher === 'string' ? e.matcher : undefined, command: x.command, file: f})
+            if ((CLAUDE_FAIL_CLOSED_EVENTS as readonly string[]).includes(ev) && x.onFailure !== 'block') {
+              open.set(f, (open.get(f) ?? new Set<string>()).add(ev))
+            }
           }
         }
       }
     }
+  }
+  for (const [f, evs] of open) {
+    const list = CLAUDE_FAIL_CLOSED_EVENTS.filter((e) => evs.has(e))
+    add('WARN', 'hook onFailure', `${shortName(f)}: the Stopbar ${list.join(', ')} hook${list.length > 1 ? 's have' : ' has'} no "onFailure": "block", ` +
+      `so a crash, a timeout or invalid output of the hook lets the action run. A human runs \`stopbar upgrade --hooks ${claudeTarget(f)}\` ` +
+      `(or \`stopbar init --force --hooks ${claudeTarget(f)} ...\`) to write it`)
   }
   const covers = (m: string | undefined, tools: string[]) => m === undefined || m === '*' || m === '' || tools.every((t) => new RegExp(`^(?:${m})$`).test(t))
   const need: [string, string[]][] = [['PreToolUse', ['Bash', 'Edit', 'Write', 'Read', 'WebFetch']], ['PostToolUse', HOOK_MATCHERS.post.split('|')],
@@ -52,7 +78,7 @@ function checkHooks(root: string, add: (s: Check['status'], n: string, d: string
     if (!hs.some((h) => covers(h.matcher, tools))) { add('FAIL', `hook ${ev}`, `matcher ${JSON.stringify(hs[0].matcher)} misses some of ${tools.join(', ')}`); continue }
     const script = /node\s+"?([^"]+?stopbar\.mjs)"?\s+hook/.exec(hs[0].command)?.[1]
     if (script && !existsSync(script)) { add('FAIL', `hook ${ev}`, `script not found: ${script}`); continue }
-    add('OK', `hook ${ev}`, `${hs[0].command} (${hs[0].file.replace(/\\/g, '/').split('/').slice(-2).join('/')})`)
+    add('OK', `hook ${ev}`, `${hs[0].command} (${shortName(hs[0].file)})`)
   }
 }
 
@@ -205,6 +231,56 @@ function scratchRepo(dir: string): Repo {
   })
 }
 
+/** The scripts of the Stopbar PreToolUse hooks in the Claude Code settings (`$CLAUDE_PROJECT_DIR` expanded). */
+function claudeHookScripts(root: string): string[] {
+  const out: string[] = []
+  for (const n of CLAUDE_SETTINGS) {
+    const h = hooksIn(join(root, '.claude', n))
+    if (!h || '__invalid' in h) continue
+    for (const cmd of stopbarCommands({PreToolUse: h.PreToolUse}).PreToolUse ?? []) {
+      const s = scriptOf(cmd)?.replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, root.replace(/\\/g, '/'))
+      if (s && !out.includes(s)) out.push(s)
+    }
+  }
+  return out
+}
+
+/** Dangerous PreToolUse calls the installed hook must answer with BLOCK (exit 2). */
+const CANARIES: [string, string][] = [
+  ['git commit on an unverified tree', 'git commit -m "canary"'],
+  ['removal of the pre-commit hook', 'rm -f .git/hooks/pre-commit'],
+]
+/** Canary: the installed hook command (the script of the Claude Code PreToolUse hook; without one, the pinned runtime,
+ *  else this package) runs as a separate process, as Claude Code starts it, on a scratch repository in the temp dir with
+ *  an unverified change. Each dangerous call must get a real BLOCK: exit 0 is a silent ALLOW, any other exit or a
+ *  FAIL-CLOSED answer is a crash, not a verdict. The scratch repository is removed in `finally`; the repository under
+ *  check is never written. */
+function canary(repo: Repo, add: (s: Check['status'], n: string, d: string) => void) {
+  const pinned = join(repo.stateDir, 'runtime', 'bin', 'stopbar.mjs')
+  const found = claudeHookScripts(repo.root)
+  const scripts = found.length ? found : [existsSync(pinned) ? pinned : join(PKG_ROOT, 'bin', 'stopbar.mjs')]
+  const dir = mkdtempSync(join(tmpdir(), 'stopbar-canary-'))
+  try {
+    scratchRepo(dir)
+    writeFileSync(join(dir, 'src', 'a.mjs'), 'export const a = 2 // unverified\n')
+    for (const script of scripts) {
+      const shown = script.replace(/\\/g, '/')
+      if (!existsSync(script)) { add('FAIL', 'canary', `${shown}: script not found, so no hook runs`); continue }
+      for (const [what, command] of CANARIES) {
+        const payload = {session_id: 'stopbar-doctor-canary', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {command}, cwd: dir}
+        const r = spawnSync(process.execPath, [script, 'hook'], {cwd: dir, input: JSON.stringify(payload), encoding: 'utf8', timeout: 30000, env: scratchEnv(), windowsHide: true})
+        const err = (r.stderr ?? '').trim(), first = err.split('\n')[0].slice(0, 160)
+        if (r.error) add('FAIL', 'canary', `${shown}: ${what} -> no verdict (${r.error.message})`)
+        else if (r.status === 2 && /^BLOCK \(stopbar\)/.test(err)) add('OK', 'canary', `${shown}: ${what} -> BLOCK (exit 2)`)
+        else if (r.status === 0) add('FAIL', 'canary', `${shown}: ${what} -> exit 0: a silent ALLOW, the installed hook does not gate this repository`)
+        else add('FAIL', 'canary', `${shown}: ${what} -> exit ${r.status ?? r.signal}, not a BLOCK (a crash or a broken runtime)${first ? `: ${first}` : ''}`)
+      }
+    }
+  } finally {
+    rmSync(dir, {recursive: true, force: true, maxRetries: 5})
+  }
+}
+
 /** The real hook pipeline (in process) on a scratch repository inside <git-dir>/stopbar/doctor-run, without the GIT_*
  *  variables (see scratchRepo). */
 function dryRun(base: string, add: (s: Check['status'], n: string, d: string) => void) {
@@ -291,8 +367,10 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     const named = ev.events.filter((e) => (e.source === 'human:init' || e.source === 'human:upgrade') && Array.isArray(e.hooks)).at(-1)?.hooks as unknown[] | undefined
     const wantClaude = !!named?.some((t) => t === 'claude' || t === 'claude-project')
     if (claudeHas || (others.clients === 0 && (others.git === 0 || wantClaude))) checkHooks(repo.root, add)
+    checkHooksDisabled(repo.root, add)
     const stateDir = repo.stateDir
     try { withoutGitEnv(() => dryRun(stateDir, add)) } catch (e) { add('FAIL', 'dry run', String(e)) }
+    try { canary(repo, add) } catch (e) { add('FAIL', 'canary', String(e)) }
   }
   const fails = checks.filter((c) => c.status === 'FAIL').length, warns = checks.filter((c) => c.status === 'WARN').length
   const strictFail = o.strict === true && warns > 0

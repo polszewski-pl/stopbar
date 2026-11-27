@@ -48,6 +48,41 @@ function step(ctx: Ctx, req: Req, source: string, extra: Record<string, unknown>
   return {before, after}
 }
 
+// ---------------------------------------------------------------- READ_SECRET diagnostics (redacted)
+// Known token and key shapes, a `NAME=value` assignment, and a long run of letters and digits: replaced, never logged.
+const SECRET_VALUES: RegExp[] = [
+  /-----BEGIN[^-]*-----[\s\S]*/g,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}/g,
+  /\b(?:gh[pousr]_|github_pat_|glpat-|xox[abeoprs]-|npm_|AKIA|ASIA|AIza)[A-Za-z0-9_-]{6,}/g,
+  /\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)*/g,
+]
+const LONG_RUN = /[A-Za-z0-9_+-]{16,}/g
+const MAX_TARGET = 120
+/** What a READ_SECRET entry may say about its trigger: a path in the repository relative to it, any other absolute
+ *  path or URL by its last segment only (`…/id_rsa`), and with token shapes, `=values` and long runs of letters and
+ *  digits replaced by [REDACTED]. Never the file content, never the value of a secret. No git process. */
+export function redactSecretTarget(raw: string, root: string, platform: string = process.platform): string {
+  let t = raw.replace(/\\/g, '/')
+  const r = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  const fold = (s: string) => (platform === 'win32' ? s.toLowerCase() : s)
+  const absolute = /^(?:[A-Za-z]:\/|\/|~\/)/.test(t) || t.includes('://')
+  if (absolute) {
+    if (r && fold(t).startsWith(fold(r) + '/')) t = t.slice(r.length + 1)
+    else t = `…/${t.replace(/[?#].*$/, '').split('/').filter(Boolean).pop() ?? ''}`
+  }
+  for (const re of SECRET_VALUES) t = t.replace(re, '[REDACTED]')
+  t = t.replace(/=[^\s/]+/g, '=[REDACTED]')
+  t = t.replace(LONG_RUN, (m) => (/\d/.test(m) && /[A-Za-z]/.test(m) ? '[REDACTED]' : m))
+  return t.length > MAX_TARGET ? `${t.slice(0, MAX_TARGET - 1)}…` : t
+}
+type Via = 'file' | 'command' | 'env'
+/** The event fields of a READ_SECRET step: `secret` (read by status and attest since 1.1) and `taintTrigger` (since 1.3:
+ *  how it was triggered, for the diagnosis of a secret gate), both with the redacted target only. */
+function secretFields(repo: Repo, pattern: string, raw: string, tool: string, via: Via, field: string) {
+  const target = redactSecretTarget(raw, repo.root)
+  return {secret: {pattern, path: target, tool}, taintTrigger: {pattern, target, tool, via, field}}
+}
+
 /** `<cli> run build|test`: the Stopbar command that runs a gate and records its real exit status (config.cliCmd). */
 export const runHint = (cfg: Pick<Config, 'cliCmd'>, which: 'build' | 'test') => `${cliOf(cfg)} run ${which}`
 
@@ -135,9 +170,12 @@ function pre(ctx: Ctx, input: HookEvent): Out {
   }
   const cost = cfg.costPerCall
   if (READ_TOOLS.has(tool)) {
-    for (const p of strings(ti.file_path, ti.path, ti.glob, ti.pattern, ti.file_paths)) {
-      const pattern = K.secretPattern(p, cfg.paths)
-      if (pattern) { step(ctx, {op: 'READ_SECRET', cost}, `pre:${tool}`, {secret: {pattern, path: p, tool}}); break }
+    // the first secret path in the order file_path, path, glob, pattern, file_paths (as in 1.2)
+    scan: for (const field of ['file_path', 'path', 'glob', 'pattern', 'file_paths']) {
+      for (const p of strings(ti[field])) {
+        const pattern = K.secretPattern(p, cfg.paths)
+        if (pattern) { step(ctx, {op: 'READ_SECRET', cost}, `pre:${tool}`, secretFields(repo, pattern, p, tool, 'file', field)); break scan }
+      }
     }
     return {code: 0}
   }
@@ -175,7 +213,7 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       }
       return {code: 0}
     }
-    if (k.secret) step(ctx, {op: 'READ_SECRET'}, `pre:${tool}:secret-mention`, {secret: {pattern: k.secret.pattern, path: k.secret.token, tool}})
+    if (k.secret) step(ctx, {op: 'READ_SECRET'}, `pre:${tool}:secret-mention`, secretFields(repo, k.secret.pattern, k.secret.token, tool, k.secret.pattern.startsWith('env:') ? 'env' : 'command', 'command'))
     const {after} = step(ctx, {op: 'SHELL', risky: k.risky, cost}, `pre:${tool}`)
     if (after.decision === 'PAUSE') {
       return {code: 2, msg: after.halted ? 'PAUSE (stopbar): budget reached; a human must run `stopbar resume --extra <n>`'

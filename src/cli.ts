@@ -29,7 +29,8 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
   stopbar approve-shell            a human allows ONE risky or outbound call after a secret was read
   stopbar resume --extra N         a human lifts a halt and adds N to the budget
   stopbar reset                    a human starts a fresh kernel state (config and event log stay)
-  stopbar doctor [--json] [--strict]  environment, config, state, hooks and a dry run; --strict: a [WARN] fails (exit 1)
+  stopbar doctor [--json] [--strict]  environment, config, state, hooks, a dry run and a canary of the installed hook;
+                                   --strict: a [WARN] fails (exit 1)
 
 Four pillars:
   PROVE   stopbar prove [--out f.json] [--lean f.lean]   inductive proof of the kernel and the 10 mutants

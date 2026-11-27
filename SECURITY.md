@@ -183,7 +183,9 @@ that tries to defeat it:
 7. **Concurrency and humans.** A change made between two hook calls (a background job, a human edit) is counted as the
    agent's change at the next hook. With parallel tool calls a change can be attributed to the wrong call.
 8. **Agent configuration.** Settings outside the repository (user settings, managed settings, `--settings`,
-   `disableAllHooks`) can remove the hooks. The hooks cover what Claude Code sends to them.
+   `disableAllHooks`) can remove the hooks. `stopbar doctor` reports `disableAllHooks: true` in `.claude/settings.json`
+   and `.claude/settings.local.json` as `[FAIL]`, and a Stopbar hook without `"onFailure": "block"` as `[WARN]`; it does
+   not read user or managed settings. The hooks cover what Claude Code sends to them.
 9. **Human approvals.** `approve-tests` and `approve-shell` are only as good as the human review behind them.
 10. **Client-specific limits of the adapters.**
     - Cursor: a hook exit other than 0 and 2 is fail-open unless the entry sets `failClosed: true`; `init --hooks

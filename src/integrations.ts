@@ -26,13 +26,18 @@ export const hookCommand = (runtimeRoot: string, adapter?: string) =>
   `node "${join(runtimeRoot, 'bin', 'stopbar.mjs').replace(/\\/g, '/')}" hook${adapter ? ` --adapter ${adapter}` : ''}`
 
 export const CLAUDE_POST_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell'
+/** Claude Code events whose Stopbar hook fails closed: a hook that cannot start, times out, exits with a code other
+ *  than 0 and 2 or prints invalid JSON counts as exit 2 (`"onFailure": "block"` of a command hook). Claude Code ignores
+ *  the field on Stop, so the Stop hook does not carry it. */
+export const CLAUDE_FAIL_CLOSED_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure'] as const
+type ClaudeHook = {type: 'command'; command: string; timeout: number; onFailure?: 'block'}
 export function claudeHooks(command: string) {
-  const h = (timeout: number) => [{type: 'command', command, timeout}]
+  const h = (timeout: number, block = true): ClaudeHook[] => [{type: 'command', command, timeout, ...(block ? {onFailure: 'block' as const} : {})}]
   return {
     PreToolUse: [{matcher: '*', hooks: h(30)}],
     PostToolUse: [{matcher: CLAUDE_POST_MATCHER, hooks: h(60)}],
     PostToolUseFailure: [{matcher: CLAUDE_POST_MATCHER, hooks: h(60)}],
-    Stop: [{hooks: h(30)}],
+    Stop: [{hooks: h(30, false)}],
   }
 }
 

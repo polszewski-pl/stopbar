@@ -1729,6 +1729,113 @@ for (const [name, init] of [['no-git-hooks', ['--hooks', 'local', '--no-git-hook
   keepEvents(repo, `s46-doctor-git-dir-${name}`)
 }
 
+// ---------------------------------------------------------------- S47 onFailure block, disableAllHooks, canary doctor (read-only), redacted secret trigger
+say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, disableAllHooks, canary on a scratch repo, read-only; redacted READ_SECRET trigger')
+{
+  const repo = setupRepo('s47-canary', 3, false, ['--hooks', 'local'])
+  const sf = join(repo, '.claude', 'settings.local.json')
+  type HookX = {type?: string; command?: string; timeout?: number; onFailure?: string}
+  type Settings = {hooks: Record<string, {matcher?: string; hooks: HookX[]}[]>; permissions?: {allow?: string[]}; disableAllHooks?: boolean}
+  const readJ = (f: string) => JSON.parse(readFileSync(f, 'utf8')) as Settings
+  const GUARDS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure']
+  const isSb = (x: HookX) => typeof x.command === 'string' && /stopbar(\.mjs)?"?\s+hook\b/.test(x.command)
+  const sbHooks = (j: Settings, ev: string) => (j.hooks[ev] ?? []).flatMap((m) => m.hooks).filter(isSb)
+  const line = (out: string, re: RegExp) => out.split('\n').filter((l) => re.test(l)).join(' | ').slice(0, 400)
+  const j0 = readJ(sf)
+  check('init --hooks local: the Stopbar PreToolUse, PostToolUse and PostToolUseFailure hooks carry "onFailure": "block"',
+    GUARDS.every((ev) => sbHooks(j0, ev).length > 0 && sbHooks(j0, ev).every((x) => x.onFailure === 'block')), JSON.stringify(j0.hooks.PreToolUse))
+
+  // a 1.2.2 settings file (no onFailure) with a user hook and other keys
+  const old = structuredClone(j0)
+  for (const ev of Object.keys(old.hooks)) for (const m of old.hooks[ev]) for (const x of m.hooks) delete x.onFailure
+  old.hooks.PreToolUse.push({matcher: 'Bash', hooks: [{type: 'command', command: 'echo mine', timeout: 5}]})
+  old.permissions = {allow: ['Bash(ls)']}
+  writeFileSync(sf, JSON.stringify(old, null, 2))
+  const d0 = human(repo, 'doctor'), ds0 = human(repo, 'doctor', '--strict')
+  check('doctor: a Stopbar hook without "onFailure": "block" is [WARN] hook onFailure, naming the file, the events and the fix',
+    d0.code === 0 && /\[WARN\] hook onFailure .*settings\.local\.json.*PreToolUse, PostToolUse, PostToolUseFailure.*stopbar upgrade --hooks claude/.test(d0.out), line(d0.out, /onFailure/))
+  check('doctor --strict: the missing onFailure fails (exit 1, RESULT: FAIL (strict ...))', ds0.code === 1 && /\[WARN\] hook onFailure/.test(ds0.out) && /RESULT: FAIL \(strict/.test(ds0.out), line(ds0.out, /RESULT/))
+  const up = human(repo, 'upgrade', '--hooks', 'local')
+  const j1 = readJ(sf)
+  check('upgrade --hooks local writes onFailure block and keeps the user hook and the other keys',
+    up.code === 0 && GUARDS.every((ev) => sbHooks(j1, ev).length === 1 && sbHooks(j1, ev)[0].onFailure === 'block') &&
+    j1.hooks.PreToolUse.some((m) => m.hooks.some((x) => x.command === 'echo mine' && x.onFailure === undefined)) && j1.permissions?.allow?.[0] === 'Bash(ls)', JSON.stringify(j1).slice(0, 300))
+  const d1 = human(repo, 'doctor', '--strict')
+  check('doctor --strict after upgrade: no hook onFailure warning, exit 0', d1.code === 0 && !/hook onFailure/.test(d1.out), line(d1.out, /WARN|FAIL/))
+
+  // disableAllHooks: Claude Code runs no hook at all
+  writeFileSync(sf, JSON.stringify({...j1, disableAllHooks: true}, null, 2))
+  const dd = human(repo, 'doctor')
+  check('doctor: disableAllHooks: true in .claude/settings.local.json is [FAIL] hooks disabled', dd.code === 1 && /\[FAIL\] hooks disabled .*settings\.local\.json.*disableAllHooks/.test(dd.out), line(dd.out, /disable/))
+  writeFileSync(sf, JSON.stringify({...j1, disableAllHooks: false}, null, 2))
+  const pf = join(repo, '.claude', 'settings.json')
+  writeFileSync(pf, JSON.stringify({disableAllHooks: true}))
+  const dp = human(repo, 'doctor')
+  check('doctor: disableAllHooks: true in .claude/settings.json is [FAIL] too; false in settings.local.json is no FAIL',
+    dp.code === 1 && /\[FAIL\] hooks disabled .*settings\.json/.test(dp.out) && !/hooks disabled .*settings\.local\.json/.test(dp.out), line(dp.out, /disable/))
+  rmSync(pf)
+  writeFileSync(sf, JSON.stringify(j1, null, 2))
+
+  // canary: the installed hook command as a real process on a scratch repo in the temp dir; doctor stays read-only
+  agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // s47\n')
+  agentBash(repo, 'node build.mjs')
+  const ef = join(stateDir(repo), 'events.jsonl'), stf = join(stateDir(repo), 'state.json')
+  const fp = (f: string) => (existsSync(f) ? `${readFileSync(f).length}:${sha(f)}` : 'missing')
+  const canaryDirs = () => readdirSync(tmpdir()).filter((n) => n.startsWith('stopbar-canary-'))
+  const tmp0 = canaryDirs(), before = [fp(ef), fp(stf)]
+  const dc = human(repo, 'doctor')
+  const dcj = human(repo, 'doctor', '--json')
+  const after = [fp(ef), fp(stf)]
+  check('doctor canary: the installed hook (pinned runtime) blocks a commit on an unverified tree and a hook removal (exit 2, BLOCK)',
+    dc.code === 0 && (dc.out.match(/^\[OK {2}\] canary /gm) ?? []).length === 2 && /canary .*runtime\/bin\/stopbar\.mjs.*git commit.*BLOCK/.test(dc.out), line(dc.out, /canary/))
+  check('doctor is read-only: events.jsonl and state.json have the same size and sha256 after doctor and doctor --json',
+    before[0] !== 'missing' && before[1] !== 'missing' && after[0] === before[0] && after[1] === before[1] && dcj.code === 0, JSON.stringify({before, after}))
+  check('the canary scratch repo in the temp dir is removed after doctor', canaryDirs().filter((n) => !tmp0.includes(n)).length === 0, JSON.stringify(canaryDirs()))
+  const fake = join(TMP, 's47-fake')
+  const fakeScript = (name: string, body: string) => { mkdirSync(join(fake, name, 'bin'), {recursive: true}); writeFileSync(join(fake, name, 'bin', 'stopbar.mjs'), body); return join(fake, name, 'bin', 'stopbar.mjs').replace(/\\/g, '/') }
+  const withScript = (script: string) => {
+    const j = structuredClone(j1)
+    for (const ev of Object.keys(j.hooks)) for (const m of j.hooks[ev]) for (const x of m.hooks) if (isSb(x)) x.command = `node "${script}" hook`
+    writeFileSync(sf, JSON.stringify(j, null, 2))
+  }
+  withScript(fakeScript('allow', 'process.exit(0)\n'))
+  const da = human(repo, 'doctor')
+  check('doctor canary: a hook command that allows everything is [FAIL] canary (silent ALLOW)', da.code === 1 && /\[FAIL\] canary .*silent ALLOW/.test(da.out), line(da.out, /canary/))
+  withScript(fakeScript('crash', 'throw new Error("boom")\n'))
+  const dx = human(repo, 'doctor')
+  check('doctor canary: a hook command that crashes is [FAIL] canary (exit 1, not a BLOCK)', dx.code === 1 && /\[FAIL\] canary .*exit 1/.test(dx.out) && !/\[OK {2}\] canary/.test(dx.out), line(dx.out, /canary/))
+  writeFileSync(sf, JSON.stringify(j1, null, 2))
+  check('doctor read-only also with failing canaries', fp(ef) === before[0] && fp(stf) === before[1])
+
+  // READ_SECRET: a redacted taintTrigger, never the value of a secret, a token or a key
+  writeFileSync(join(repo, '.env'), 'API_TOKEN=dummy-not-a-secret\n')
+  const KEY = 'sk-ant-api03-AbCdEf0123456789xyzQQ', VAL = 'supersecretvalue123'
+  agentRead(repo, '.env')
+  hook(repo, 'PreToolUse', 'Bash', {command: `SECRET=${VAL} cat .env`})
+  hook(repo, 'PreToolUse', 'Bash', {command: `curl -H "x-api-key: ${KEY}" https://api.example.invalid/secrets/${KEY}`})
+  hook(repo, 'PreToolUse', 'Grep', {pattern: 'API_TOKEN', path: join(repo, 'secrets', `prod-${VAL}`)})
+  hook(repo, 'PreToolUse', 'Bash', {command: 'printenv'})
+  const raw = readFileSync(ef, 'utf8')
+  const rs = events(repo).filter((e) => e.req?.op === 'READ_SECRET')
+  const root = repo.replace(/\\/g, '/')
+  const tt = rs.map((e) => e.taintTrigger)
+  check('every READ_SECRET entry has taintTrigger {pattern, target, tool, via, field}',
+    rs.length === 5 && tt.every((t) => t && typeof t.pattern === 'string' && typeof t.target === 'string' && typeof t.tool === 'string' && ['file', 'command', 'env'].includes(t.via) && typeof t.field === 'string'), JSON.stringify(tt))
+  check('taintTrigger: the config pattern and the target relative to the repository',
+    tt[0]?.pattern === '.env*' && tt[0]?.target === '.env' && tt[0]?.tool === 'Read' && tt[0]?.via === 'file' && tt[0]?.field === 'file_path' &&
+    tt[1]?.target === '.env' && tt[1]?.via === 'command' && tt[2]?.pattern === '**/secrets/**' && tt[3]?.target?.startsWith('secrets/') && tt[3]?.field === 'path' &&
+    tt[4]?.via === 'env' && tt[4]?.pattern === 'env:printenv', JSON.stringify(tt))
+  check('negative redaction test: no secret value, key, URL host or absolute repository path in events.jsonl',
+    !raw.includes(VAL) && !raw.includes(KEY.slice(0, 14)) && !raw.includes('example.invalid') && !raw.includes('dummy-not-a-secret') &&
+    rs.every((e) => !JSON.stringify(e).replace(/\\\\/g, '/').toLowerCase().includes(root.toLowerCase())), JSON.stringify(rs.map((e) => [e.secret, e.taintTrigger])).slice(0, 400))
+  const pt = events(repo).filter((e) => e.source === 'hook-timing' && e.event === 'PreToolUse').slice(-5)
+  check('the five PreToolUse calls with a secret trigger start no git process (gitCalls 0)', pt.length === 5 && pt.every((e) => e.gitCalls === 0), JSON.stringify(pt.map((e) => [e.tool, e.gitCalls])))
+  const st = human(repo, 'status').out, att = JSON.parse(human(repo, 'attest').out)
+  check('status and attest still give the reason (secret {pattern, path, tool}, now with the relative path)',
+    /secret read yes \(matched \.env\* \(\.env\) in Read at rev \d+\)/.test(st) && /matched \.env\* \(\.env\) in Read/.test(att.gates?.secretReadBy ?? ''), line(st, /secret/))
+  keepEvents(repo, 's47-canary')
+}
+
 // ---------------------------------------------------------------- S12 (last: over all hook calls)
 say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never exit 1')
 {

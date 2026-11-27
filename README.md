@@ -32,9 +32,9 @@ renders the decision in the client's own output format.
 
 | Agent | Config written by `init --hooks` | Events | Block protocol | Status |
 |---|---|---|---|---|
-| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | live-verified (Claude Code 2.1.326) |
+| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`); PreToolUse, PostToolUse and PostToolUseFailure with `"onFailure": "block"` (a crash or timeout of the hook blocks) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | live-verified (Claude Code 2.1.326) |
 | Cursor | `cursor`: `.cursor/hooks.json` (`failClosed: true`) | preToolUse, postToolUse, postToolUseFailure, stop (also beforeShellExecution, beforeMCPExecution, beforeReadFile, afterFileEdit, afterShellExecution) | exit 2 and `{"permission": "deny"}`; stop: `followup_message` | spec-tested (Cursor hooks reference) |
-| Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks. Codex loads project hooks only in a trusted folder |
+| Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks. Codex loads project hooks only in a trusted folder; review them with `/hooks` in Codex |
 | Gemini CLI | `gemini`: `.gemini/settings.json` | BeforeTool, AfterTool, AfterAgent | exit 2, reason on stderr; AfterAgent: `decision: "block"` | spec-tested (Gemini CLI hooks reference) |
 | Antigravity CLI | `antigravity` (alias `agy`): `.agents/hooks.json` | PreToolUse, PostToolUse, Stop | `{"decision": "deny"}`; stop: `decision: "continue"` | live-verified (Antigravity CLI 1.5.18): denied early commit and config write, build and full tests recorded, honest commit allowed, Stop |
 | Any tool, via git | `git`: `.git/hooks/pre-commit`, `.git/hooks/pre-push` | commit, push | exit 1 aborts git | tested with real git (E2E) |
@@ -83,7 +83,10 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    ```
 
    `doctor` checks Node, git, the kernel link, `config.json`, `state.json`, the event log and the hooks of every client
-   it finds, and makes a dry run of the real hook pipeline on a scratch repository.
+   it finds (for Claude Code also `"onFailure": "block"` and `disableAllHooks`), makes a dry run of the real hook
+   pipeline on a scratch repository, and a canary: the installed hook command, as a separate process on a scratch
+   repository in the temp dir, must answer a commit on an unverified tree and the removal of a git hook with `BLOCK`.
+   `doctor` never writes the repository's `events.jsonl` or `state.json`.
 
 The agent must run the gate commands exactly as configured, alone and in the foreground, for example `npm test` and not
 `npm test | tail` or with `run_in_background`. For long-running gates (>10 min), run `stopbar run build` /
@@ -118,7 +121,7 @@ EOF
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget) and adds N to the budget. |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
-| `stopbar doctor [--json] [--strict]` | human, CI | Environment, config, state, hooks and a dry run. It only reads the repository's event log. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
+| `stopbar doctor [--json] [--strict]` | human, CI | Environment, config, state, hooks, a dry run and a canary of the installed hook. It only reads the repository's event log and state. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
 | `stopbar prove [--out f.json] [--lean f.lean]` | human, CI | PROVE: the inductive proof of the kernel and the 10 mutants. Exit 0 only if everything holds. `verify` is an alias. |
 | `stopbar probe [--target wrapper\|<file> \| --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]] [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir] [--regressions-only] [--check-mutants] [--mutant-runs 50] [--no-record]` | human, CI | PROBE: stateful probing of the hooks against the proven kernel (`wrapper`, needs the full package with gdp-wired), of your own model in a `.ts`, `.mts`, `.js` or `.mjs` file, or of a program in any language over NDJSON (`--cmd`, see [docs/probe.md](docs/probe.md)). `--target` and `--cmd` exclude each other. A failure is shrunk to a minimal JSON reproduction. |
 | `stopbar probe init [--lang ts\|py] [--name sample] [--out probes] [--force] [--repo <dir>]` | human, agent | Writes a starter target with 2 actions, 1 invariant and 2 mutants (`<name>.probe.ts` or `<name>_probe.py`) and prints the command that runs it. It does not overwrite a file without `--force`. |
@@ -183,8 +186,10 @@ profile by editing the lists: no code change is necessary.
   extension-only pattern such as `*.key` or `*.pem`, a bare token (`claim.key`, `self.pem`) counts only when that file
   exists, because it is usually a field access in code; a token with a path separator (`certs/server.key`) and every
   other pattern (`.env*`, `id_rsa*`) count always. `stopbar status` says why the secret gate is on, for example
-  `secret read yes (matched *.key (server.key) in Bash at rev 3)`; `events.jsonl` keeps the pattern and the token,
-  never the file content.
+  `secret read yes (matched *.key (server.key) in Bash at rev 3)`; `events.jsonl` keeps the pattern and a redacted
+  target (`taintTrigger`: `pattern`, `target`, `tool`, `via` file/command/env, `field`): a path in the repository
+  relative to it, any other path or URL by its last segment, token shapes and `=values` as `[REDACTED]`; never the file
+  content or the value of a secret.
 - **`baseRef`** (optional, set via `stopbar init --base-ref <ref>`) controls which git ref defines an "existing" test
   file (default: `HEAD`). On a multi-commit feature branch, `--base-ref main` (or a base commit SHA) lets the agent
   refine new test files it added on that branch across commits without triggering `testsTainted`, while existing tests
