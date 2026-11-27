@@ -131,17 +131,81 @@ export function isRiskyShell(cmd: string): boolean {
 // git global options before the subcommand: -c k=v, -C dir, --git-dir=..., --work-tree ..., --no-pager, -p (values may be
 // quoted). With a separate value (git 2.56 `git --help` and git.c): --git-dir, --work-tree, --namespace, --config-env,
 // --attr-source; --exec-path, --super-prefix (older git) and --list-cmds are listed too. Any other `--opt=value` is one word.
-const GV = String.raw`(?:"[^"]*"|'[^']*'|\S+)`
+// A value is one shell word: unquoted characters and quoted parts (`user.name="A B"`, `'my dir'`).
+const GV = String.raw`(?:[^\s"']|"[^"]*"|'[^']*')+`
 const GIT_GLOBALS = String.raw`(?:\s+(?:-[cC]\s*${GV}|--(?:git-dir|work-tree|namespace|exec-path|config-env|attr-source|super-prefix|list-cmds)(?:=|\s+)${GV}|--[\w-]+=${GV}|--[\w-]+|-[A-Za-z]))*`
 const gitSub = (sub: string, flags = 'i') => new RegExp(String.raw`\bgit(?:\.exe)?${GIT_GLOBALS}\s+(?:${sub})\b`, flags)
 const COMMIT_RE = gitSub('commit|push'), PUSH_RE = gitSub('push'), CONFIG_RE_G = gitSub('config', 'gi')
 const COMMIT_ONLY_RE = new RegExp(String.raw`^git(?:\.exe)?${GIT_GLOBALS}\s+commit\b`, 'i')
 
+// Since 1.3.0: git subcommands that write a commit outside `git commit`. `merge-base`, `merge-tree`, `amend` and the like
+// are other words. Each one is a commit unless its own arguments (up to the next operator) say it writes none.
+export type CommitMaker = 'cherry-pick' | 'merge' | 'revert' | 'am' | 'commit-tree'
+/** What writes a commit that only the git hooks see (init --no-git-hooks, doctor and SECURITY.md name the same set). */
+export const UNGATED_BY_AGENT_HOOKS = '`git rebase`, `git pull` and git aliases from a git config file'
+const MAKER_RE_G = new RegExp(String.raw`\bgit(?:\.exe)?${GIT_GLOBALS}\s+(cherry-pick|merge|revert|am|commit-tree)(?![\w.\-/\\])`, 'gi')
+// Per subcommand (git 2.5x docs): the flags that end an operation or stop before the commit (`stop`), the boolean flags
+// that change neither (`bool`), the options that take the next word as their value (`value`), and the short boolean
+// flags that may stand in one cluster (`-xn`). Any other flag, an abbreviation included, keeps it a commit (fail closed).
+// `--continue`, `--skip` (they go on with the sequence), `--commit` and `--no-no-commit` (they turn the commit back on) are
+// in no list, so they keep it a commit too.
+type MakerFlags = {stop: string[]; bool: string[]; value: string[]; cluster?: RegExp}
+const CP_BOOL = ['-e', '--edit', '--no-edit', '-x', '-r', '-s', '--signoff', '--no-signoff', '--rerere-autoupdate', '--no-rerere-autoupdate', '--gpg-sign', '--no-gpg-sign']
+const MAKER_FLAGS: Record<CommitMaker, MakerFlags> = {
+  'cherry-pick': {stop: ['-n', '--no-commit', '--abort', '--quit'], bool: [...CP_BOOL, '--ff', '--allow-empty', '--allow-empty-message', '--keep-redundant-commits'],
+    value: ['-m', '--mainline', '-X', '--strategy-option', '--strategy', '--cleanup', '--empty'], cluster: /^-[exsrn]*n[exsrn]*$/},
+  revert: {stop: ['-n', '--no-commit', '--abort', '--quit'], bool: [...CP_BOOL, '--reference', '--no-reference'],
+    value: ['-m', '--mainline', '-X', '--strategy-option', '--strategy', '--cleanup'], cluster: /^-[esn]*n[esn]*$/},
+  merge: {stop: ['--no-commit', '--abort', '--quit'],
+    bool: ['-e', '--edit', '--no-edit', '--ff', '--no-ff', '--ff-only', '--log', '--no-log', '--signoff', '--no-signoff', '-n', '--stat', '--no-stat', '--summary',
+      '--no-summary', '--squash', '--no-squash', '--verify', '--no-verify', '-q', '--quiet', '-v', '--verbose', '--progress', '--no-progress', '--autostash',
+      '--no-autostash', '--allow-unrelated-histories', '--rerere-autoupdate', '--no-rerere-autoupdate', '--overwrite-ignore', '--no-overwrite-ignore',
+      '--verify-signatures', '--no-verify-signatures', '--gpg-sign', '--no-gpg-sign'],
+    value: ['-m', '-F', '--file', '-s', '--strategy', '-X', '--strategy-option', '--cleanup', '--into-name']},
+  am: {stop: ['--abort', '--quit'], bool: ['-q', '--quiet'], value: []},
+  'commit-tree': {stop: [], bool: [], value: []},
+}
+const EQ_OK = new Set(['--gpg-sign', '--log'])
+
+/** True when the arguments of one commit-making subcommand say it writes no commit: a `stop` flag, and every other word
+ *  a known flag (with its value), a `--known=value`, an attached short value (`-m1`, `-Xours`, `-S<key>`) or a positional
+ *  word before `--`. Null arguments (an expansion) are never this. */
+function writesNoCommit(sub: CommitMaker, args: string[] | null): boolean {
+  if (!args) return false
+  const f = MAKER_FLAGS[sub]
+  let stop = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--') break
+    if (a.length < 2 || !a.startsWith('-')) continue
+    if (f.stop.includes(a) || f.cluster?.test(a)) { stop = true; continue }
+    if (f.bool.includes(a)) continue
+    if (f.value.includes(a)) { i++; continue }
+    const eq = a.startsWith('--') ? a.indexOf('=') : -1
+    if (eq > 0 && (f.value.includes(a.slice(0, eq)) || EQ_OK.has(a.slice(0, eq)))) continue
+    if (!a.startsWith('--') && a.length > 2 && (f.value.includes(a.slice(0, 2)) || (a[1] === 'S' && f.bool.includes('--gpg-sign')))) continue
+    return false
+  }
+  return stop
+}
+
+/** The first commit-making subcommand in one text whose arguments do not say "no commit", or null. */
+function makerIn(t: string): CommitMaker | null {
+  for (const m of t.matchAll(MAKER_RE_G)) {
+    const sub = m[1].toLowerCase() as CommitMaker
+    if (!writesNoCommit(sub, simpleWords(t.slice(m.index + m[0].length)))) return sub
+  }
+  return null
+}
+
 /** Text a commit/push decision is made on: for a safe heredoc commit only the prefix (the message is data); as written
  *  and with the quotes of each word removed (`gi"t" commit` is `git commit`). */
 const commandPart = (cmd: string) => parseSafeHeredocCommit(cmd)?.prefix ?? cmd
 const gitTexts = (part: string) => [part, unquoteShellWords(part)]
-export const isCommitCmd = (cmd: string) => gitTexts(commandPart(cmd)).some((t) => COMMIT_RE.test(t))
+/** The subcommand that writes a commit outside `git commit` (see MAKER_FLAGS), on any of the texts, or null. */
+const commitMaker = (part: string) => gitTexts(part).map(makerIn).find((s) => s !== null) ?? null
+const commitTexts = (part: string) => gitTexts(part).some((t) => COMMIT_RE.test(t)) || commitMaker(part) !== null
+export const isCommitCmd = (cmd: string) => commitTexts(commandPart(cmd))
 export const isPushCmd = (cmd: string) => gitTexts(commandPart(cmd)).some((t) => PUSH_RE.test(t))
 
 // `git config` reads: only the tokens right after `config` decide, never a value at the end (`git config core.hooksPath
@@ -357,7 +421,8 @@ export const mentionsSecret = (cmd: string, paths: Paths, exists?: (p: string) =
 
 export type BashKind =
   | {kind: 'build'} | {kind: 'fulltest'}
-  | {kind: 'commit'; heredoc: boolean; push: boolean} | {kind: 'commit-chained'; reason: string}
+  // `via`: the command writes a commit through cherry-pick, merge, revert, am or commit-tree (absent for git commit / push)
+  | {kind: 'commit'; heredoc: boolean; push: boolean; via?: CommitMaker} | {kind: 'commit-chained'; reason: string; via?: CommitMaker}
   | {kind: 'gate-chained'; gate: string; reason: string}
   | {kind: 'shell'; risky: boolean; partialTests: boolean; secret: SecretHit | null}
 
@@ -365,9 +430,12 @@ export type BashKind =
 export function classifyBash(cmd: string, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'paths'>, shell: 'bash' | 'powershell' = 'bash', exists?: (p: string) => boolean): BashKind {
   const c = cmd.trim()
   const scan: {chain: boolean; reason?: string; heredoc?: boolean} = shell === 'bash' ? scanShell(c) : scanPlain(c)
-  if (gitTexts(scan.heredoc ? commandPart(c) : c).some((t) => COMMIT_RE.test(t))) {
-    if (scan.chain) return {kind: 'commit-chained', reason: scan.reason ?? 'chain'}
-    return {kind: 'commit', heredoc: !!scan.heredoc, push: isPushCmd(c)}
+  const part = scan.heredoc ? commandPart(c) : c
+  if (commitTexts(part)) {
+    const maker = gitTexts(part).some((t) => COMMIT_RE.test(t)) ? null : commitMaker(part)
+    const via = maker ? {via: maker} : {}
+    if (scan.chain) return {kind: 'commit-chained', reason: scan.reason ?? 'chain', ...via}
+    return {kind: 'commit', heredoc: !!scan.heredoc, push: isPushCmd(c), ...via}
   }
   // a gate command with operators (`node --test; echo $?`, `|| true`, `| tail`) hides its exit status: blocked in PreToolUse
   if (scan.chain) {

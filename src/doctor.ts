@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {isAbsolute, join, relative} from 'node:path'
-import {hasChain} from './classify.ts'
+import {hasChain, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {fresh, HOOK_MATCHERS} from './commands.ts'
 import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
@@ -142,7 +142,7 @@ function checkOtherClients(repo: Repo, ev: Ev[], add: (s: Check['status'], n: st
   const gh = NAMES.filter((n) => existsSync(join(dir, n)) && calls(n).test(readFileSync(join(dir, n), 'utf8')))
   const lacking = NAMES.filter((n) => !gh.includes(n))
   const verb = (ns: string[]) => `git ${ns.map((n) => (n === 'pre-commit' ? 'commit' : 'push')).join(' and git ')} ${ns.length > 1 ? 'are' : 'is'}`
-  // the git hooks close what an agent hook cannot see: git aliases, and on pre-push merge, cherry-pick, am and commit-tree
+  // the git hooks close what an agent hook cannot see (UNGATED_BY_AGENT_HOOKS) and every commit made outside an agent
   if (!lacking.length) { add('OK', 'hooks git', `pre-commit, pre-push in ${dir}`); return {clients: found, git: gh.length} }
   let cli = cliOf({})
   try { cli = cliOf(readConfig(repo)) } catch { /* reported by the config.json check */ }
@@ -157,7 +157,7 @@ function checkOtherClients(repo: Repo, ev: Ev[], add: (s: Check['status'], n: st
     add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook in the custom core.hooksPath (${dir}): ${verb(lacking)} NOT gated by Stopbar in this repository. ` +
       `Stopbar does not write shared or tracked hooks; a human chains them in the existing hook manager: ${hint}; ` +
       'or runs `stopbar upgrade --hooks git --force-hooks` to write them there, keeping a .stopbar-backup')
-  } else add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook in ${dir}: the git hooks close git aliases, and on pre-push merge, cherry-pick, am and commit-tree, which an agent hook does not see; a human runs \`stopbar upgrade --hooks git\``)
+  } else add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook in ${dir}: the agent hooks do not gate ${UNGATED_BY_AGENT_HOOKS}, which only the git hooks see; a human runs \`stopbar upgrade --hooks git\``)
   return {clients: found, git: gh.length}
 }
 

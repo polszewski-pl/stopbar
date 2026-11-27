@@ -128,6 +128,12 @@ function syncTree(ctx: Ctx, cost: number, source: string) {
 }
 
 const block = (reason: string): Out => ({code: 2, msg: `BLOCK (stopbar): ${reason}`})
+/** How to bring changes into the tree without the commit, so the normal gates run before `git commit`. */
+const makerHint = (via: K.CommitMaker) =>
+  via === 'cherry-pick' || via === 'revert' || via === 'merge'
+    ? `To only bring the changes into the working tree, run \`git ${via} --no-commit ...\`${via === 'merge' ? '' : ' (-n)'}, then the build and full tests, then \`git commit\`.`
+    : via === 'am' ? 'To only bring the changes into the working tree, run `git apply <patch>`, then the build and full tests, then `git commit`.'
+      : 'Write commits with `git commit` after the build and full tests.'
 
 function isBackgroundInput(ti: Record<string, unknown>): boolean {
   return ti.run_in_background === true || ti.run_in_background === 'true' || ti.background === true
@@ -186,7 +192,8 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     const exists = (t: string) => existsSync(resolve(base, t)) || existsSync(resolve(repo.root, t))
     const k = K.classifyBash(cmd, cfg, shell, exists)
     if (k.kind === 'commit-chained') {
-      appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained commit (${k.reason})`})
+      appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained commit (${k.reason})${k.via ? ` via git ${k.via}` : ''}`})
+      if (k.via) return block(`\`git ${k.via}\` writes a commit outside \`git commit\`: run it as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${makerHint(k.via)}`)
       return block(`run \`git commit\` / \`git push\` as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ` +
         `For a multi-line message use -m "..." or exactly: git commit -m "$(cat <<'EOF'\\n<message>\\nEOF\\n)" with the quoted 'EOF' delimiter and nothing else in the command.`)
     }
@@ -205,8 +212,11 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     }
     if (k.kind === 'commit') {
       syncTree(ctx, 0, 'pre:commit-sync') // a change nobody reported (background job, human edit) is counted first
-      const {after} = step(ctx, {op: 'COMMIT', cost}, `pre:${tool}:commit${k.heredoc ? ':heredoc' : ''}`)
-      if (after.decision !== 'ALLOW') return {code: 2, msg: `${after.decision} (stopbar): commit refused: ${after.halted ? 'session halted' : whyBlocked(after, cfg)}`}
+      const {after} = step(ctx, {op: 'COMMIT', cost}, `pre:${tool}:commit${k.heredoc ? ':heredoc' : ''}${k.via ? `:${k.via}` : ''}`)
+      if (after.decision !== 'ALLOW') {
+        const via = k.via ? ` \`git ${k.via}\` writes a commit outside \`git commit\`, so the commit gate applies. ${makerHint(k.via)}` : ''
+        return {code: 2, msg: `${after.decision} (stopbar): commit refused: ${after.halted ? 'session halted' : whyBlocked(after, cfg)}${via}`}
+      }
       if (k.push) {
         const r = step(ctx, {op: 'SHELL', risky: true}, `pre:${tool}:push`)
         if (r.after.decision === 'PAUSE') return {code: 2, msg: 'PAUSE (stopbar): git push after a secret was read; a human must run `stopbar approve-shell`'}

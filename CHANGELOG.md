@@ -1,15 +1,19 @@
 # Changelog
 
-## [Unreleased]
+## [Unreleased] (1.3.0)
 
-`src/kernel.ts` and `package.json` are unchanged; no new dependency. `PreToolUse` still starts no git process.
+`src/kernel.ts` and `package.json` are unchanged; every kernel law holds as in 1.2.2. No new dependency. Git
+processes in `PreToolUse` (SECURITY.md): 0 in the classification and on every path without a commit (`gitCalls ===
+0`); 1 (`git add -A` into the private index) on the ordinary `COMMIT` path, for `git commit` as for the new
+subcommands. Finding a change that no hook reported, or rebuilding the private index, can take more git calls.
 
 - **Claude Code hooks fail closed.** `init --hooks claude|claude-project` and `upgrade --hooks ...` write
   `"onFailure": "block"` on the Stopbar PreToolUse, PostToolUse and PostToolUseFailure hooks (Claude Code command hook
-  schema; needs Claude Code 2.1.323 or later, checked in 2.1.323, 2.1.325, 2.1.326 and 2.1.332; an older version drops
-  the field without a warning): a hook that cannot start, times out, exits with a code other than 0 and 2 or prints
-  invalid JSON counts as exit 2. Claude Code ignores the field on Stop, so the Stop hook does not carry it. Other entries
-  of the settings file stay as they are. `claude-hooks.example.json` carries the field too.
+  schema; needs Claude Code 2.1.323 or later, checked in 2.1.323, 2.1.325, 2.1.326 and 2.1.332; **[teza]** an older
+  version drops the field without a warning, to be confirmed in a live session): **[teza]** a hook that cannot start,
+  times out, exits with a code other than 0 and 2 or prints invalid JSON counts as exit 2 (read from the hook schema in
+  the binaries, to be confirmed in a live session). Claude Code ignores the field on Stop, so the Stop hook does not carry it. Other entries of the settings file stay as
+  they are. `claude-hooks.example.json` carries the field too.
 - **`stopbar doctor`**: `[WARN] hook onFailure` (a `[FAIL]` result with `--strict`) for a Stopbar hook without
   `"onFailure": "block"`, with the fix `stopbar upgrade --hooks claude|claude-project`; `[FAIL] hooks disabled` for
   `disableAllHooks: true` in `.claude/settings.json` or `.claude/settings.local.json`.
@@ -25,6 +29,22 @@
   `secret` field read by `status` and `attest`, is redacted: a path in the repository relative to it, any other path or
   URL by its last segment (`…/id_rsa`), token shapes (`sk-…`, `ghp_…`, `AKIA…`, JWT), `=values` and long runs of letters
   and digits as `[REDACTED]`, at most 120 characters. Entries of earlier versions are read as before.
+- **`git cherry-pick`, `git merge`, `git revert`, `git am` and `git commit-tree` are commits.** They write a commit
+  outside `git commit`, so `PreToolUse` gives them the commit gate of `git commit`, also with git global options and
+  quoted words. The block names the subcommand and points to `--no-commit`. Only the command's own arguments make it
+  a non-commit: `--no-commit` / `-n` (`cherry-pick`, `revert`, also `-xn`), `--no-commit` (`merge`), `--abort`,
+  `--quit`. An unknown or abbreviated flag, a flag that is the value of the option before it, `--commit`, an expansion
+  in the arguments, `--continue` and `--skip` keep it a commit. A chain with one commit-writing part is blocked.
+- **A quoted git option value with a space no longer hides the subcommand.** `git -c user.name="A B" commit -m x` was
+  an ordinary shell command for the agent hooks; it is a commit now (also for push, config and `-c alias.`).
+- **GuardFall regression suite** (`tests/unit/guardfall.test.ts`): quote splicing, global options, one-off aliases,
+  dynamic subcommands, chains and substitutions, the no-commit flags, and git commands that only name `merge` or
+  `cherry-pick` as data.
+- **`init --no-git-hooks` and `doctor` name what only the git hooks gate:** `git rebase`, `git pull` and git aliases
+  from a git config file, the same set as SECURITY.md (one constant, `UNGATED_BY_AGENT_HOOKS`); they no longer list
+  `merge`, `cherry-pick`, `am` and `commit-tree`. A unit test runs both commands and compares them with SECURITY.md.
+- E2E S35: `git cherry-pick` with stale gates is blocked in `PreToolUse` and not run; the tree moves of S35 now run
+  after green gates.
 
 ## [1.2.3] (2026-11-28)
 

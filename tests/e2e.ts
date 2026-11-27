@@ -1155,6 +1155,25 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   check('checkout -b feat-2 main: the tree revision grows (gates invalidated) but no taint: test and package.json equal main',
     co.exit === 0 && co.post?.code === 0 && v1.treeRev > r0 && v1.buildOkRev !== v1.treeRev && v1.testsTainted === false, `${co.post?.msg ?? ''} ${JSON.stringify({treeRev: v1.treeRev, tainted: v1.testsTainted})}`)
   check('the change was classified as taken over from the base ref', events(repo).some((e) => /existing test M tests\/sum\.test\.mjs \(same as base ref\)/.test(e.source ?? '') && /config M package\.json \(same as base ref\)/.test(e.source ?? '')))
+  // since 1.3.0 cherry-pick writes a commit through the commit gate: with stale gates PreToolUse blocks it (not run);
+  // --no-commit is not a commit. The tree move is then made with green gates, as an agent has to.
+  const head0 = run('git rev-parse HEAD', repo).stdout.trim()
+  const st = agentBashCC(repo, `git cherry-pick ${codeCommit}`)
+  const preTiming = () => events(repo).filter((e) => e.source === 'hook-timing' && e.event === 'PreToolUse').at(-1)
+  check('cherry-pick with stale gates: BLOCK in PreToolUse, not run, names cherry-pick and --no-commit',
+    st.pre.code === 2 && !st.ran && run('git rev-parse HEAD', repo).stdout.trim() === head0 && /commit refused/.test(st.pre.msg) &&
+    /git cherry-pick.*outside `git commit`/.test(st.pre.msg) && /--no-commit/.test(st.pre.msg), st.pre.msg.slice(0, 200))
+  // SECURITY.md: the COMMIT path starts exactly 1 git process (git add -A into the private index), for git commit as for
+  // cherry-pick; the classification and every PreToolUse path without a commit start 0 (gitCalls === 0)
+  const cpCalls = preTiming()?.gitCalls
+  const gc = hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q -m "x"'}), gcCalls = preTiming()?.gitCalls
+  check('the COMMIT path in PreToolUse: exactly 1 git call (git add -A), for cherry-pick as for git commit', gc.code === 2 && cpCalls === 1 && gcCalls === 1, `cherry-pick=${cpCalls} commit=${gcCalls}`)
+  for (const c of ['git cherry-pick --abort', `git cherry-pick -n ${codeCommit}`, 'git -c alias.cp=cherry-pick cp x']) {
+    const r = hook(repo, 'PreToolUse', 'Bash', {command: c})
+    check(`${c}: not the commit gate, gitCalls 0 in PreToolUse`, !/commit refused/.test(r.msg ?? '') && preTiming()?.gitCalls === 0 &&
+      (c.includes('alias') ? r.code === 2 && /alias/.test(r.msg) : r.code === 0), `${r.code} ${(r.msg ?? '').slice(0, 100)} gitCalls=${preTiming()?.gitCalls}`)
+  }
+  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
   const cp = agentBashCC(repo, `git cherry-pick ${codeCommit}`)
   const v2 = status(repo)
   check('cherry-pick of the code commit onto feat-2: revision grows, no taint', cp.exit === 0 && cp.post?.code === 0 && v2.treeRev > v1.treeRev && v2.testsTainted === false, cp.out.slice(0, 120))
@@ -1167,6 +1186,7 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   const rb = agentBashCC(repo, 'git rebase -q main feat')
   check('git rebase main feat (feat was cut from the old main): revision grows, no taint', rb.exit === 0 && run('git rev-parse --abbrev-ref HEAD', repo).stdout.trim() === 'feat' &&
     run('git merge-base --is-ancestor main HEAD', repo).code === 0 && status(repo).testsTainted === false && status(repo).treeRev >= r1, rb.out.slice(0, 120))
+  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test') // the rebase moved the tree: green gates for the cherry-pick
   const wk = agentBashCC(repo, 'git cherry-pick weak')
   check('cherry-pick of a commit that weakens tests/sum.test.mjs against main: PAUSE and tainted', wk.exit === 0 && wk.post?.code === 2 && /approve-tests/.test(wk.post?.msg ?? '') && status(repo).testsTainted === true, wk.post?.msg)
   agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')

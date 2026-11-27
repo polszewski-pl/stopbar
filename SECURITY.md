@@ -70,16 +70,29 @@ There is no proof for them.
 - **Fresh state on a dirty tree.** `stopbar init --force` and `stopbar reset` classify the uncommitted changes against
   `baseRef` (else `HEAD`) by the same rule. A suspicious change is one kernel step `EDIT_TEST` (`suspicious: true`,
   `cost: 0`), logged with every kernel field: the session starts tainted until `approve-tests`.
-- **`git cherry-pick` and `git rebase`.** They are ordinary shell commands: Stopbar does not block them before the gates
-  and does not treat them as a commit, although they write commits. They change the working tree, so the next hook
-  counts a new revision and the build and full test gates must pass again. With `--base-ref`, the blob-id comparison
-  finds every change of an existing test of `baseRef` and of test config against `baseRef`, whichever command made it;
-  tests taken over unchanged from `baseRef` do not taint. Without `--base-ref`, every change of an existing test taints.
-  `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates and no
-  unapproved taint. A commit that `cherry-pick` or `rebase` writes itself does not pass through the commit gate (see
-  "Other commit paths" below); a later `git push` does.
+- **Since 1.3.0, `git cherry-pick`, `git merge`, `git revert`, `git am` and `git commit-tree` are commits.** They
+  write a commit outside `git commit`, so `PreToolUse` gives them the full commit gate of `git commit` (green build and
+  full tests on the current tree revision, no unapproved taint), also with git global options (`git -C . merge`,
+  `git -c k=v cherry-pick`) and quoted words (`git "cherry-pick"`, `gi""t merge`). The block names the subcommand and
+  points to `--no-commit`. A command writes no commit, and is an ordinary shell command, only when its own arguments
+  say so: `--no-commit` or `-n` (`cherry-pick`, `revert`; also in a cluster of boolean flags such as `-xn`),
+  `--no-commit` (`merge`; `merge -n` is `--no-stat`), `--abort` or `--quit`. Every other word must be a known flag of
+  that subcommand, a value of a known option, or a revision before `--`; an unknown or abbreviated flag, a flag right
+  after an option that takes it as its value (`-X -n`), `--commit` or `--no-no-commit`, and an expansion (`$sha`,
+  `$(...)`, backticks) in the arguments keep it a commit (fail closed). `--continue` and `--skip` (they go on with the
+  sequence, which writes commits) are commits. In a chain, every part counts: one part that writes a commit makes the
+  command a chained commit, which is blocked. `merge-base`, `merge-tree`, `merge-file` and `git log --merges` are not
+  commits. `git rebase` stays an ordinary shell command.
+- **Tree moves (`checkout`, `rebase`, a `--no-commit` cherry-pick or merge).** They change the working tree, so the
+  next hook counts a new revision and the build and full test gates must pass again. With `--base-ref`, the blob-id
+  comparison finds every change of an existing test of `baseRef` and of test config against `baseRef`, whichever command
+  made it; tests taken over unchanged from `baseRef` do not taint. Without `--base-ref`, every change of an existing
+  test taints. `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates
+  and no unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see "Other
+  commit paths" below); a later `git push` does.
 - **Commits.** `git commit` and `git push` must be one command without operators, also with git global options before
-  the subcommand. The one allowed form of command substitution is the quoted heredoc that Claude Code writes:
+  the subcommand (since 1.3.0 an option value with quoted spaces, `git -c user.name="A B" commit`, is one word; before,
+  it hid the subcommand). The one allowed form of command substitution is the quoted heredoc that Claude Code writes:
   `git commit ... -m "$(cat <<'EOF'` … `EOF` `)"`. The delimiter is in single quotes, so bash expands nothing in the
   message. Nothing else may be in the command. Unquoted `<<EOF`, any other `$(...)`, backticks and chains are blocked.
   For a chain-free `git commit` in Bash, quoted `-m` / `--message` text and the quoted heredoc body are treated as
@@ -131,6 +144,14 @@ There is no proof for them.
 - **One kernel for every agent.** An adapter per client (Claude Code, Cursor, Codex CLI, Gemini CLI, Antigravity CLI)
   translates the hook payload into one internal event and the decision into the client's output protocol. The
   adapters are wrapper code: the E2E suite runs each with payloads in the client's published schema.
+- **Git processes in `PreToolUse`.** The classification of a command or a path starts 0 git processes, and so does
+  every `PreToolUse` path without a commit (self-protection, a secret read, a gate command, any other shell command:
+  `gitCalls === 0` in the `hook-timing` entry). The `COMMIT` path (`git commit`, `git push`, and since 1.3.0
+  `cherry-pick`, `merge`, `revert`, `am` and `commit-tree`) starts exactly 1: `git add -A` into the private index, to
+  count a tree change that no hook reported before the decision. The E2E suite checks both numbers. More calls follow
+  only when that sync finds a change no hook reported (one `git ls-tree` against `baseRef`, else `HEAD`, when a test
+  file, or with `baseRef` a test-config file, changed; a diff against `HEAD` when the copy of the last counted snapshot
+  is gone) or has to rebuild the private index (`git read-tree`).
 - **Pinned runtime.** `stopbar init` copies the runtime to `.git/stopbar/runtime/` and points the hooks there. An agent
   that edits or rebuilds a Stopbar checkout cannot change the code that judges it.
 - **Fail closed.** Bad hook input, a missing or damaged `config.json` or `state.json`, a busy lock, or any internal
@@ -170,9 +191,10 @@ that tries to defeat it:
    flagged. Stopbar does not watch the ref itself.
 5. **Ignored files.** Files ignored by `.gitignore` are invisible to the snapshot (for example patches in
    `node_modules`). A change to `.gitignore` itself is suspicious.
-6. **Other commit paths.** Aliases from a git config file, `git commit-tree`, `git stash`, `git cherry-pick`,
-   `git rebase`, `gh pr create` and similar are not detected as commits by the agent hooks (a one-off
-   `git -c alias.*` is blocked). The git hooks, which `init --hooks <client>` writes by default since 1.2.0, close part
+6. **Other commit paths.** The agent hooks do not gate `git rebase`, `git pull` and git aliases from a git config file.
+   `stopbar init --no-git-hooks` and `stopbar doctor` name the same set. `git stash`, `gh pr create` and similar are
+   not commits of the working branch for the agent hooks either (a one-off `git -c alias.*` is blocked; `cherry-pick`,
+   `merge`, `revert`, `am` and `commit-tree` are commits since 1.3.0, section 2). The git hooks, which `init --hooks <client>` writes by default since 1.2.0, close part
    of this: `pre-commit` runs for every `git commit`, also through an alias, and `pre-push` gates every push of
    commits made by `merge`, `cherry-pick`, `am` or `commit-tree`. `--no-verify` still skips them. The Stop hook
    catches uncommitted work only. With `config.stopGate: "warn"` it does not even block that: the turn ends with a
@@ -256,6 +278,12 @@ What a regular expression cannot block (the unit test "1.2.2 known limits withou
 - One variable or another program: `echo $TOKEN`, `export -p`, `declare -x`, `node -e "console.log(process.env)"`.
 
 Other limits:
+
+- Commit-making git subcommands (since 1.3.0): the text `git merge`, `git cherry-pick` (and the others) counts
+  wherever it stands, also inside quotes (`sh -c 'git merge x'` is a commit, and so is `echo "git merge x"`: fail
+  closed). `git merge --no-commit` that can fast-forward moves the branch to existing commits without writing one; the
+  next hook counts the new tree revision. Add `--no-ff` to stop there. `git rebase`, `git pull` and git aliases from a
+  git config file write commits that only the git hooks see (section 3, point 6).
 
 - `safeTools` while halted: a human who adds a glob vouches that those tools are local. With a broad glob (for example
   `mcp__*`) a halted agent keeps those tools. Edit, Write, Read and the shell stay paused whatever the list says.

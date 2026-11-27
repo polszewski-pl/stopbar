@@ -2,7 +2,7 @@
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
-import {hasChain, protectedCommand} from './classify.ts'
+import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
@@ -110,8 +110,8 @@ export function init(o: Opts): Out {
   const hooksOpt = o.get('hooks')
   const named = hooksOpt === undefined ? [] : parseTargets(hooksOpt) // validated before anything is written
   if (o.has('no-git-hooks') && named.includes('git')) return {code: 1, msg: '--no-git-hooks and --hooks ...git exclude each other'}
-  // the git hooks close what an agent hook cannot see (git aliases, merge, cherry-pick, am, commit-tree before a push):
-  // added to every --hooks <client> unless --no-git-hooks
+  // the git hooks close what an agent hook cannot see (UNGATED_BY_AGENT_HOOKS: git rebase, git pull, git aliases from a
+  // git config file) and every commit made outside an agent: added to every --hooks <client> unless --no-git-hooks
   const gitByDefault = named.length > 0 && !named.includes('git') && !o.has('no-git-hooks')
   const targets: Target[] = gitByDefault ? [...named, 'git'] : named
   mkdirSync(repo.stateDir, {recursive: true})
@@ -139,7 +139,7 @@ export function init(o: Opts): Out {
     if (targets.length) for (const l of written) lines.push(`  hooks written: ${l}`)
     else lines.push('  add these hooks to .claude/settings.local.json (or run init again with --hooks claude,cursor,codex,gemini,antigravity,git):', JSON.stringify(hooksConfig(command), null, 2))
     if (gitByDefault) lines.push('  git hooks (pre-commit, pre-push) were added to --hooks by default; pass --no-git-hooks to skip them')
-    else if (named.length && o.has('no-git-hooks')) lines.push('  WARN: --no-git-hooks: git aliases, merge, cherry-pick, am and commit-tree are not gated before a push; stopbar doctor reports it')
+    else if (named.length && o.has('no-git-hooks')) lines.push(`  WARN: --no-git-hooks: the agent hooks do not gate ${UNGATED_BY_AGENT_HOOKS}; without the git hooks their commits are not gated before a push; stopbar doctor reports it`)
     if (!cfg.requireRun) {
       if (targets.includes('codex')) lines.push(`  NOTE: Codex CLI does not pass the exit status of a shell command to its hooks, so the gates count through \`${cliOf(cfg)} run build|test\`; run init again with --require-run to count them only that way`)
       lines.push('  tip: for CI or a strict setup use --require-run (gates count only through `stopbar run build|test`) and `stopbar doctor --strict` (a warning fails)')

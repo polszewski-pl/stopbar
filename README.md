@@ -32,7 +32,7 @@ renders the decision in the client's own output format.
 
 | Agent | Config written by `init --hooks` | Events | Block protocol | Status |
 |---|---|---|---|---|
-| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`); PreToolUse, PostToolUse and PostToolUseFailure with `"onFailure": "block"` (a crash or timeout of the hook blocks) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | live-verified (Claude Code 2.1.326) |
+| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`); PreToolUse, PostToolUse and PostToolUseFailure with `"onFailure": "block"` (a crash or timeout of the hook blocks: **[teza]**, to be confirmed in a live session) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | live-verified (Claude Code 2.1.326) |
 | Cursor | `cursor`: `.cursor/hooks.json` (`failClosed: true`) | preToolUse, postToolUse, postToolUseFailure, stop (also beforeShellExecution, beforeMCPExecution, beforeReadFile, afterFileEdit, afterShellExecution) | exit 2 and `{"permission": "deny"}`; stop: `followup_message` | spec-tested (Cursor hooks reference) |
 | Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks. Codex loads project hooks only in a trusted folder; review them with `/hooks` in Codex |
 | Gemini CLI | `gemini`: `.gemini/settings.json` | BeforeTool, AfterTool, AfterAgent | exit 2, reason on stderr; AfterAgent: `decision: "block"` | spec-tested (Gemini CLI hooks reference) |
@@ -45,8 +45,13 @@ client's published hook schema and the E2E suite runs it with payloads in that s
 
 `"onFailure": "block"` needs Claude Code **2.1.323 or later** (the oldest version checked: the field and its block
 rule are in the command hook schema of 2.1.323, 2.1.325, 2.1.326 and 2.1.332; checked in the Claude Code binaries, not
-in a live session). An older Claude Code ignores the field without a warning (its hook schema drops unknown keys), so a
-crash or timeout of the hook lets the action run there.
+in a live session). **[teza]** An older Claude Code ignores the field without a warning (its hook schema drops unknown
+keys), so a crash or timeout of the hook lets the action run there; read from the binaries, to be confirmed in a live
+session.
+
+**[teza]** That Claude Code blocks the action when a Stopbar hook with `"onFailure": "block"` cannot start, times out,
+exits with a code other than 0 and 2 or prints invalid JSON is read from the hook schema in the binaries. No live
+Claude Code session has confirmed it yet; until one does, treat it as a thesis, not as a verified gate.
 
 `stopbar hook --adapter auto` (the default) detects the client from the payload, so the v1.0 Claude Code settings keep
 working. An unknown or damaged payload fails closed (exit 2). The configs written by `init` pass `--adapter` explicitly.
@@ -74,8 +79,9 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    Profiles for the path patterns: `--profile default|ts|python|strict`. `init` copies the runtime to
    `.git/stopbar/runtime/` and points every hook to it. Existing settings and hooks in those files stay; earlier
    Stopbar entries are replaced. Since 1.2.0, `--hooks <clients>` also writes the git hooks (`pre-commit`,
-   `pre-push`): they close git aliases, and before a push `merge`, `cherry-pick`, `am` and `commit-tree`, which an
-   agent hook does not see. Pass `--no-git-hooks` to skip them. `init` does not overwrite a git hook it did not write:
+   `pre-push`): before a push they gate the commits of `git rebase`, `git pull` and git aliases from a git config
+   file, which the agent hooks do not gate, and every commit made outside an agent. Since 1.3.0 the agent hooks give `merge`, `cherry-pick`, `revert`, `am` and `commit-tree`
+   the commit gate themselves (`--no-commit`, `--abort` and `--quit` are not commits). Pass `--no-git-hooks` to skip them. `init` does not overwrite a git hook it did not write:
    when the git hooks were added by default, it keeps the foreign hook and prints a `WARN`; when you named `git` in
    `--hooks`, it stops with an error. `--hooks git --force-hooks` replaces it (the old hook is kept as
    `<name>.stopbar-backup`). Without `--hooks`, `init` writes nothing outside `.git/stopbar/` and prints the Claude
