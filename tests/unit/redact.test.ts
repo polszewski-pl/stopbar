@@ -39,3 +39,20 @@ test('redactSecretTarget: never a secret value, a token or a key (negative redac
   }
   assert.ok(redactSecretTarget('secrets/' + 'a'.repeat(400), '/r', 'linux').length <= 120)
 })
+
+test('redactSecretTarget: a file whose name (last path segment) is itself a token is [REDACTED]', () => {
+  const GHP = 'ghp_1234567890abcdef1234567890abcdef1234'
+  const cases: [string, string, string, string][] = [
+    [`secrets/${GHP}.txt`, '/home/dev/repo', 'linux', 'secrets/[REDACTED].txt'],
+    [`/home/dev/repo/secrets/${GHP}.txt`, '/home/dev/repo', 'linux', 'secrets/[REDACTED].txt'],
+    [`/home/dev/.config/${GHP}.txt`, '/home/dev/repo', 'linux', '…/[REDACTED].txt'],
+    [`C:\\Users\\dev\\${GHP}.txt`, 'C:\\work\\repo', 'win32', '…/[REDACTED].txt'],
+    [`${GHP}.txt`, '/home/dev/repo', 'linux', '[REDACTED].txt'],
+    [`.env.${GHP}`, '/home/dev/repo', 'linux', '.env.[REDACTED]'],
+  ]
+  for (const [raw, root, platform, want] of cases) {
+    const out = redactSecretTarget(raw, root, platform)
+    assert.equal(out, want, raw)
+    assert.ok(!out.includes(GHP.slice(0, 12)) && !out.includes(GHP.slice(-12)), `${raw} -> ${out}`)
+  }
+})

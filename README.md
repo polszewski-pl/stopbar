@@ -43,6 +43,11 @@ renders the decision in the client's own output format.
 client's published hook schema and the E2E suite runs it with payloads in that schema. Combine targets in one call:
 `--hooks claude,cursor,codex,gemini,antigravity,git`.
 
+`"onFailure": "block"` needs Claude Code **2.1.323 or later** (the oldest version checked: the field and its block
+rule are in the command hook schema of 2.1.323, 2.1.325, 2.1.326 and 2.1.332; checked in the Claude Code binaries, not
+in a live session). An older Claude Code ignores the field without a warning (its hook schema drops unknown keys), so a
+crash or timeout of the hook lets the action run there.
+
 `stopbar hook --adapter auto` (the default) detects the client from the payload, so the v1.0 Claude Code settings keep
 working. An unknown or damaged payload fails closed (exit 2). The configs written by `init` pass `--adapter` explicitly.
 
@@ -83,10 +88,12 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    ```
 
    `doctor` checks Node, git, the kernel link, `config.json`, `state.json`, the event log and the hooks of every client
-   it finds (for Claude Code also `"onFailure": "block"` and `disableAllHooks`), makes a dry run of the real hook
-   pipeline on a scratch repository, and a canary: the installed hook command, as a separate process on a scratch
-   repository in the temp dir, must answer a commit on an unverified tree and the removal of a git hook with `BLOCK`.
-   `doctor` never writes the repository's `events.jsonl` or `state.json`.
+   it finds (for Claude Code also `"onFailure": "block"` and `disableAllHooks`), and makes a dry run of the real hook
+   pipeline on a scratch repository. `npx stopbar doctor --canary` (and every `--strict` run) adds a canary: the
+   installed hook command, as a separate process on a scratch repository in the temp dir, must answer a commit on an
+   unverified tree and the removal of a git hook with `BLOCK` (about a second; without the flag doctor prints
+   `canary skipped, run with --canary (or --strict)`). `doctor` never writes the repository's `events.jsonl` or
+   `state.json`.
 
 The agent must run the gate commands exactly as configured, alone and in the foreground, for example `npm test` and not
 `npm test | tail` or with `run_in_background`. For long-running gates (>10 min), run `stopbar run build` /
@@ -121,7 +128,7 @@ EOF
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget) and adds N to the budget. |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
-| `stopbar doctor [--json] [--strict]` | human, CI | Environment, config, state, hooks, a dry run and a canary of the installed hook. It only reads the repository's event log and state. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
+| `stopbar doctor [--json] [--strict] [--canary]` | human, CI | Environment, config, state, hooks and a dry run; with `--canary` or `--strict` also a canary of the installed hook (`--json`: `canary` is `skipped`, `ok` or `fail`). It only reads the repository's event log and state. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
 | `stopbar prove [--out f.json] [--lean f.lean]` | human, CI | PROVE: the inductive proof of the kernel and the 10 mutants. Exit 0 only if everything holds. `verify` is an alias. |
 | `stopbar probe [--target wrapper\|<file> \| --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]] [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir] [--regressions-only] [--check-mutants] [--mutant-runs 50] [--no-record]` | human, CI | PROBE: stateful probing of the hooks against the proven kernel (`wrapper`, needs the full package with gdp-wired), of your own model in a `.ts`, `.mts`, `.js` or `.mjs` file, or of a program in any language over NDJSON (`--cmd`, see [docs/probe.md](docs/probe.md)). `--target` and `--cmd` exclude each other. A failure is shrunk to a minimal JSON reproduction. |
 | `stopbar probe init [--lang ts\|py] [--name sample] [--out probes] [--force] [--repo <dir>]` | human, agent | Writes a starter target with 2 actions, 1 invariant and 2 mutants (`<name>.probe.ts` or `<name>_probe.py`) and prints the command that runs it. It does not overwrite a file without `--force`. |

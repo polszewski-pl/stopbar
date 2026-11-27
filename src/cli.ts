@@ -29,8 +29,10 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
   stopbar approve-shell            a human allows ONE risky or outbound call after a secret was read
   stopbar resume --extra N         a human lifts a halt and adds N to the budget
   stopbar reset                    a human starts a fresh kernel state (config and event log stay)
-  stopbar doctor [--json] [--strict]  environment, config, state, hooks, a dry run and a canary of the installed hook;
-                                   --strict: a [WARN] fails (exit 1)
+  stopbar doctor [--json] [--strict] [--canary]
+                                   environment, config, state, hooks and a dry run; --strict: a [WARN] fails (exit 1);
+                                   --canary (also run by --strict): the installed hook as a process on a scratch repo
+                                   must BLOCK dangerous calls (about a second); without it the canary is skipped
 
 Four pillars:
   PROVE   stopbar prove [--out f.json] [--lean f.lean]   inductive proof of the kernel and the 10 mutants
@@ -95,7 +97,7 @@ async function main(): Promise<{code: number; msg?: string}> {
   if (cmd === 'init') return (await import('./commands.ts')).init(o)
   if (cmd === 'upgrade') return (await import('./commands.ts')).upgrade(o)
   if (['status', 'approve-tests', 'approve-shell', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
-  if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict')})
+  if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict'), canary: o.has('canary')})
   if (cmd === 'prove' || cmd === 'verify') {
     const r = await (await import('./verify.ts')).verify({out: o.get('out'), lean: o.get('lean')})
     return {code: r.ok ? 0 : 1}

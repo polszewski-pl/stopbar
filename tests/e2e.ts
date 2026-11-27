@@ -1730,7 +1730,7 @@ for (const [name, init] of [['no-git-hooks', ['--hooks', 'local', '--no-git-hook
 }
 
 // ---------------------------------------------------------------- S47 onFailure block, disableAllHooks, canary doctor (read-only), redacted secret trigger
-say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, disableAllHooks, canary on a scratch repo, read-only; redacted READ_SECRET trigger')
+say('\nS47 Claude Code hooks fail closed (onFailure block); doctor: onFailure, disableAllHooks, opt-in canary on a scratch repo, read-only, $CLAUDE_PROJECT_DIR; redacted READ_SECRET trigger')
 {
   const repo = setupRepo('s47-canary', 3, false, ['--hooks', 'local'])
   const sf = join(repo, '.claude', 'settings.local.json')
@@ -1762,6 +1762,7 @@ say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
     j1.hooks.PreToolUse.some((m) => m.hooks.some((x) => x.command === 'echo mine' && x.onFailure === undefined)) && j1.permissions?.allow?.[0] === 'Bash(ls)', JSON.stringify(j1).slice(0, 300))
   const d1 = human(repo, 'doctor', '--strict')
   check('doctor --strict after upgrade: no hook onFailure warning, exit 0', d1.code === 0 && !/hook onFailure/.test(d1.out), line(d1.out, /WARN|FAIL/))
+  check('doctor --strict runs the canary (2 x [OK] canary)', (d1.out.match(/^\[OK {2}\] canary /gm) ?? []).length === 2, line(d1.out, /canary/))
 
   // disableAllHooks: Claude Code runs no hook at all
   writeFileSync(sf, JSON.stringify({...j1, disableAllHooks: true}, null, 2))
@@ -1783,13 +1784,18 @@ say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
   const fp = (f: string) => (existsSync(f) ? `${readFileSync(f).length}:${sha(f)}` : 'missing')
   const canaryDirs = () => readdirSync(tmpdir()).filter((n) => n.startsWith('stopbar-canary-'))
   const tmp0 = canaryDirs(), before = [fp(ef), fp(stf)]
-  const dc = human(repo, 'doctor')
-  const dcj = human(repo, 'doctor', '--json')
+  const dn = human(repo, 'doctor'), dnj = JSON.parse(human(repo, 'doctor', '--json').out) as {canary?: string; checks: {status: string; name: string}[]}
+  check('plain doctor skips the canary: one line `canary skipped, run with --canary (or --strict)`, no canary process; --json canary: "skipped"',
+    dn.code === 0 && dn.out.split('\n').filter((l) => /^\[[A-Z ]{4}\] canary /.test(l)).length === 1 && /^\[SKIP\] canary +skipped, run with --canary \(or --strict\)$/m.test(dn.out) &&
+    dnj.canary === 'skipped' && dnj.checks.filter((c) => c.name === 'canary').length === 1 && dnj.checks.find((c) => c.name === 'canary')?.status === 'SKIP' &&
+    canaryDirs().filter((n) => !tmp0.includes(n)).length === 0, line(dn.out, /canary/))
+  const dc = human(repo, 'doctor', '--canary')
+  const dcj = JSON.parse(human(repo, 'doctor', '--canary', '--json').out) as {ok: boolean; canary?: string}
   const after = [fp(ef), fp(stf)]
-  check('doctor canary: the installed hook (pinned runtime) blocks a commit on an unverified tree and a hook removal (exit 2, BLOCK)',
-    dc.code === 0 && (dc.out.match(/^\[OK {2}\] canary /gm) ?? []).length === 2 && /canary .*runtime\/bin\/stopbar\.mjs.*git commit.*BLOCK/.test(dc.out), line(dc.out, /canary/))
-  check('doctor is read-only: events.jsonl and state.json have the same size and sha256 after doctor and doctor --json',
-    before[0] !== 'missing' && before[1] !== 'missing' && after[0] === before[0] && after[1] === before[1] && dcj.code === 0, JSON.stringify({before, after}))
+  check('doctor --canary: the installed hook (pinned runtime) blocks a commit on an unverified tree and a hook removal (exit 2, BLOCK); --json canary: "ok"',
+    dc.code === 0 && (dc.out.match(/^\[OK {2}\] canary /gm) ?? []).length === 2 && /canary .*runtime\/bin\/stopbar\.mjs.*git commit.*BLOCK/.test(dc.out) && dcj.canary === 'ok' && dcj.ok === true, line(dc.out, /canary/))
+  check('doctor is read-only: events.jsonl and state.json have the same size and sha256 after doctor, doctor --json, doctor --canary and doctor --canary --json',
+    before[0] !== 'missing' && before[1] !== 'missing' && after[0] === before[0] && after[1] === before[1], JSON.stringify({before, after}))
   check('the canary scratch repo in the temp dir is removed after doctor', canaryDirs().filter((n) => !tmp0.includes(n)).length === 0, JSON.stringify(canaryDirs()))
   const fake = join(TMP, 's47-fake')
   const fakeScript = (name: string, body: string) => { mkdirSync(join(fake, name, 'bin'), {recursive: true}); writeFileSync(join(fake, name, 'bin', 'stopbar.mjs'), body); return join(fake, name, 'bin', 'stopbar.mjs').replace(/\\/g, '/') }
@@ -1799,11 +1805,19 @@ say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
     writeFileSync(sf, JSON.stringify(j, null, 2))
   }
   withScript(fakeScript('allow', 'process.exit(0)\n'))
-  const da = human(repo, 'doctor')
+  const da = human(repo, 'doctor', '--canary')
   check('doctor canary: a hook command that allows everything is [FAIL] canary (silent ALLOW)', da.code === 1 && /\[FAIL\] canary .*silent ALLOW/.test(da.out), line(da.out, /canary/))
   withScript(fakeScript('crash', 'throw new Error("boom")\n'))
-  const dx = human(repo, 'doctor')
+  const dx = human(repo, 'doctor', '--canary'), dxj = JSON.parse(human(repo, 'doctor', '--canary', '--json').out) as {canary?: string}
   check('doctor canary: a hook command that crashes is [FAIL] canary (exit 1, not a BLOCK)', dx.code === 1 && /\[FAIL\] canary .*exit 1/.test(dx.out) && !/\[OK {2}\] canary/.test(dx.out), line(dx.out, /canary/))
+  check('doctor --canary --json: a failing canary is canary: "fail"', dxj.canary === 'fail', JSON.stringify(dxj.canary))
+  // settings copied from claude-hooks.example.json: the script is named through $CLAUDE_PROJECT_DIR
+  const ex = readFileSync(join(ROOT, 'claude-hooks.example.json'), 'utf8')
+  writeFileSync(sf, ex)
+  const de = human(repo, 'doctor', '--canary')
+  check('claude-hooks.example.json ($CLAUDE_PROJECT_DIR in the command): no false [FAIL] script not found, all 4 hooks [OK], canary on the expanded script',
+    ex.includes('$CLAUDE_PROJECT_DIR') && !/script not found/.test(de.out) && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop'].every((h) => new RegExp(`\\[OK {2}\\] hook ${h} `).test(de.out)) &&
+    (de.out.match(/^\[OK {2}\] canary .*\.git\/stopbar\/runtime\/bin\/stopbar\.mjs/gm) ?? []).length === 2, line(de.out, /hook|canary/))
   writeFileSync(sf, JSON.stringify(j1, null, 2))
   check('doctor read-only also with failing canaries', fp(ef) === before[0] && fp(stf) === before[1])
 
@@ -1830,6 +1844,12 @@ say('\nS46 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
     rs.every((e) => !JSON.stringify(e).replace(/\\\\/g, '/').toLowerCase().includes(root.toLowerCase())), JSON.stringify(rs.map((e) => [e.secret, e.taintTrigger])).slice(0, 400))
   const pt = events(repo).filter((e) => e.source === 'hook-timing' && e.event === 'PreToolUse').slice(-5)
   check('the five PreToolUse calls with a secret trigger start no git process (gitCalls 0)', pt.length === 5 && pt.every((e) => e.gitCalls === 0), JSON.stringify(pt.map((e) => [e.tool, e.gitCalls])))
+  // a secret file whose name is itself a token
+  const GHP = 'ghp_1234567890abcdef1234567890abcdef1234'
+  agentRead(repo, `secrets/${GHP}.txt`)
+  const gl = events(repo).filter((e) => e.req?.op === 'READ_SECRET').at(-1)
+  check('a secret file named by a token: events.jsonl has secrets/[REDACTED].txt, never the token',
+    gl?.taintTrigger?.target === 'secrets/[REDACTED].txt' && gl?.secret?.path === 'secrets/[REDACTED].txt' && !readFileSync(ef, 'utf8').includes(GHP.slice(0, 12)), JSON.stringify(gl?.taintTrigger))
   const st = human(repo, 'status').out, att = JSON.parse(human(repo, 'attest').out)
   check('status and attest still give the reason (secret {pattern, path, tool}, now with the relative path)',
     /secret read yes \(matched \.env\* \(\.env\) in Read at rev \d+\)/.test(st) && /matched \.env\* \(\.env\) in Read/.test(att.gates?.secretReadBy ?? ''), line(st, /secret/))

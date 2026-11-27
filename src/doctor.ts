@@ -14,7 +14,7 @@ import {PKG_ROOT} from './pkg.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
 import {type EventEntry, paths, readConfig, readEvents, readState, VERSION, writeConfig, writeState} from './store.ts'
 
-type Check = {status: 'OK' | 'WARN' | 'FAIL'; name: string; detail: string}
+type Check = {status: 'OK' | 'WARN' | 'FAIL' | 'SKIP'; name: string; detail: string}
 type Ev = EventEntry
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex')
 
@@ -76,7 +76,7 @@ function checkHooks(root: string, add: (s: Check['status'], n: string, d: string
     const hs = merged[ev] ?? []
     if (!hs.length) { add('FAIL', `hook ${ev}`, `no Stopbar hook in ${files.join(' or ')}`); continue }
     if (!hs.some((h) => covers(h.matcher, tools))) { add('FAIL', `hook ${ev}`, `matcher ${JSON.stringify(hs[0].matcher)} misses some of ${tools.join(', ')}`); continue }
-    const script = /node\s+"?([^"]+?stopbar\.mjs)"?\s+hook/.exec(hs[0].command)?.[1]
+    const script = expandProjectDir(/node\s+"?([^"]+?stopbar\.mjs)"?\s+hook/.exec(hs[0].command)?.[1], root)
     if (script && !existsSync(script)) { add('FAIL', `hook ${ev}`, `script not found: ${script}`); continue }
     add('OK', `hook ${ev}`, `${hs[0].command} (${shortName(hs[0].file)})`)
   }
@@ -84,6 +84,11 @@ function checkHooks(root: string, add: (s: Check['status'], n: string, d: string
 
 const STOPBAR = /stopbar(\.mjs)?"?\s+(hook|git-hook)\b/
 const scriptOf = (cmd: string) => /node\s+"?([^"]+?stopbar\.mjs)"?\s+(?:git-)?hook/.exec(cmd)?.[1]
+/** A hook script path with `$CLAUDE_PROJECT_DIR` or `${CLAUDE_PROJECT_DIR}` (claude-hooks.example.json) replaced by the
+ *  repository root, as the shell of Claude Code expands it. */
+function expandProjectDir(script: string | undefined, root: string): string | undefined {
+  return script?.replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, root.replace(/\\/g, '/'))
+}
 const INVALID = Symbol('invalid JSON')
 /** undefined: no file; INVALID: not JSON; else the parsed value. */
 function readJsonOrInvalid(f: string): unknown {
@@ -238,7 +243,7 @@ function claudeHookScripts(root: string): string[] {
     const h = hooksIn(join(root, '.claude', n))
     if (!h || '__invalid' in h) continue
     for (const cmd of stopbarCommands({PreToolUse: h.PreToolUse}).PreToolUse ?? []) {
-      const s = scriptOf(cmd)?.replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, root.replace(/\\/g, '/'))
+      const s = expandProjectDir(scriptOf(cmd), root)
       if (s && !out.includes(s)) out.push(s)
     }
   }
@@ -312,7 +317,7 @@ function dryRun(base: string, add: (s: Check['status'], n: string, d: string) =>
 }
 
 /** `strict`: a [WARN] fails too (exit 1), for CI. The repository's event log is only read (attest hashes it). */
-export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean}): Promise<{code: number; msg: string}> {
+export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean; canary?: boolean}): Promise<{code: number; msg: string}> {
   const checks: Check[] = []
   const add = (status: Check['status'], name: string, detail: string) => { checks.push({status, name, detail}) }
   const [maj, min] = process.versions.node.split('.').map(Number)
@@ -370,12 +375,17 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     checkHooksDisabled(repo.root, add)
     const stateDir = repo.stateDir
     try { withoutGitEnv(() => dryRun(stateDir, add)) } catch (e) { add('FAIL', 'dry run', String(e)) }
-    try { canary(repo, add) } catch (e) { add('FAIL', 'canary', String(e)) }
+    // the canary starts the installed hook as a process (about a second): only on request, and always with --strict
+    if (o.canary === true || o.strict === true) { try { canary(repo, add) } catch (e) { add('FAIL', 'canary', String(e)) } }
+    else add('SKIP', 'canary', 'skipped, run with --canary (or --strict)')
   }
   const fails = checks.filter((c) => c.status === 'FAIL').length, warns = checks.filter((c) => c.status === 'WARN').length
   const strictFail = o.strict === true && warns > 0
   const ok = fails === 0 && !strictFail
-  const msg = o.json ? JSON.stringify({version: VERSION, ok, fails, warns, ...(o.strict ? {strict: true} : {}), checks}, null, 1)
+  // canary in --json: "skipped" (not asked for), "ok" (every canary check OK) or "fail"; absent without a repository
+  const cs = checks.filter((c) => c.name === 'canary')
+  const canaryStatus = !cs.length ? undefined : cs.every((c) => c.status === 'SKIP') ? 'skipped' : cs.every((c) => c.status === 'OK') ? 'ok' : 'fail'
+  const msg = o.json ? JSON.stringify({version: VERSION, ok, fails, warns, ...(o.strict ? {strict: true} : {}), ...(canaryStatus ? {canary: canaryStatus} : {}), checks}, null, 1)
     : [`stopbar doctor (Stopbar ${VERSION})${o.strict ? ' --strict' : ''}`, ...checks.map((c) => `[${c.status.padEnd(4)}] ${c.name.padEnd(18)} ${c.detail}`),
       `RESULT: ${fails ? `FAIL (${fails} problem(s), ${warns} warning(s))` : strictFail ? `FAIL (strict: ${warns} warning(s))` : `OK (${warns} warning(s))`}`].join('\n')
   return {code: ok ? 0 : 1, msg}
