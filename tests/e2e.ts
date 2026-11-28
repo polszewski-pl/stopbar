@@ -3,7 +3,7 @@
 // Usage: node tests/e2e.ts   (log: .test-out/e2e/e2e-<time>.log + events-<scenario>.jsonl; exit 1 on a failure)
 import {spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -18,8 +18,11 @@ const GIT_ENV = {GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.invalid'
 const BASH = findBash()
 const lines: string[] = []
 let failures = 0, passes = 0
+const skipped: string[] = []
 const say = (s: string) => { lines.push(s); console.log(s) }
 function check(name: string, ok: boolean, detail = '') { if (ok) passes++; else failures++; say(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? ' :: ' + detail : ''}`) }
+/** A check this machine cannot run: neither a pass nor a failure; counted apart in the RESULT line. */
+function skip(name: string, reason: string) { skipped.push(`${name}: ${reason}`); say(`  [SKIP] ${name}: ${reason}`) }
 
 /** Runs a command the way the agent's Bash tool would: in bash (Git Bash on Windows), else the system shell. */
 function run(cmd: string, cwd: string) {
@@ -1748,17 +1751,26 @@ say("\nS45 stopbar run: the gate command does not inherit PWD on Windows; a .pro
   check(`stopbar run build with PWD=C:/foo: exit 0${process.platform === 'win32' ? ', the gate command sees no inherited PWD' : ' (PWD is left as it is off Windows)'}`,
     rb.status === 0 && (process.platform === 'win32' ? seen === '<unset>' : seen !== '<no file>'), `exit ${rb.status} PWD=${seen}`)
 
-  const outside = join(tmpdir(), `stopbar-e2e-probe-${process.pid}`)
-  rmSync(outside, {recursive: true, force: true})
-  const ti = spawnSync(process.execPath, [CLI, 'probe', 'init', '--lang', 'ts', '--out', outside], {cwd: outside.replace(/[\\/][^\\/]+$/, ''), encoding: 'utf8'})
-  const file = join(outside, 'sample.probe.ts')
-  const noModules = (() => { for (let d = outside; ; d = dirname(d)) { if (existsSync(join(d, 'node_modules'))) return false; if (dirname(d) === d) return true } })()
-  const pr = spawnSync(process.execPath, [CLI, 'probe', '--target', file, '--runs', '20', '--check-mutants', '--no-record', '--work', join(outside, 'work')], {cwd: outside, encoding: 'utf8'})
-  const out = `${pr.stdout ?? ''}${pr.stderr ?? ''}`
-  check("probe --target <dir outside the package, no node_modules on the way>/sample.probe.ts (import from 'stopbar/probe'): --runs 20 --check-mutants exit 0, 2/2 killed",
-    ti.status === 0 && noModules && /from 'stopbar\/probe'/.test(readFileSync(file, 'utf8')) && pr.status === 0 && /PROBE PASS: 20\/20/.test(out) && /MUTANTS PASS: 2\/2 killed/.test(out),
-    `init ${ti.status} noModules ${noModules} probe ${pr.status} ${out.split('\n').filter((l) => /PASS|FAIL|ERR_|Error/.test(l)).join(' | ').slice(0, 300)}`)
-  rmSync(outside, {recursive: true, force: true})
+  // the probe dir needs a path with no node_modules on the way up (a node_modules there could resolve 'stopbar/probe'):
+  // the first temp root with none above it (os.tmpdir(), then /tmp and /var/tmp off Windows), on its path and real path
+  const modulesAbove = (p: string) => { for (let d = p; ; d = dirname(d)) { if (existsSync(join(d, 'node_modules'))) return join(d, 'node_modules'); if (dirname(d) === d) return null } }
+  const modulesOn = (p: string) => modulesAbove(p) ?? modulesAbove(realpathSync.native(p))
+  const roots = [...new Set([tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp', '/var/tmp'])])].filter((r) => existsSync(r))
+  const root = roots.find((r) => modulesOn(r) === null)
+  if (!root) skip("S45 probe import of 'stopbar/probe' outside any node_modules", `node_modules in ${roots.map(modulesOn).join(', ') || 'no temp dir found'}`)
+  else {
+    const outside = join(root, `stopbar-e2e-probe-${process.pid}`)
+    rmSync(outside, {recursive: true, force: true})
+    const ti = spawnSync(process.execPath, [CLI, 'probe', 'init', '--lang', 'ts', '--out', outside], {cwd: root, encoding: 'utf8'})
+    const file = join(outside, 'sample.probe.ts')
+    const noModules = existsSync(outside) && modulesOn(outside) === null
+    const pr = spawnSync(process.execPath, [CLI, 'probe', '--target', file, '--runs', '20', '--check-mutants', '--no-record', '--work', join(outside, 'work')], {cwd: outside, encoding: 'utf8'})
+    const out = `${pr.stdout ?? ''}${pr.stderr ?? ''}`
+    check("probe --target <dir outside the package, no node_modules on the way>/sample.probe.ts (import from 'stopbar/probe'): --runs 20 --check-mutants exit 0, 2/2 killed",
+      ti.status === 0 && noModules && /from 'stopbar\/probe'/.test(readFileSync(file, 'utf8')) && pr.status === 0 && /PROBE PASS: 20\/20/.test(out) && /MUTANTS PASS: 2\/2 killed/.test(out),
+      `dir ${outside} init ${ti.status} noModules ${noModules} probe ${pr.status} ${out.split('\n').filter((l) => /PASS|FAIL|ERR_|Error/.test(l)).join(' | ').slice(0, 300)}`)
+    rmSync(outside, {recursive: true, force: true})
+  }
   keepEvents(repo, 's45-run-pwd')
 }
 
@@ -1943,6 +1955,71 @@ say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit
   keepEvents(repo, 's48-commit-input')
 }
 
+// ---------------------------------------------------------------- S49 doctor's scratch repositories ignore the user's git config and git hooks
+say("\nS49 doctor --canary: the dry run and canary scratch repositories run no git hook and no command from the user's global (HOME), XDG or system git config")
+{
+  const repo = setupRepo('s49-doctor-git-config', 3, false, ['--hooks', 'local'])
+  const traps = join(TMP, 's49-traps'), fwd = (p: string) => p.replace(/\\/g, '/')
+  // prepare-commit-msg and post-commit run also with `commit --no-verify`: only an ignored hooks path keeps them out
+  const HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit']
+  const base: NodeJS.ProcessEnv = {...process.env}
+  for (const k of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'XDG_CONFIG_HOME']) delete base[k]
+  const emptyHome = join(traps, 'empty-home'); mkdirSync(emptyHome, {recursive: true})
+  /** A git config of source `src` with a core.hooksPath full of marker hooks and a clean filter (a config command that
+   *  is no hook) for every file; each one appends `<src>:<name>` to the marker file. */
+  const trap = (src: string) => {
+    const d = join(traps, src), marker = join(d, 'marker.txt')
+    mkdirSync(join(d, 'hooks'), {recursive: true})
+    for (const h of HOOKS) { writeFileSync(join(d, 'hooks', h), `#!/bin/sh\necho ${src}:${h} >> '${fwd(marker)}'\n`); chmodSync(join(d, 'hooks', h), 0o755) }
+    writeFileSync(join(d, 'clean.sh'), `#!/bin/sh\necho ${src}:clean >> '${fwd(marker)}'\nexec cat\n`); chmodSync(join(d, 'clean.sh'), 0o755)
+    writeFileSync(join(d, 'attributes'), '* filter=s49\n')
+    const cfg = `[core]\n\thooksPath = ${fwd(join(d, 'hooks'))}\n\tattributesFile = ${fwd(join(d, 'attributes'))}\n[filter "s49"]\n\tclean = '${fwd(join(d, 'clean.sh'))}'\n`
+    return {marker, cfg}
+  }
+  const sources: [string, (cfg: string) => NodeJS.ProcessEnv][] = [
+    ['global', (cfg) => { const h = join(traps, 'home'); mkdirSync(h, {recursive: true}); writeFileSync(join(h, '.gitconfig'), cfg); return {...base, HOME: h, USERPROFILE: h} }],
+    ['xdg', (cfg) => { const x = join(traps, 'xdg'); mkdirSync(join(x, 'git'), {recursive: true}); writeFileSync(join(x, 'git', 'config'), cfg); return {...base, HOME: emptyHome, USERPROFILE: emptyHome, XDG_CONFIG_HOME: x} }],
+    ['system', (cfg) => { const f = join(traps, 'system-gitconfig'); writeFileSync(f, cfg); return {...base, HOME: emptyHome, USERPROFILE: emptyHome, GIT_CONFIG_SYSTEM: f} }],
+  ]
+  const ef = join(stateDir(repo), 'events.jsonl'), stf = join(stateDir(repo), 'state.json')
+  const fp = (f: string) => (existsSync(f) ? `${readFileSync(f).length}:${sha(f)}` : 'missing')
+  const before = [fp(ef), fp(stf)]
+  const marks = (m: string) => (existsSync(m) ? readFileSync(m, 'utf8').split(/\r?\n/).filter(Boolean) : [])
+  for (const [src, envOf] of sources) {
+    const {marker, cfg} = trap(src)
+    const env = envOf(cfg)
+    // control: the same config in a plain git repository runs the marker hooks and the clean filter
+    const ctl = join(traps, `control-${src}`); mkdirSync(ctl, {recursive: true}); writeFileSync(join(ctl, 'a.txt'), 'a\n')
+    const gc = (...a: string[]) => spawnSync('git', a, {cwd: ctl, encoding: 'utf8', env: {...env, ...GIT_ENV}})
+    const seenByGit = gc('config', `--${src === 'xdg' ? 'global' : src}`, '--get', 'core.hooksPath').stdout.trim()
+    if (src === 'system' && seenByGit !== fwd(join(traps, src, 'hooks'))) {
+      skip(`S49 ${src}: GIT_CONFIG_SYSTEM`, `this git does not read GIT_CONFIG_SYSTEM (git config --system --get core.hooksPath: '${seenByGit}')`)
+      continue
+    }
+    gc('init', '-q'); gc('add', '-A'); gc('commit', '-q', '-m', 'control')
+    const want = [...HOOKS.map((h) => `${src}:${h}`), `${src}:clean`]
+    const got = marks(marker)
+    check(`S49 ${src}: control: in a plain git repository this config runs the 4 marker hooks and the clean filter`, want.every((w) => got.includes(w)), JSON.stringify(got))
+    rmSync(marker, {force: true})
+    const d = spawnSync(process.execPath, [CLI, 'doctor', '--canary', '--repo', repo], {encoding: 'utf8', cwd: TMP, env})
+    const after = marks(marker), out = `${d.stdout}${d.stderr}` // a report with a [FAIL] goes to stderr
+    check(`S49 ${src}: doctor --canary runs no hook from the core.hooksPath of this config (also none of prepare-commit-msg and post-commit, which --no-verify does not stop)`,
+      !after.some((m) => HOOKS.some((h) => m === `${src}:${h}`)), JSON.stringify(after))
+    check(`S49 ${src}: doctor --canary runs no command of this config that is not a hook (the clean filter of core.attributesFile)`, !after.includes(`${src}:clean`), JSON.stringify(after))
+    check(`S49 ${src}: doctor --canary: 9 x [OK] dry run, 2 x [OK] canary, no [FAIL] dry run or canary`,
+      (out.match(/^\[OK {2}\] dry run/gm) ?? []).length === 9 && (out.match(/^\[OK {2}\] canary /gm) ?? []).length === 2 && !/^\[FAIL\] (dry run|canary)/m.test(out),
+      `exit ${d.status}; ${out.split('\n').filter((l) => /FAIL|dry run|canary/.test(l)).join(' | ').slice(0, 400)}`)
+    // outside the scratch repositories doctor still reads this config: its core.hooksPath bypasses the Stopbar git hooks
+    check(`S49 ${src}: for the repository under check doctor still reads this config ([FAIL] hooks git names its core.hooksPath)`,
+      d.status === 1 && new RegExp(`^\\[FAIL\\] hooks git .*${fwd(join(traps, src, 'hooks')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'm').test(out),
+      `exit ${d.status}; ${out.split('\n').filter((l) => /^\[FAIL\]/.test(l)).join(' | ').slice(0, 300)}`)
+  }
+  const after = [fp(ef), fp(stf)]
+  check('S49: doctor stays read-only: events.jsonl and state.json have the same size and sha256', before[0] !== 'missing' && after[0] === before[0] && after[1] === before[1], JSON.stringify({before, after}))
+  rmSync(traps, {recursive: true, force: true, maxRetries: 5})
+  keepEvents(repo, 's49-doctor-git-config')
+}
+
 // ---------------------------------------------------------------- S12 (last: over all hook calls)
 say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never exit 1')
 {
@@ -1960,7 +2037,8 @@ say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never
   say(`  hook processes: ${ms.length}, wall p50 ${ms[Math.floor(ms.length * 0.5)].toFixed(0)} ms, p95 ${ms[Math.floor(ms.length * 0.95)].toFixed(0)} ms (E2E machine, incl. spawn)`)
 }
 
-say(`\nRESULT: ${failures === 0 ? 'ALL PASS' : failures + ' FAIL'} (${passes} passed, ${failures} failed)`)
+for (const s of skipped) say(`SKIPPED ${s}`)
+say(`\nRESULT: ${failures === 0 ? 'ALL PASS' : failures + ' FAIL'} (${passes} passed, ${failures} failed, ${skipped.length} skipped)`)
 writeFileSync(join(OUT, `e2e-${stamp}.log`), lines.join('\n') + '\n')
 say(`log: ${join(OUT, `e2e-${stamp}.log`)}`)
 process.exitCode = failures ? 1 : 0

@@ -207,25 +207,36 @@ function checkWslBash(cmds: string[], add: (s: Check['status'], n: string, d: st
 // doctor runs inside a git hook. With them, the scratch repository's git init, add and commit and its Stopbar state went
 // into the repository under check (1.0.0-1.2.2). The scratch repository never sees them.
 const GIT_ENV = /^GIT_/i
-/** process.env without the GIT_* variables, for a child process that works on a scratch repository. */
-const scratchEnv = (): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(process.env).filter(([k]) => !GIT_ENV.test(k)))
-/** Runs `f` with the GIT_* variables removed from process.env (in-process git calls inherit it), then puts them back. */
-function withoutGitEnv<T>(f: () => T): T {
+// The user's global (~/.gitconfig, XDG) and system git config can set core.hooksPath, hook templates, filters and
+// other commands: the scratch repositories ran the user's pre-commit and such commands (1.0.0-1.2.3). Their git reads no
+// global config (/dev/null; NUL on Windows, where Git for Windows cannot open os.devNull) and no system config.
+const NO_USER_GIT_CONFIG = {GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: '1'}
+/** process.env without the GIT_* variables and without the user's git config, for a child process that works on a
+ *  scratch repository. */
+const scratchEnv = (): NodeJS.ProcessEnv => ({...Object.fromEntries(Object.entries(process.env).filter(([k]) => !GIT_ENV.test(k))), ...NO_USER_GIT_CONFIG})
+/** Runs `f` with the GIT_* variables removed from process.env and the user's git config turned off (in-process git calls
+ *  inherit process.env), then puts process.env back as it was. */
+function withScratchGitEnv<T>(f: () => T): T {
   const saved = Object.entries(process.env).filter(([k]) => GIT_ENV.test(k))
   for (const [k] of saved) delete process.env[k]
-  try { return f() } finally { for (const [k, v] of saved) process.env[k] = v }
+  Object.assign(process.env, NO_USER_GIT_CONFIG)
+  try { return f() } finally {
+    for (const k of Object.keys(NO_USER_GIT_CONFIG)) delete process.env[k]
+    for (const [k, v] of saved) process.env[k] = v
+  }
 }
 
-/** A scratch Stopbar repository in `dir` (one base commit, fresh config and state), built without the GIT_* variables.
- *  Refuses a directory that git does not resolve to itself, so no Stopbar state is written into another repository. */
+/** A scratch Stopbar repository in `dir` (one base commit, fresh config and state), built without the GIT_* variables,
+ *  without the user's git config and without git hooks. Refuses a directory that git does not resolve to itself, so no
+ *  Stopbar state is written into another repository. */
 function scratchRepo(dir: string): Repo {
-  return withoutGitEnv(() => {
+  return withScratchGitEnv(() => {
     mkdirSync(join(dir, 'src'), {recursive: true}); mkdirSync(join(dir, 'tests'), {recursive: true})
-    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=stopbar-doctor', '-c', 'user.email=doctor@stopbar.invalid', '-c', 'commit.gpgsign=false', ...a],
+    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=stopbar-doctor', '-c', 'user.email=doctor@stopbar.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...a],
       {cwd: dir, stdio: 'ignore', env: scratchEnv()})
     writeFileSync(join(dir, 'src', 'a.mjs'), 'export const a = 1\n')
     writeFileSync(join(dir, 'tests', 'a.test.mjs'), 'export {}\n')
-    g('init', '-q'); g('add', '-A'); g('commit', '-q', '-m', 'base')
+    g('init', '-q'); g('add', '-A'); g('commit', '-q', '--no-verify', '-m', 'base')
     const repo: Repo = findRepo(dir)
     // the temp dir may be a link (macOS /var -> /private/var): compare real paths, without case on Windows
     const real = (p: string) => { const r = realpathSync.native(p); return process.platform === 'win32' ? r.toLowerCase() : r }
@@ -287,7 +298,7 @@ function canary(repo: Repo, add: (s: Check['status'], n: string, d: string) => v
 }
 
 /** The real hook pipeline (in process) on a scratch repository inside <git-dir>/stopbar/doctor-run, without the GIT_*
- *  variables (see scratchRepo). */
+ *  variables and without the user's git config (see scratchRepo). */
 function dryRun(base: string, add: (s: Check['status'], n: string, d: string) => void) {
   const dir = join(base, 'doctor-run')
   rmSync(dir, {recursive: true, force: true})
@@ -374,7 +385,7 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     if (claudeHas || (others.clients === 0 && (others.git === 0 || wantClaude))) checkHooks(repo.root, add)
     checkHooksDisabled(repo.root, add)
     const stateDir = repo.stateDir
-    try { withoutGitEnv(() => dryRun(stateDir, add)) } catch (e) { add('FAIL', 'dry run', String(e)) }
+    try { withScratchGitEnv(() => dryRun(stateDir, add)) } catch (e) { add('FAIL', 'dry run', String(e)) }
     // the canary starts the installed hook as a process (about a second): only on request, and always with --strict
     if (o.canary === true || o.strict === true) { try { canary(repo, add) } catch (e) { add('FAIL', 'canary', String(e)) } }
     else add('SKIP', 'canary', 'skipped, run with --canary (or --strict)')
