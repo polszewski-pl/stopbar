@@ -7,7 +7,14 @@ import {FailClosed, type Repo} from './repo.ts'
 
 export const VERSION = '1.2.3'
 export type KState = {scalars: Record<string, number>; maps: Record<string, unknown>}
-export type Saved = {version: 2; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}}
+export type Gate = 'build' | 'test'
+/** A counted run of a gate that has started and has no saved result yet: its id, and the revision and snapshot it runs on. */
+export type GateRun = {id: string; rev: number; snapshot: string}
+/** Open gate runs (since 1.3.0, optional: a state.json of 1.2.x has none) and `done`: the ids of the last runs that were
+ *  closed or replaced by a newer run, whose late results are not recorded. */
+export type Runs = {build?: GateRun; test?: GateRun; done?: string[]}
+export type Saved = {version: 2; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs}
+export const MAX_DONE_RUNS = 16
 
 const files = (r: Repo) => ({
   config: join(r.stateDir, 'config.json'), state: join(r.stateDir, 'state.json'),
@@ -96,6 +103,22 @@ export function validateState(s: unknown): Saved {
     if (!isNat(v)) bad(`kernel field ${f.name} must be a natural number`)
     if (f.kind === 'bool' && v > 1) bad(`kernel field ${f.name} must be 0 or 1`)
     if (f.kind === 'oneOf' && v >= f.values!.length) bad(`kernel field ${f.name} out of range`)
+  }
+  if (o.runs !== undefined) {
+    const r = o.runs as Record<string, unknown>
+    if (!r || typeof r !== 'object' || Array.isArray(r)) bad('runs must be an object')
+    const id = (x: unknown) => typeof x === 'string' && x.length > 0 && x.length <= 256
+    for (const [key, v] of Object.entries(r)) {
+      if (key === 'done') {
+        if (!Array.isArray(v) || v.length > MAX_DONE_RUNS || !v.every(id)) bad(`runs.done must be a list of at most ${MAX_DONE_RUNS} run ids`)
+        continue
+      }
+      if (key !== 'build' && key !== 'test') bad(`unknown gate in runs: ${key}`)
+      const a = v as GateRun
+      if (!a || typeof a !== 'object' || !id(a.id) || !isNat(a.rev) || a.rev < 1 || typeof a.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.snapshot) || Object.keys(a).length !== 3) {
+        bad(`runs.${key} must be {id, rev, snapshot}`)
+      }
+    }
   }
   return o
 }

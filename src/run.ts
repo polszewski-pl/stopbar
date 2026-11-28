@@ -3,10 +3,9 @@
 // synced before the run; the result is recorded at that revision and a change made during the run is counted after it,
 // so a run never passes a revision it did not see.
 import {spawnSync} from 'node:child_process'
-import {decode} from './engine.ts'
-import {runEvent} from './hook.ts'
+import {runEvent, runHint} from './hook.ts'
 import {findRepo} from './repo.ts'
-import {readConfig, readState} from './store.ts'
+import {readConfig} from './store.ts'
 
 type Opts = {get: (name: string) => string | undefined}
 
@@ -28,17 +27,24 @@ export function runGate(which: string, o: Opts): {code: number; msg?: string} {
   const cfg = readConfig(repo)
   const command = which === 'build' ? cfg.buildCmd : cfg.fullTestCmd
   const meta = (event: string) => ({adapter: 'run', rawKeys: [], event})
-  const before = runEvent({hook_event_name: 'PostToolUse', cwd: repo.root, tool_name: 'Bash', tool_input: {command: ':'}, tool_response: {exitCode: 0}, stopbar: meta('sync')})
-  if (before.code !== 0 && /FAIL-CLOSED|halted/.test(before.msg ?? '')) return {code: 2, msg: before.msg}
-  const s0 = readState(repo)
-  const expectedSnapshot = s0.snapshot, expectedRev = decode(s0.kernel).treeRev
+  // the sync before the run also saves its start: until the result is saved, an earlier pass of this gate allows no commit
+  const before = runEvent({hook_event_name: 'PostToolUse', cwd: repo.root, tool_name: 'Bash', tool_input: {command: ':'}, tool_response: {exitCode: 0}, stopbar: {...meta('sync'), start: which}})
+  const started = before.facts?.started
+  if (!started) return {code: 2, msg: before.msg ?? `stopbar run ${which}: the start of the run could not be saved; \`${command}\` was not started`}
   const r = spawnSync(command, {cwd: repo.root, shell: true, stdio: 'inherit', env: gateEnv(process.env)})
   const exit = r.status ?? 1
   const after = runEvent({hook_event_name: exit === 0 ? 'PostToolUse' : 'PostToolUseFailure', cwd: repo.root, tool_name: 'Bash', tool_input: {command},
-    tool_response: {exitCode: exit}, stopbar: {...meta(which), expectedSnapshot, expectedRev}})
-  const stale = /working tree changed while/.test(after.msg ?? '')
-  const msg = stale
-    ? `stopbar run ${which}: \`${command}\` exited ${exit}, but was not recorded\n${after.msg}`
-    : `stopbar run ${which}: \`${command}\` exited ${exit}; recorded as ${exit === 0 ? 'a pass' : 'a failure'}${after.msg ? `\n${after.msg}` : ''}`
-  return {code: !stale && exit === 0 && after.code === 0 ? 0 : exit || 2, msg}
+    tool_response: {exitCode: exit}, stopbar: {...meta(which), attempt: started.id, expectedSnapshot: started.snapshot, expectedRev: started.rev}})
+  // the outcome comes from what the handler saved, not from its message: the exit code of the command, whether its
+  // result is in state.json, and an error after that (the hook-timing entry alone is diagnostics)
+  const f = after.facts ?? {}
+  const head = `stopbar run ${which}: \`${command}\` exited ${exit}`
+  if (f.saved) {
+    const diagOnly = after.diag !== undefined && f.code === 0
+    const tail = diagOnly ? `WARN (stopbar): the result is saved; only the diagnostic hook-timing entry could not be written (${after.diag})`
+      : f.failed ? `WARN (stopbar): the result is saved, but a later step of the same hook call failed:\n${after.msg}` : after.msg
+    return {code: exit !== 0 ? exit : after.code === 0 || diagOnly ? 0 : 2, msg: `${head}; recorded as ${f.saved.passed ? 'a pass' : 'a failure'}${tail ? `\n${tail}` : ''}`}
+  }
+  if (f.skipped) return {code: exit || 2, msg: `${head}, but was not recorded\n${after.msg ?? ''}`.trimEnd()}
+  return {code: 2, msg: `${head}, but the result was not saved: the ${which} gate stays unconfirmed and allows no commit; re-run \`${runHint(cfg, which)}\`${after.msg ? `\n${after.msg}` : ''}`}
 }

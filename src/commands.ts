@@ -6,10 +6,10 @@ import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
-import {classifyChanges, whyBlocked} from './hook.ts'
+import {classifyChanges, openRuns, whyBlocked} from './hook.ts'
 import {CODE_PARTS, PKG_ROOT} from './pkg.ts'
 import {changesSinceRef, findRepo, forgetSnapshots, hasRefTree, markCounted, type Repo, type Snap, snapshot} from './repo.ts'
-import {appendEvent, paths, readConfig, readEvents, readState, type Saved, VERSION, withLock, writeConfig, writeState} from './store.ts'
+import {appendEvent, type Gate, paths, readConfig, readEvents, readState, type Saved, VERSION, withLock, writeConfig, writeState} from './store.ts'
 
 export type Out = {code: number; msg?: string}
 
@@ -193,19 +193,21 @@ export function secretReason(repo: Repo): {text: string; pattern?: string; path?
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
 function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null): string {
   const v = decode(s.kernel)
+  const open = openRuns(s)
   const yn = (b: boolean) => (b ? 'yes' : 'no')
-  const ok = (rev: number) => (rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
+  const ok = (rev: number, g: Gate) => (open.includes(g) ? `not confirmed: the run started at revision ${v.treeRev} has no saved result`
+    : rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
   const uncounted = now.id !== s.snapshot
-  const green = v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted
-  const commit = v.halted ? 'blocked: session halted' : !green ? `blocked: ${whyBlocked(v, cfg)}`
+  const green = v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
+  const commit = v.halted ? 'blocked: session halted' : !green ? `blocked: ${whyBlocked(v, cfg, open)}`
     : uncounted ? 'blocked: uncommitted working-tree changes not yet counted (run build and full tests on the current tree)' : 'allowed'
   const torn = readEvents(repo).torn.length
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
     `revision   ${v.treeRev}   (tree ${s.snapshot.slice(0, 12)})${cfg.baseRef ? `   base ref ${cfg.baseRef}` : ''}`,
     ...(uncounted ? [`           working tree has uncounted changes since revision ${v.treeRev}; gates will be re-checked on the next hook`] : []),
-    `build      ${ok(v.buildOkRev)}      (${cfg.buildCmd})`,
-    `full tests ${ok(v.testsOkRev)}      (${cfg.fullTestCmd})`,
+    `build      ${ok(v.buildOkRev, 'build')}      (${cfg.buildCmd})`,
+    `full tests ${ok(v.testsOkRev, 'test')}      (${cfg.fullTestCmd})`,
     `tainted    ${yn(v.testsTainted)}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
     ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\` (or \`stopbar approve-tests\`)`] : []),
     `session    ${v.halted ? 'HALTED' : 'running'}   spent ${v.spent}/${v.capNow}   test failures ${v.testFails}/${s.params.maxRetries}   build failures ${v.buildFails}/${s.params.maxRetries}`,
@@ -237,7 +239,10 @@ export function human(cmd: string, o: Opts): Out {
       // Read-only; a baseRef that no longer resolves fails closed, as in the hooks.
       const differs = decode(s.kernel).testsTainted && cfg.baseRef && cfg.baseRef !== 'HEAD' ? dirtyTests(repo, cfg, now).suspicious : null
       return {code: 0, msg: o.has('json') ? JSON.stringify({version: VERSION, repo: repo.root, stateDir: repo.stateDir, config: cfg, stopGate: cfg.stopGate ?? 'block', ...(cfg.requireRun ? {requireRun: true} : {}), snapshot: s.snapshot, params: s.params, kernel: decode(s.kernel),
-        secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs}, null, 1) : statusText(repo, cfg, s, now, differs)}
+        secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
+        // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
+        // so its pass in `kernel` allows no commit
+        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev}))}, null, 1) : statusText(repo, cfg, s, now, differs)}
     }
     let res: Out
     if (cmd === 'approve-tests') {

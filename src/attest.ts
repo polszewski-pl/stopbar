@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto'
 import {existsSync, readFileSync} from 'node:fs'
 import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
-import {whyBlocked} from './hook.ts'
+import {openRuns, whyBlocked} from './hook.ts'
 import {findRepo, git, snapshot} from './repo.ts'
 import {paths, readConfig, readState, VERSION, withLock} from './store.ts'
 
@@ -68,16 +68,19 @@ export function attestation(repoDir: string) {
         treeSnapshot: e.treeSnapshot ?? null, atCurrentSnapshot: e.treeSnapshot === now.id, summarySha256: e.summarySha256 ?? null, line, ts: e.ts ?? null}
     })
 
-    const commitNow = !v.halted && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted
+    // a gate with a run at this revision without a saved result is not passed, whatever an earlier run left in the kernel
+    const open = openRuns(s)
+    const commitNow = !v.halted && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
     return {
       stopbar: VERSION,
       kernel: MACHINE,
       repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
         stopGate: cfg.stopGate ?? 'block', ...(cfg.cliCmd ? {cliCmd: cfg.cliCmd} : {}), ...(cfg.requireRun ? {requireRun: true} : {})},
-      gates: {build: v.buildOkRev === v.treeRev, fullTests: v.testsOkRev === v.treeRev, tainted: v.testsTainted, secretRead: v.secretTainted,
+      gates: {build: v.buildOkRev === v.treeRev && !open.includes('build'), fullTests: v.testsOkRev === v.treeRev && !open.includes('test'),
+        ...(open.length ? {unconfirmed: open} : {}), tainted: v.testsTainted, secretRead: v.secretTainted,
         ...(v.secretTainted ? {secretReadBy: secretReason(repo)?.text ?? 'not in the event log'} : {}),
-        shellApprovalHeld: v.shellToken, halted: v.halted, commitAllowedNow: commitNow, ...(commitNow ? {} : {why: v.halted ? 'session halted' : whyBlocked(v, cfg)}),
+        shellApprovalHeld: v.shellToken, halted: v.halted, commitAllowedNow: commitNow, ...(commitNow ? {} : {why: v.halted ? 'session halted' : whyBlocked(v, cfg, open)}),
         budget: {spent: v.spent, cap: v.capNow}, failures: {tests: v.testFails, builds: v.buildFails}},
       humanActions: approvals,
       probes,
