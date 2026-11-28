@@ -1909,6 +1909,40 @@ say('\nS47 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
   keepEvents(repo, 's47-canary')
 }
 
+// ---------------------------------------------------------------- S48
+say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit, also with green gates; branch refs and git-managed paths')
+{
+  const repo = setupRepo('s48-commit-input')
+  const MARK = 'synthetic-marker-not-a-secret-3a'
+  writeFileSync(join(repo, '.env'), `API_TOKEN=${MARK}\n`) // ignored by .gitignore, never read by the hook
+  agentWrite(repo, 'msg.txt', 'add msg file\n')
+  agentBash(repo, 'node build.mjs'); agentBash(repo, 'node --test'); agentBash(repo, 'git add msg.txt')
+  const v0 = status(repo)
+  check('gates green before the commit attempts', v0.buildOkRev === v0.treeRev && v0.testsOkRev === v0.treeRev && !v0.testsTainted && !v0.secretTainted, JSON.stringify(v0))
+  const n = commits(repo), ef = join(stateDir(repo), 'events.jsonl')
+  const RAW = 'git commit -q -F .env'
+  const b = hook(repo, 'PreToolUse', 'Bash', {command: RAW})
+  const v1 = status(repo)
+  check('git commit -F .env: BLOCK (exit 2) with the pattern, no commit, no secret taint, no COMMIT step',
+    b.code === 2 && /^BLOCK \(stopbar\)/.test(b.msg) && b.msg.includes('.env*') && commits(repo) === n && v1.secretTainted === false && v1.commitExecuted === v0.commitExecuted, b.msg)
+  const raw = readFileSync(ef, 'utf8')
+  const be = events(repo).filter((e) => e.source === 'pre' && e.wrapper === 'BLOCK').at(-1)
+  check('the refusal is logged redacted: pattern and target, no raw command, no file content',
+    be?.pattern === '.env*' && be?.target === '.env' && !('command' in (be ?? {})) && !raw.includes(RAW) && !raw.includes(MARK) && !b.msg.includes(RAW) && !b.msg.includes(MARK), JSON.stringify(be))
+  for (const c of ['git commit -q --file=.env', 'git commit -q -F.env', 'git commit -qaF .env']) check(`${c}: BLOCK`, hook(repo, 'PreToolUse', 'Bash', {command: c}).code === 2)
+  const ok = hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q -F msg.txt'})
+  check('git commit -F msg.txt with green gates: ALLOW (the normal commit gate)', ok.code === 0 && status(repo).secretTainted === false, ok.msg)
+  for (const c of ["git update-ref refs/heads/main 'stash@{0}'", 'git branch -f main HEAD', 'git reset --hard HEAD~1', 'git symbolic-ref HEAD refs/heads/x', 'rm -rf "$(git rev-parse --git-path hooks)"']) {
+    const r = hook(repo, 'PreToolUse', 'Bash', {command: c})
+    check(`${c}: BLOCK with "Ask the human"`, r.code === 2 && /Ask the human/.test(r.msg), r.msg)
+  }
+  for (const c of ['git stash list', 'git reset --soft HEAD', 'git rev-parse --show-toplevel', 'git branch nowa']) check(`${c}: allowed`, hook(repo, 'PreToolUse', 'Bash', {command: c}).code === 0)
+  // the 14 calls above without the allowed commit (index 4), which counts the tree before the COMMIT step
+  const pt = events(repo).filter((e) => e.source === 'hook-timing' && e.event === 'PreToolUse').slice(-14).filter((_, i) => i !== 4)
+  check('the stage 3A refusals and shell calls start no git process (gitCalls 0)', pt.length === 13 && pt.every((e) => e.gitCalls === 0), JSON.stringify(pt.map((e) => e.gitCalls)))
+  keepEvents(repo, 's48-commit-input')
+}
+
 // ---------------------------------------------------------------- S12 (last: over all hook calls)
 say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never exit 1')
 {

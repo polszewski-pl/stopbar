@@ -137,6 +137,20 @@ const makerHint = (via: K.CommitMaker) =>
     : via === 'am' ? 'To only bring the changes into the working tree, run `git apply <patch>`, then the build and full tests, then `git commit`.'
       : 'Write commits with `git commit` after the build and full tests.'
 
+/** The refusal of a commit that would read a secret input file (classifyBash `input`, since 1.3.0): the message and the
+ *  event say the option, the secret pattern and the redacted target only, never the command or the file content. The
+ *  file is not read, so this is no READ_SECRET step (secretTainted stays as it is). */
+export function commitInputRefusal(k: {via?: K.CommitMaker; input?: K.CommitInput}, root: string): {msg: string; event: Record<string, unknown>} {
+  const i = k.input ?? {option: '?', token: '?', pattern: '?'}
+  const target = redactSecretTarget(i.token, root)
+  const from = i.pattern === 'expansion' ? `a path from an expansion (${target}), which Stopbar cannot check` : `${target}, which matches the secret pattern ${i.pattern}`
+  const what = i.option === 'mailbox' ? 'a mailbox' : `the file of ${i.option}`
+  return {
+    msg: block(`\`git ${k.via ?? 'commit'}\` would read ${what} from ${from}. A protected or secret file must not become commit content: refused before the command runs and before the file is read. Write the message with -m or in a file outside the secret paths. Ask the human.`).msg!,
+    event: {source: 'pre', wrapper: 'BLOCK', reason: 'commit input file is a secret path', option: i.option, pattern: i.pattern, target},
+  }
+}
+
 function isBackgroundInput(ti: Record<string, unknown>): boolean {
   return ti.run_in_background === true || ti.run_in_background === 'true' || ti.background === true
 }
@@ -213,6 +227,7 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       return {code: 0} // the result is recorded in PostToolUse
     }
     if (k.kind === 'commit') {
+      if (k.input) { const r = commitInputRefusal(k, repo.root); appendEvent(repo, {...r.event, tool}); return {code: 2, msg: r.msg} }
       syncTree(ctx, 0, 'pre:commit-sync') // a change nobody reported (background job, human edit) is counted first
       const {after} = step(ctx, {op: 'COMMIT', cost}, `pre:${tool}:commit${k.heredoc ? ':heredoc' : ''}${k.via ? `:${k.via}` : ''}`)
       if (after.decision !== 'ALLOW') {

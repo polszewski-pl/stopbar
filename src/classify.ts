@@ -419,10 +419,74 @@ function globView(cmd: string): string {
 }
 export const mentionsSecret = (cmd: string, paths: Paths, exists?: (p: string) => boolean) => secretInCommand(cmd, paths, exists) !== null
 
+// ---------------------------------------------------------------- commit input files (since 1.3.0)
+// A file git reads into the commit: the message (`-F`, `--file`, `-t`, `--template`), the pathspec list
+// (`--pathspec-from-file`) and the mailboxes of `git am`. Per subcommand: the short options that take a value, those among
+// them that name an input file, the short options whose value is only attached (`-u<mode>`, `-S<key>`), and the long
+// options that name an input file with the shortest prefix git accepts for them.
+type InputSpec = {value: string; file: string; attached: string; long: [string, number][]; mailboxes?: boolean}
+const INPUT_SPECS: Record<string, InputSpec> = {
+  commit: {value: 'mFCct', file: 'Ft', attached: 'uS', long: [['--file', 5], ['--template', 4], ['--pathspec-from-file', 12]]},
+  merge: {value: 'mFsX', file: 'F', attached: 'S', long: [['--file', 5]]},
+  'commit-tree': {value: 'mFp', file: 'F', attached: 'S', long: [['--file', 5]]},
+  am: {value: '', file: '', attached: 'CpS', long: [], mailboxes: true},
+}
+/** A commit input file that is a secret path (`pattern`: the secret pattern it matched, or `expansion` when the path comes
+ *  from an expansion and is unknown). `option`: the option that names it (`mailbox` for `git am`). */
+export type CommitInput = {option: string; token: string; pattern: string}
+type Word = {raw: string; w: string; dyn: boolean}
+
+/** The first input file of a single git commit-writing command that is a secret path, or null. Text only. */
+export function commitInput(part: string, paths: Paths, shell: 'bash' | 'powershell' = 'bash'): CommitInput | null {
+  const ws: Word[] = shellWords(part).map((raw) => ({raw, w: unquoteShellWords(raw), dyn: /[$`]/.test(raw.replace(/'[^']*'/g, ''))}))
+  const check = (option: string, v: Word | undefined): CommitInput | null => {
+    if (!v || v.w === '-') return null
+    if (v.dyn) return {option, token: v.w, pattern: 'expansion'}
+    const hit = secretInCommand(v.raw, paths, () => true, shell)
+    return hit ? {option, token: hit.token, pattern: hit.pattern} : null
+  }
+  for (let i = 0; i < ws.length; i++) {
+    if (!/^git(?:\.exe)?$/i.test(norm(ws[i].w).split('/').pop()!)) continue
+    let j = i + 1
+    while (j < ws.length && ws[j].w.length > 1 && ws[j].w.startsWith('-')) j += GIT_OPT_ARG.test(ws[j].w) ? 2 : 1
+    const spec = INPUT_SPECS[(ws[j]?.w ?? '').toLowerCase()]
+    if (!spec) continue
+    for (let k = j + 1; k < ws.length; k++) {
+      const {w, dyn} = ws[k]
+      if (w.length === 1 && ';&|()\n'.includes(w)) break
+      if (w === '--' && !dyn) break
+      if (w.startsWith('--')) {
+        const eq = w.indexOf('='), name = eq < 0 ? w : w.slice(0, eq)
+        const long = spec.long.find(([o, min]) => name.length >= min && o.startsWith(name))
+        if (long) {
+          const hit = check(long[0], eq < 0 ? ws[++k] : {raw: w.slice(eq + 1), w: w.slice(eq + 1), dyn})
+          if (hit) return hit
+        }
+        continue
+      }
+      if (w.length > 1 && w[0] === '-') {
+        for (let c = 1; c < w.length; c++) {
+          if (spec.attached.includes(w[c])) break
+          if (!spec.value.includes(w[c])) continue
+          const rest = w.slice(c + 1)
+          const v = rest ? {raw: rest, w: rest, dyn} : ws[++k]
+          const hit = spec.file.includes(w[c]) ? check(`-${w[c]}`, v) : null
+          if (hit) return hit
+          break
+        }
+        continue
+      }
+      if (spec.mailboxes) { const hit = check('mailbox', ws[k]); if (hit) return hit }
+    }
+  }
+  return null
+}
+
 export type BashKind =
   | {kind: 'build'} | {kind: 'fulltest'}
-  // `via`: the command writes a commit through cherry-pick, merge, revert, am or commit-tree (absent for git commit / push)
-  | {kind: 'commit'; heredoc: boolean; push: boolean; via?: CommitMaker} | {kind: 'commit-chained'; reason: string; via?: CommitMaker}
+  // `via`: the command writes a commit through cherry-pick, merge, revert, am or commit-tree (absent for git commit / push);
+  // `input` (since 1.3.0): a file the command reads into the commit is a secret path (refused before it runs)
+  | {kind: 'commit'; heredoc: boolean; push: boolean; via?: CommitMaker; input?: CommitInput} | {kind: 'commit-chained'; reason: string; via?: CommitMaker}
   | {kind: 'gate-chained'; gate: string; reason: string}
   | {kind: 'shell'; risky: boolean; partialTests: boolean; secret: SecretHit | null}
 
@@ -435,7 +499,8 @@ export function classifyBash(cmd: string, cfg: Pick<Config, 'buildCmd' | 'fullTe
     const maker = gitTexts(part).some((t) => COMMIT_RE.test(t)) ? null : commitMaker(part)
     const via = maker ? {via: maker} : {}
     if (scan.chain) return {kind: 'commit-chained', reason: scan.reason ?? 'chain', ...via}
-    return {kind: 'commit', heredoc: !!scan.heredoc, push: isPushCmd(c), ...via}
+    const input = commitInput(part, cfg.paths, shell)
+    return {kind: 'commit', heredoc: !!scan.heredoc, push: isPushCmd(c), ...via, ...(input ? {input} : {})}
   }
   // a gate command with operators (`node --test; echo $?`, `|| true`, `| tail`) hides its exit status: blocked in PreToolUse
   if (scan.chain) {
@@ -521,6 +586,8 @@ const AGENT_DIRS: [RegExp, string][] = [[SEG('.claude'), '.claude'], [SEG('.curs
 const HOOK_MANAGERS: [RegExp, string][] = [[SEG('.husky'), '.husky'], [SEG('.lefthook'), '.lefthook'],
   [/(^|[^a-z0-9_.\-])\.?lefthook(?:-local)?\.ya?ml([^a-z0-9_\-]|$)/i, 'lefthook*.yml']]
 const LEFTHOOK_FILES = ['lefthook', '.lefthook', 'lefthook-local', '.lefthook-local'].flatMap((b) => [`${b}.yml`, `${b}.yaml`])
+// the git hooks Stopbar installs, by name (find -name) and inside a hooks directory (find -path '*/hooks/*'), since 1.3.0
+const GIT_HOOK_FILES = ['pre-commit', 'pre-push', 'hooks/pre-commit', 'hooks/pre-push']
 const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const PATH_END = String.raw`(?=[/\s'";&|)<>]|$)`
 
@@ -563,6 +630,121 @@ const guardReason = (d: string) => d === '.git' ? 'Stopbar state, git hooks, git
 const PWD_ONE = String.raw`\$\(\s*pwd(?:\s+-[LP])?\s*\)|\$\{PWD\}|\$PWD(?!\w)|\x60\s*pwd(?:\s+-[LP])?\s*\x60`
 const PWD_FORMS = new RegExp(`"(?:${PWD_ONE})"|${PWD_ONE}`, 'g')
 export const normPwd = (cmd: string) => cmd.replace(PWD_FORMS, '.')
+
+/** Since 1.3.0: `$(git rev-parse --git-dir)`, `--absolute-git-dir` and `--git-common-dir` (also in backticks and double
+ *  quotes, and for PowerShell `(git rev-parse ...)`) as `.git`; `--git-path <x>` as `.git/<x>`. Other rev-parse options
+ *  may stand before the target (`--path-format=absolute`). For the self-protection scans only: nothing is run. */
+const RP_CMD = String.raw`\bgit(?:\.exe)?${GIT_GLOBALS}\s+rev-parse(?:\s+--[\w-]+(?:=${GV})?)*?\s+(?:--(?:absolute-git-dir|git-dir|git-common-dir)|--git-path(?:=|\s+)(${GV}))[^)\x60\n]*?`
+const GITDIR_BASH = new RegExp(String.raw`\$\(\s*${RP_CMD}\s*\)|\x60\s*${RP_CMD}\s*\x60`, 'gi')
+const GITDIR_PS = new RegExp(String.raw`\$?\(\s*${RP_CMD}\s*\)`, 'gi')
+export const normGitDir = (cmd: string, shell: 'bash' | 'powershell' = 'bash') =>
+  cmd.replace(shell === 'bash' ? GITDIR_BASH : GITDIR_PS, (_m, a?: string, b?: string) => {
+    const x = a ?? b
+    return x ? `.git/${unquoteShellWords(x)}` : '.git'
+  })
+
+// ---------------------------------------------------------------- branch refs moved without `git commit` (since 1.3.0)
+// `git update-ref`, a forced branch operation, `git reset` to another commit and `git symbolic-ref` put a branch tip or
+// HEAD on a commit the commit gate never checked (`git stash` + `git update-ref refs/heads/main 'stash@{0}'`). Text
+// only, no git process: an expansion in the arguments, an abbreviated or clustered flag and a target that may be a
+// commit fail closed.
+const REF_RE_G = new RegExp(String.raw`\bgit(?:\.exe)?${GIT_GLOBALS}\s+(update-ref|branch|checkout|switch|reset|symbolic-ref)(?![\w.\-/\\])`, 'gi')
+const RESET_MODES = ['--soft', '--mixed', '--hard', '--merge', '--keep']
+const HEAD_ANCESTOR = /^(?:HEAD|@)(?:~\d*|\^\d*)+$/
+
+/** The ref a write names is a branch or HEAD: `HEAD`, `@`, `refs/heads/*` (any case: Windows), or a name outside
+ *  `refs/` (fail closed) other than a pseudo-ref such as ORIG_HEAD. */
+function isBranchRef(ref: string): boolean {
+  const r = posix.normalize(norm(ref)).toLowerCase()
+  if (r === 'head' || r === '@' || r.startsWith('refs/heads/')) return true
+  if (r.startsWith('refs/')) return false
+  return !/^[a-z_]+_head$/.test(r)
+}
+/** A short option cluster (`-fq`) holds one of `letters`; `stop` are the options whose value is the rest of the word. */
+function clusterHas(a: string, letters: string, stop: string): boolean {
+  if (a.length < 2 || a[0] !== '-' || a[1] === '-') return false
+  for (const c of a.slice(1)) { if (stop.includes(c)) return false; if (letters.includes(c)) return true }
+  return false
+}
+const longIs = (a: string, opt: string, min: number) => { const n = a.split('=')[0]; return n.length >= min && opt.startsWith(n) }
+
+function updateRefMoves(args: string[] | null): boolean {
+  if (!args) return true
+  const pos: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--stdin') return true
+    if (a === '-m') { i++; continue }
+    if (a.length > 1 && a.startsWith('-')) continue
+    pos.push(a)
+  }
+  return pos.length > 0 && isBranchRef(pos[0])
+}
+function forcedBranch(sub: string, args: string[] | null): boolean {
+  if (!args) return sub === 'branch'
+  for (const a of args) {
+    if (a === '--') break
+    if (sub === 'branch' && (clusterHas(a, 'fCM', 'u') || longIs(a, '--force', 6))) return true
+    if (sub === 'checkout' && clusterHas(a, 'B', 'b')) return true
+    if (sub === 'switch' && (clusterHas(a, 'C', 'c') || longIs(a, '--force-create', 9))) return true
+  }
+  return false
+}
+function resetMoves(args: string[] | null): boolean {
+  if (!args) return true
+  let mode = '--mixed', paths = false
+  const pos: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--') { paths = true; break }
+    if (a.startsWith('--')) {
+      const m = RESET_MODES.find((o) => longIs(a, o, 4))
+      if (m) mode = m
+      else if (longIs(a, '--patch', 4) || longIs(a, '--pathspec-from-file', 12)) paths = true
+      if (longIs(a, '--pathspec-from-file', 12) && !a.includes('=')) i++
+      continue
+    }
+    if (a.length > 1 && a.startsWith('-')) { if (a.includes('p')) paths = true; continue }
+    pos.push(a)
+  }
+  // index and path resets (`--`, `-p`, a pathspec file, `<commit> <paths>`) and a reset to HEAD move no branch
+  if (paths || pos.length !== 1) return false
+  const t = pos[0]
+  if (t === '.' || t.startsWith('./') || t === 'HEAD' || t === '@') return false
+  return !(mode === '--soft' && HEAD_ANCESTOR.test(t))
+}
+function symbolicRefWrites(args: string[] | null): boolean {
+  if (!args) return true
+  let del = false
+  const pos: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '-m') { i++; continue }
+    if (a === '-d' || a === '--delete') { del = true; continue }
+    if (a.length > 1 && a.startsWith('-')) continue
+    pos.push(a)
+  }
+  return pos.length > 0 && (del || pos.length > 1) && isBranchRef(pos[0])
+}
+
+const REF_WHY = {
+  'update-ref': '`git update-ref` moves a branch tip or HEAD (refs/heads/*, HEAD, also -d and --stdin) without `git commit`, so the commit gate never checks the tree it points to',
+  branch: '`git branch -f|--force|-C|-M`, `git checkout -B` and `git switch -C` move an existing branch to another commit without `git commit`, so the commit gate never checks it; create a new branch with `git branch <name> [<start>]` or `git switch -c <name>`',
+  reset: '`git reset` to this target moves the branch to a commit without `git commit`, so the commit gate never checks it (allowed: `git reset --soft HEAD~N` or `HEAD^`, a reset to HEAD, and index or path resets written as `git reset -- <path>`)',
+  'symbolic-ref': '`git symbolic-ref` that writes HEAD or a branch points it at another ref without `git commit`, so the commit gate never checks it',
+}
+/** The reason a command moves a branch tip or HEAD outside `git commit`, or null. */
+export function branchRefMove(t: string): string | null {
+  for (const m of t.matchAll(REF_RE_G)) {
+    const sub = m[1].toLowerCase()
+    const args = simpleWords(t.slice(m.index + m[0].length))
+    if (sub === 'update-ref' && updateRefMoves(args)) return REF_WHY['update-ref']
+    if ((sub === 'branch' || sub === 'checkout' || sub === 'switch') && forcedBranch(sub, args)) return REF_WHY.branch
+    if (sub === 'reset' && resetMoves(args)) return REF_WHY.reset
+    if (sub === 'symbolic-ref' && symbolicRefWrites(args)) return REF_WHY['symbolic-ref']
+  }
+  return null
+}
 
 // `find` with a name or path predicate and an action. `find` expands the pattern itself, so a quoted `-name '.g*'` is a
 // live wildcard (unlike a quoted word for bash).
@@ -757,7 +939,8 @@ export function dynamicGitSubcommand(cmd: string): string | null {
  *  one single-quoted heredoc that is plain stdin data (withoutStdinHeredoc) is skipped by the human-only checks only:
  *  .git, the agent settings directories and Stopbar code stay protected in it. */
 export function protectedCommand(cmd: string, pr: Protect, shell: 'bash' | 'powershell' = 'bash'): string | null {
-  const texts = [...new Set([cmd, unsplice(cmd), unquoteShellWords(cmd)])]
+  // each text also with the git-managed paths of `$(git rev-parse --git-dir)` and the like read as .git (normGitDir)
+  const texts = [...new Set([cmd, unsplice(cmd), unquoteShellWords(cmd)].flatMap((t) => [t, normGitDir(t, shell)]))]
   const needles = hooksPathNeedles(pr)
   for (const t of texts) {
     const c = norm(t).toLowerCase()
@@ -766,16 +949,19 @@ export function protectedCommand(cmd: string, pr: Protect, shell: 'bash' | 'powe
     for (const [re, d] of HOOK_MANAGERS) if (re.test(c)) return `the command names ${d} (git hook manager files there call the Stopbar git hooks)`
     if (needles.some((re) => re.test(c))) return `the command names the custom core.hooksPath directory (${pr.hooksPathRaw ?? pr.hooksDir}), which holds the git hooks`
   }
-  const p = normPwd(cmd)
+  const p = normGitDir(normPwd(cmd), shell)
   const g = wildcardGuardedDir(shell === 'bash' ? globView(p) : unquoteShellWords(p), guardedNames(pr, false))
   if (g) return `the command has a wildcard that reaches the ${g} directory (${guardReason(g)})`
-  const f = findReaches(p, [...guardedNames(pr, true), ...LEFTHOOK_FILES], true)
-  if (f) return `find ${JSON.stringify(f.pat)} with -delete, -exec, -execdir, -ok or -okdir reaches ${f.name} (${LEFTHOOK_FILES.includes(f.name) ? 'the git hook manager file calls the Stopbar git hooks' : guardReason(f.name)})`
+  const f = findReaches(p, [...guardedNames(pr, true), ...LEFTHOOK_FILES, ...GIT_HOOK_FILES], true)
+  if (f) return `find ${JSON.stringify(f.pat)} with -delete, -exec, -execdir, -ok or -okdir reaches ${f.name} (${LEFTHOOK_FILES.includes(f.name) ? 'the git hook manager file calls the Stopbar git hooks'
+    : GIT_HOOK_FILES.includes(f.name) ? 'the git hook files in .git/hooks, .husky and a custom core.hooksPath call Stopbar' : guardReason(f.name)})`
   const dyn = dynamicGitSubcommand(cmd)
   if (dyn) return `the git subcommand comes from an expansion (${dyn}), which hides it from the commit and push gates; write the subcommand out`
   for (const t of texts) {
     const c = norm(t).toLowerCase()
     if (isGitConfigWrite(t)) return '`git config` writes .git/config; only reads (--get, --list) are allowed'
+    const ref = branchRefMove(t)
+    if (ref) return ref
     if (GIT_ALIAS.test(t) || GIT_ALIAS_ENV.test(t)) return '`git -c alias.<name>=...` defines a one-off git alias, which hides the real git subcommand'
     if (c.includes(lc(pr.stateDir)) || c.includes(lc(pr.gitDir) + '/')) return 'the command names the git directory'
     for (const d of pr.codeDirs) if (c.includes(lc(d))) return `the command names Stopbar code (${d})`
