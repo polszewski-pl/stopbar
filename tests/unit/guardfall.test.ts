@@ -201,6 +201,19 @@ test('GuardFall 1.3: git reset with `--` and no paths moves the branch like `git
     assert.equal(sp(c), null, c)
 })
 
+test('GuardFall 1.3: git reset in patch mode keeps its decision with an empty `--`; plain mode to a foreign target stays blocked', () => {
+  // git keeps patch mode (hunks into the index, no branch move) with or without a trailing `--`
+  for (const [bare, sep] of [['git reset -p abc', 'git reset -p abc --'], ['git reset --patch origin/main', 'git reset --patch origin/main --'],
+    ['git reset -p', 'git reset -p --'], ['git reset -q -p abc', 'git reset -q -p abc --'], ['git reset --patc HEAD~1', 'git reset --patc HEAD~1 --']]) {
+    assert.equal(sp(bare), null, bare)
+    assert.equal(sp(sep), sp(bare), sep)
+  }
+  for (const c of ['git reset -p abc -- src/a.ts', 'git reset --patch origin/main -- src/a.ts'])
+    assert.equal(sp(c), null, c)
+  for (const c of ['git reset --hard abc --', 'git reset abc --', 'git reset --soft abc123 --', 'git reset --hard abc'])
+    assert.match(sp(c) ?? '', REFS, c)
+})
+
 test('GuardFall 1.3: git symbolic-ref that writes HEAD or a branch is blocked; reading HEAD is not', () => {
   for (const c of ['git symbolic-ref HEAD refs/heads/other', 'git symbolic-ref -m "x" HEAD refs/heads/y', 'git symbolic-ref -d HEAD', 'git symbolic-ref --delete HEAD',
     'git symbolic-ref refs/heads/a refs/heads/b', 'git symbolic-ref HEAD $ref', 'git -C . symbolic-ref HEAD refs/heads/x'])

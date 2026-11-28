@@ -703,8 +703,8 @@ function resetMoves(args: string[] | null): boolean {
   const pos: string[] = []
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
-    // git counts the paths actually given: `--` with none after it is `git reset <target>`
-    if (a === '--') { paths = i + 1 < args.length; break }
+    // git counts the paths actually given: `--` with none after it is `git reset <target>`, unless patch mode is on
+    if (a === '--') { paths ||= i + 1 < args.length; break }
     if (a.startsWith('--')) {
       // a pathspec file may be empty, and then git moves the branch: its target is checked like any other
       if (longIs(a, '--pathspec-from-file', 12)) { if (!a.includes('=')) i++; continue }
