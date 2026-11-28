@@ -132,6 +132,12 @@ There is no proof for them.
   guarded directory, with `-delete`, `-exec`, `-execdir`, `-ok` or `-okdir`, is blocked; one that reaches a secret name
   with an `-exec` action is a secret read. `stopbar doctor` reports `[FAIL] hooks git` when a Stopbar git hook that
   was written, has run, or is called in `HEAD` is gone, and `stopbar doctor --strict` fails on any `[WARN]` (CI).
+- **Outbound tools.** WebFetch, WebSearch, every MCP tool (`mcp__*`) and, since 1.3.0, the client tools `Artifact`,
+  `ArtifactData`, `ArtifactComments` and `SendUserFile` are outbound: each call is one risky `SHELL` kernel step, so
+  after a secret read it pauses until a human runs `stopbar approve-shell` (one call). Tools in `config.safeTools` are
+  exempt. Checked on Claude Code 2.1.326 (desktop app): the client sends `PreToolUse` for the four client tools under
+  these exact names, without an `mcp__` prefix, and exit 2 blocks each of them. The gate knows a fixed list of names: a
+  new client tool outside that list and outside `mcp__` is not treated as outbound until it is added to the list.
 - **Halted sessions.** While halted, every tool is paused except the tools in `config.safeTools` (default:
   `mcp__ccd_turn__*` and `mcp__ccd_session_mgmt__*`, the local task-list, turn and session-message tools of Claude
   Desktop), so the agent can still ask a human for `stopbar resume`. These tools never take a kernel step, so they
@@ -331,6 +337,11 @@ Other limits:
 
 ## Fixed vulnerabilities
 
+- **Client tools `Artifact`, `ArtifactData`, `ArtifactComments` and `SendUserFile` passed the outbound gate after a
+  secret read. Affected: 1.0.0 to 1.2.3 (the outbound check is the same since the 1.0.0 commit). Fixed in 1.3.0.** The
+  hook treated only WebFetch, WebSearch and `mcp__*` tools as outbound. These four tools of the Claude desktop app have
+  no `mcp__` prefix, so they passed without a kernel step, also after a secret read: an `Artifact` call could publish a
+  document to an external service while the secret gate was on. Since 1.3.0 they are outbound tools as above.
 - **`stopbar doctor` with `GIT_DIR` wrote into the repository under check. Affected: 1.0.0 to 1.2.2 (every release
   with the doctor dry run). Fixed in 1.2.3.** When `GIT_DIR` (or another `GIT_*` variable that points git at a
   repository, such as `GIT_WORK_TREE` or `GIT_INDEX_FILE`) pointed at the repository under check, for example when

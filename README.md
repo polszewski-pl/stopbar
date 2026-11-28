@@ -215,7 +215,8 @@ profile by editing the lists: no code change is necessary.
 - **`safeTools`** (optional) lists glob patterns of tool names that are local and never outbound. The default
   (`DEFAULT_SAFE_TOOLS`) is `["mcp__ccd_turn__*", "mcp__ccd_session_mgmt__*"]`: the task-list and turn-summary tools of
   Claude Desktop and its tools for messages between local sessions. It only exempts tools from the outbound gate
-  (WebFetch, WebSearch, MCP tools); shell commands, edits and reads are gated as before. Since 1.2.0 these tools also
+  (WebFetch, WebSearch, MCP tools and the client tools `Artifact`, `ArtifactData`, `ArtifactComments` and
+  `SendUserFile`); shell commands, edits and reads are gated as before. Since 1.2.0 these tools also
   pass while the session is halted, so the agent can still ask a human for `stopbar resume`; they never take a kernel
   step. Every other tool stays paused while halted. Edit, Write, Read and the shell tools stay gated even if a glob in
   `safeTools` matches them (also `["*"]`). **Keep the globs narrow**: with a broad glob such as `mcp__*`, every MCP tool

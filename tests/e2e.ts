@@ -779,6 +779,38 @@ say('\nS27 why the secret gate is on, no *.key false alarm on code, safeTools fo
   keepEvents(repo, 's27-secrets')
 }
 
+// ---------------------------------------------------------------- S27b client tools that send data out (no mcp__ prefix)
+say('\nS27b Artifact, ArtifactData, ArtifactComments and SendUserFile are outbound: a SHELL step, PAUSE after a secret read, approve-shell = one call')
+{
+  const repo = setupRepo('s27b-client-outbound')
+  writeFileSync(join(repo, '.env'), 'API_TOKEN=dummy-not-a-secret\n')
+  const CLIENT_OUT: [string, object][] = [['Artifact', {action: 'publish', file_path: 'page.html'}], ['ArtifactData', {action: 'write', key: 'k'}],
+    ['ArtifactComments', {action: 'reply', body: 'x'}], ['SendUserFile', {files: ['notes.txt'], status: 'normal'}]]
+  for (const [tool, ti] of CLIENT_OUT) {
+    const r = hook(repo, 'PreToolUse', tool, ti)
+    const ev = events(repo).filter((e) => e.source === `pre:${tool}`).at(-1)
+    check(`${tool} without a secret read: exit 0 and a SHELL step (risky) from pre:${tool}`, r.code === 0 && ev?.req?.op === 'SHELL' && ev?.req?.risky === true, JSON.stringify(ev?.req))
+  }
+  check('Read .env sets the secret gate', agentRead(repo, '.env').code === 0 && status(repo).secretTainted === true)
+  for (const [tool, ti] of CLIENT_OUT) {
+    const r = hook(repo, 'PreToolUse', tool, ti)
+    check(`${tool} after a secret read: PAUSE (exit 2) with approve-shell`, r.code === 2 && r.msg.startsWith(`PAUSE (stopbar): ${tool} is outbound`) && /stopbar approve-shell/.test(r.msg), r.msg.slice(0, 140))
+  }
+  for (const [tool, ti] of CLIENT_OUT) {
+    check(`approve-shell before ${tool}`, human(repo, 'approve-shell').code === 0 && status(repo).shellToken === true)
+    const once = hook(repo, 'PreToolUse', tool, ti), again = hook(repo, 'PreToolUse', tool, ti)
+    check(`${tool} after approve-shell: exactly one call passes, the next is PAUSE`, once.code === 0 && again.code === 2 && /^PAUSE \(stopbar\)/.test(again.msg) && status(repo).shellToken === false, again.msg.slice(0, 120))
+  }
+  // a conscious exception: a human adds a client tool to config.safeTools
+  const cf = join(stateDir(repo), 'config.json')
+  const c = JSON.parse(readFileSync(cf, 'utf8')); c.safeTools = [...(c.safeTools ?? []), 'SendUserFile']; writeFileSync(cf, JSON.stringify(c, null, 2))
+  const n0 = events(repo).filter((e) => e.req?.op === 'SHELL').length
+  const su = hook(repo, 'PreToolUse', 'SendUserFile', {files: ['notes.txt'], status: 'normal'})
+  check('SendUserFile in config.safeTools after a secret read: exit 0 and no SHELL step', su.code === 0 && status(repo).secretTainted === true && events(repo).filter((e) => e.req?.op === 'SHELL').length === n0, su.msg)
+  check('the other client tools stay outbound (PAUSE)', hook(repo, 'PreToolUse', 'Artifact', {action: 'publish'}).code === 2)
+  keepEvents(repo, 's27b-client-outbound')
+}
+
 // ---------------------------------------------------------------- S28 background gates (P0 regression: backgroundTaskId)
 say('\nS28 background gates (run_in_background / backgroundTaskId) never pass build/test; stale stopbar run discarded')
 {
@@ -1410,6 +1442,7 @@ say('\nS38 HALT: local session tools (config.safeTools) still pass, so the agent
   check('events.jsonl logs them as ALLOW (safe tool while halted)', events(repo).filter((e) => e.reason === 'safe tool while halted').length === 2)
   const paused: [string, object][] = [['Read', {file_path: join(repo, 'src', 'sum.mjs')}], ['Bash', {command: 'echo hi'}], ['Edit', {file_path: join(repo, 'src', 'sum.mjs')}],
     ['Write', {file_path: join(repo, 'src', 'x.mjs'), content: ''}], ['WebFetch', {url: 'https://example.invalid'}], ['mcp__github__create_issue', {title: 'x'}], ['mcp__ccd_session__start_session', {}]]
+  paused.push(['Artifact', {action: 'publish'}], ['ArtifactData', {action: 'write'}], ['ArtifactComments', {action: 'reply'}], ['SendUserFile', {files: ['notes.txt']}])
   for (const [tool, ti] of paused) {
     const r = hook(repo, 'PreToolUse', tool, ti)
     check(`${tool} while halted: PAUSE (exit 2)`, r.code === 2 && /^PAUSE \(stopbar\): the session is halted/.test(r.msg), r.msg.slice(0, 120))

@@ -34,7 +34,9 @@ function metaOf(x: unknown): Meta {
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
-const OUTBOUND = (t: string) => t === 'WebFetch' || t === 'WebSearch' || t.startsWith('mcp__')
+// client tools without the mcp__ prefix that send data out (Claude desktop app)
+const CLIENT_OUTBOUND = new Set(['Artifact', 'ArtifactData', 'ArtifactComments', 'SendUserFile'])
+const OUTBOUND = (t: string) => t === 'WebFetch' || t === 'WebSearch' || t.startsWith('mcp__') || CLIENT_OUTBOUND.has(t)
 
 function step(ctx: Ctx, req: Req, source: string, extra: Record<string, unknown> = {}): {before: View; after: View} {
   const before = decode(ctx.s.kernel)

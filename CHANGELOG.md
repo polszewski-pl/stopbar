@@ -7,6 +7,13 @@ processes in `PreToolUse` (SECURITY.md): 0 in the classification and on every pa
 0`); 1 (`git add -A` into the private index) on the ordinary `COMMIT` path, for `git commit` as for the new
 subcommands. Finding a change that no hook reported, or rebuilding the private index, can take more git calls.
 
+- **Security fix: `Artifact`, `ArtifactData`, `ArtifactComments` and `SendUserFile` are outbound (affected:
+  1.0.0–1.2.3).** The hook treated only WebFetch, WebSearch and `mcp__*` tools as outbound. These client tools of the
+  Claude desktop app have no `mcp__` prefix, so they passed without a kernel step, also after a secret read: an
+  `Artifact` call could publish a document to an external service while the secret gate was on. They now take a risky
+  `SHELL` step like the other outbound tools: `PAUSE` after a secret read until `stopbar approve-shell` (one call);
+  `config.safeTools` can still exempt them. Checked on Claude Code 2.1.326 (desktop app).
+  The list of names is fixed: a new client tool outside it and outside `mcp__` is not outbound until it is added.
 - **Claude Code hooks fail closed.** `init --hooks claude|claude-project` and `upgrade --hooks ...` write
   `"onFailure": "block"` on the Stopbar PreToolUse, PostToolUse and PostToolUseFailure hooks (Claude Code command hook
   schema; needs Claude Code 2.1.323 or later, checked in 2.1.323, 2.1.325, 2.1.326 and 2.1.332; **[teza]** an older
