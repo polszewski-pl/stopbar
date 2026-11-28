@@ -6,7 +6,7 @@ import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
-import {classifyChanges, openRuns, whyBlocked} from './hook.ts'
+import {classifyChanges, commitVerdict, openRuns, whyBlocked} from './hook.ts'
 import {CODE_PARTS, PKG_ROOT} from './pkg.ts'
 import {changesSinceRef, findRepo, forgetSnapshots, hasRefTree, markCounted, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, paths, readConfig, readEvents, readState, type Saved, VERSION, withLock, writeConfig, writeState} from './store.ts'
@@ -189,6 +189,8 @@ export function secretReason(repo: Repo): {text: string; pattern?: string; path?
   return {text: `matched ${pattern} (${path}) in ${tool} at rev ${hit.treeRev}`, pattern, path, tool, revision: hit.treeRev}
 }
 
+const commitFields = (s: Saved, cfg: Config, nowId: string) => { const c = commitVerdict(s, cfg, nowId); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
+
 /** `now`: the working tree as it is now. A change no hook has counted yet (now.id !== s.snapshot) keeps a commit blocked
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
 function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null): string {
@@ -198,9 +200,8 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
   const ok = (rev: number, g: Gate) => (open.includes(g) ? `not confirmed: the run started at revision ${v.treeRev} has no saved result`
     : rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
   const uncounted = now.id !== s.snapshot
-  const green = v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
-  const commit = v.halted ? 'blocked: session halted' : !green ? `blocked: ${whyBlocked(v, cfg, open)}`
-    : uncounted ? 'blocked: uncommitted working-tree changes not yet counted (run build and full tests on the current tree)' : 'allowed'
+  const verdict = commitVerdict(s, cfg, now.id)
+  const commit = verdict.allowed ? 'allowed' : `blocked: ${verdict.why}`
   const torn = readEvents(repo).torn.length
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
@@ -241,8 +242,8 @@ export function human(cmd: string, o: Opts): Out {
       return {code: 0, msg: o.has('json') ? JSON.stringify({version: VERSION, repo: repo.root, stateDir: repo.stateDir, config: cfg, stopGate: cfg.stopGate ?? 'block', ...(cfg.requireRun ? {requireRun: true} : {}), snapshot: s.snapshot, params: s.params, kernel: decode(s.kernel),
         secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
         // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
-        // so its pass in `kernel` allows no commit
-        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev}))}, null, 1) : statusText(repo, cfg, s, now, differs)}
+        // so its pass in `kernel` allows no commit. commitAllowedNow: the same verdict as the status text and attest.
+        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(s, cfg, now.id)}, null, 1) : statusText(repo, cfg, s, now, differs)}
     }
     let res: Out
     if (cmd === 'approve-tests') {

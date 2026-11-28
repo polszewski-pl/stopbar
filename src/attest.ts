@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto'
 import {existsSync, readFileSync} from 'node:fs'
 import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
-import {openRuns, whyBlocked} from './hook.ts'
+import {commitVerdict, openRuns} from './hook.ts'
 import {findRepo, git, snapshot} from './repo.ts'
 import {paths, readConfig, readState, VERSION, withLock} from './store.ts'
 
@@ -68,9 +68,10 @@ export function attestation(repoDir: string) {
         treeSnapshot: e.treeSnapshot ?? null, atCurrentSnapshot: e.treeSnapshot === now.id, summarySha256: e.summarySha256 ?? null, line, ts: e.ts ?? null}
     })
 
-    // a gate with a run at this revision without a saved result is not passed, whatever an earlier run left in the kernel
+    // a gate with a run at this revision without a saved result is not passed, whatever an earlier run left in the kernel;
+    // a commit needs the working tree of the counted snapshot (the same verdict as `stopbar status`)
     const open = openRuns(s)
-    const commitNow = !v.halted && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
+    const verdict = commitVerdict(s, cfg, now.id), commitNow = verdict.allowed
     return {
       stopbar: VERSION,
       kernel: MACHINE,
@@ -80,7 +81,7 @@ export function attestation(repoDir: string) {
       gates: {build: v.buildOkRev === v.treeRev && !open.includes('build'), fullTests: v.testsOkRev === v.treeRev && !open.includes('test'),
         ...(open.length ? {unconfirmed: open} : {}), tainted: v.testsTainted, secretRead: v.secretTainted,
         ...(v.secretTainted ? {secretReadBy: secretReason(repo)?.text ?? 'not in the event log'} : {}),
-        shellApprovalHeld: v.shellToken, halted: v.halted, commitAllowedNow: commitNow, ...(commitNow ? {} : {why: v.halted ? 'session halted' : whyBlocked(v, cfg, open)}),
+        shellApprovalHeld: v.shellToken, halted: v.halted, commitAllowedNow: commitNow, ...(commitNow ? {} : {why: verdict.why}),
         budget: {spent: v.spent, cap: v.capNow}, failures: {tests: v.testFails, builds: v.buildFails}},
       humanActions: approvals,
       probes,

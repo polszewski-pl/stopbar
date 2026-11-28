@@ -131,6 +131,12 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   let modelSteps = 0
   let head = new Map(work), counted = new Map(work), countedCopy = true
   const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean}
+  // since 1.3.0: a gate run that a background launch (bgPost) reported without its result stays unconfirmed: per gate,
+  // the model revision its accepted start ran at. At that revision a commit and Stop are refused before the COMMIT step
+  // (no kernel step); a later accepted start of the same gate replaces the run, a reset forgets it, and at another
+  // revision it refuses nothing.
+  const unconfirmed = new Map<'build' | 'test', number>()
+  const unconfirmedNow = () => [...unconfirmed.values()].includes(view().treeRev)
   const kstep = (req: Record<string, unknown>) => {
     st = IT.step(P, st, R.encodeInput({op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0, ...req}, {maxRetries, cap}))
     modelSteps++
@@ -221,7 +227,12 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         }
         expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command})
         if (gotCode !== 0 || expCode !== 0) break
+        // the accepted start replaces an earlier run of this gate; PreToolUse counts no tree change, so it runs at the
+        // current revision
+        const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
+        unconfirmed.delete(gate)
         if (a.outcome === 'bgPost') {
+          unconfirmed.set(gate, startRev)
           mSync(0)
           expCode = 2
           gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, backgroundTaskId: 'bg-task-1'}})
@@ -274,7 +285,11 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
       case 'commit': {
         const command = a.heredoc ? `git commit -q -m "$(cat <<'EOF'\n${a.msg}\n\nReviewed-by: Jane Doe <jane@example.invalid>\nEOF\n)"` : `git commit -q -m "${a.msg}"`
         expCode = expectPre()
-        if (!halted()) { mSync(0); const v = kstep({op: 'COMMIT', cost}); expCode = v.decision === 'ALLOW' ? 0 : 2 }
+        if (!halted()) {
+          mSync(0)
+          if (unconfirmedNow() && !halted()) expCode = 2
+          else { const v = kstep({op: 'COMMIT', cost}); expCode = v.decision === 'ALLOW' ? 0 : 2 }
+        }
         gotCode = hook('PreToolUse', 'Bash', {command})
         if (gotCode !== 0 || expCode !== 0) break
         g('add', '-A'); try { g('commit', '-q', '--allow-empty', '-m', a.msg) } catch { /* nothing */ }
@@ -289,6 +304,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         if (a.active) { expCode = 0; gotCode = hook('Stop', '', {}, {stop_hook_active: true}); break }
         mSync(0)
         if (same(work, head)) expCode = 0
+        else if (unconfirmedNow() && !halted()) expCode = 2
         else expCode = kstep({op: 'COMMIT'}).decision === 'ALLOW' ? 0 : 2
         gotCode = hook('Stop', '', {})
         break
@@ -313,7 +329,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         gotCode = hook('Stop', '', {})
         if (gotCode !== 2) break
         if (readFileSync(join(sd, 'events.jsonl'), 'utf8') !== logBefore) { gotCode = -1; break } // fail closed writes nothing
-        st = IT.init(P); counted = new Map(work); countedCopy = true
+        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear()
         // reset on a dirty tree: test or test-config changes against the base ref (else HEAD) keep the session tainted
         const ref = useBase ? baseTree : head
         if ([...new Set([...ref.keys(), ...work.keys()])].some((f) => differsFromRef(f, ref))) { kstep({op: 'EDIT_TEST', suspicious: true, cost: 0}); inc('resetDirtyTests') }

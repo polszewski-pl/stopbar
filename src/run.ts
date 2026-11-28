@@ -36,14 +36,18 @@ export function runGate(which: string, o: Opts): {code: number; msg?: string} {
   const after = runEvent({hook_event_name: exit === 0 ? 'PostToolUse' : 'PostToolUseFailure', cwd: repo.root, tool_name: 'Bash', tool_input: {command},
     tool_response: {exitCode: exit}, stopbar: {...meta(which), attempt: started.id, expectedSnapshot: started.snapshot, expectedRev: started.rev}})
   // the outcome comes from what the handler saved, not from its message: the exit code of the command, whether its
-  // result is in state.json, and an error after that (the hook-timing entry alone is diagnostics)
+  // result is in state.json, and an error after that. Three errors are told apart: the state write (nothing saved), the
+  // event entry of the saved result or a later step (the result stands, the CLI exits non-zero), and the hook-timing
+  // entry alone (diagnostics: the result stands and decides the exit code). A saved failure keeps the command's exit code.
   const f = after.facts ?? {}
   const head = `stopbar run ${which}: \`${command}\` exited ${exit}`
   if (f.saved) {
-    const diagOnly = after.diag !== undefined && f.code === 0
-    const tail = diagOnly ? `WARN (stopbar): the result is saved; only the diagnostic hook-timing entry could not be written (${after.diag})`
-      : f.failed ? `WARN (stopbar): the result is saved, but a later step of the same hook call failed:\n${after.msg}` : after.msg
-    return {code: exit !== 0 ? exit : after.code === 0 || diagOnly ? 0 : 2, msg: `${head}; recorded as ${f.saved.passed ? 'a pass' : 'a failure'}${tail ? `\n${tail}` : ''}`}
+    const diagOnly = after.diag !== undefined && f.code === 0 && !f.failed
+    const tail = f.logFailed ? `WARN (stopbar): the result is saved in state.json, but its event log entry could not be written (${f.logFailed}); the rest of this hook call did not run, so \`stopbar attest\` reports the log as not matching the state:\n${after.msg}`
+      : f.failed ? `WARN (stopbar): the result is saved in state.json, but a later step of the same hook call failed:\n${after.msg}`
+        : diagOnly ? `WARN (stopbar): the result is saved in state.json; only the diagnostic hook-timing entry could not be written (${after.diag})` : after.msg
+    const code = exit !== 0 ? exit : f.failed ? 2 : after.code === 0 || diagOnly ? 0 : 2
+    return {code, msg: `${head}; recorded as ${f.saved.passed ? 'a pass' : 'a failure'} (saved in state.json)${tail ? `\n${tail}` : ''}`}
   }
   if (f.skipped) return {code: exit || 2, msg: `${head}, but was not recorded\n${after.msg ?? ''}`.trimEnd()}
   return {code: 2, msg: `${head}, but the result was not saved: the ${which} gate stays unconfirmed and allows no commit; re-run \`${runHint(cfg, which)}\`${after.msg ? `\n${after.msg}` : ''}`}

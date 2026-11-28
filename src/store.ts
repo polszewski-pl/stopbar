@@ -8,11 +8,22 @@ import {FailClosed, type Repo} from './repo.ts'
 export const VERSION = '1.2.3'
 export type KState = {scalars: Record<string, number>; maps: Record<string, unknown>}
 export type Gate = 'build' | 'test'
-/** A counted run of a gate that has started and has no saved result yet: its id, and the revision and snapshot it runs on. */
-export type GateRun = {id: string; rev: number; snapshot: string}
-/** Open gate runs (since 1.3.0, optional: a state.json of 1.2.x has none) and `done`: the ids of the last runs that were
- *  closed or replaced by a newer run, whose late results are not recorded. */
-export type Runs = {build?: GateRun; test?: GateRun; done?: string[]}
+/** Who started a gate run, so how its result is matched: `client` a PreToolUse with a tool_use_id, `anon` a PreToolUse
+ *  without one, `run` the sync event of `stopbar run` (its result names the run), `uncertain` no process at all: a result
+ *  of unknown origin left the gate unconfirmed. */
+export type RunVia = 'client' | 'anon' | 'run' | 'uncertain'
+/** A counted run of a gate that has started and has no saved result yet: its id, and the revision and snapshot it runs on.
+ *  `via` and `ambiguous` are optional (a run saved before they existed has neither and is matched by its id only).
+ *  `ambiguous`: an id-less run started while an earlier id-less run of the gate had not reported yet, so no id-less post
+ *  event can be matched to it. */
+export type GateRun = {id: string; rev: number; snapshot: string; via?: RunVia; ambiguous?: true}
+/** Open gate runs (since 1.3.0, optional: a state.json of 1.2.x has none), `done`: the ids of the last runs that were
+ *  closed or replaced by a newer run, whose late results are not recorded, `anon`: per gate, the id-less starts whose
+ *  post event has not arrived yet (present from the first counted start of the gate, of any kind; absent: no start seen,
+ *  as with a client without PreToolUse), and `seen`: per gate, the fingerprints of the last id-less post events. */
+export type Runs = {build?: GateRun; test?: GateRun; done?: string[]; anon?: {build?: number; test?: number}; seen?: {build?: string[]; test?: string[]}}
+const RUN_VIA: readonly string[] = ['client', 'anon', 'run', 'uncertain']
+const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous']
 export type Saved = {version: 2; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs}
 export const MAX_DONE_RUNS = 16
 
@@ -113,10 +124,22 @@ export function validateState(s: unknown): Saved {
         if (!Array.isArray(v) || v.length > MAX_DONE_RUNS || !v.every(id)) bad(`runs.done must be a list of at most ${MAX_DONE_RUNS} run ids`)
         continue
       }
+      if (key === 'anon') {
+        const c = v as Record<string, unknown>
+        if (!c || typeof c !== 'object' || Array.isArray(c) || !Object.entries(c).every(([g, x]) => (g === 'build' || g === 'test') && isNat(x))) bad('runs.anon must map build and test to natural numbers')
+        continue
+      }
+      if (key === 'seen') {
+        const c = v as Record<string, unknown>
+        const fps = (x: unknown) => Array.isArray(x) && x.length <= MAX_DONE_RUNS && x.every((y) => typeof y === 'string' && /^[0-9a-f]{16,64}$/.test(y))
+        if (!c || typeof c !== 'object' || Array.isArray(c) || !Object.entries(c).every(([g, x]) => (g === 'build' || g === 'test') && fps(x))) bad(`runs.seen must map build and test to at most ${MAX_DONE_RUNS} fingerprints`)
+        continue
+      }
       if (key !== 'build' && key !== 'test') bad(`unknown gate in runs: ${key}`)
       const a = v as GateRun
-      if (!a || typeof a !== 'object' || !id(a.id) || !isNat(a.rev) || a.rev < 1 || typeof a.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.snapshot) || Object.keys(a).length !== 3) {
-        bad(`runs.${key} must be {id, rev, snapshot}`)
+      if (!a || typeof a !== 'object' || !id(a.id) || !isNat(a.rev) || a.rev < 1 || typeof a.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.snapshot) ||
+        !Object.keys(a).every((k) => RUN_KEYS.includes(k)) || (a.via !== undefined && !RUN_VIA.includes(a.via)) || (a.ambiguous !== undefined && a.ambiguous !== true)) {
+        bad(`runs.${key} must be {id, rev, snapshot} with optional via and ambiguous`)
       }
     }
   }
