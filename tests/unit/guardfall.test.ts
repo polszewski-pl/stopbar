@@ -189,6 +189,18 @@ test('GuardFall 1.3: git reset to a foreign or ambiguous commit is blocked; --so
     assert.equal(sp(c), null, c)
 })
 
+test('GuardFall 1.3: git reset with `--` and no paths moves the branch like `git reset <target>`; an unknown pathspec file proves no paths', () => {
+  // git decides by the paths actually given: `--` alone is no path, and a pathspec file may be empty
+  for (const c of ['git reset HEAD~1 --', 'git reset --hard abc --', 'git reset --soft abc123 --', 'git reset --hard origin/main --', 'git reset --mixed ORIG_HEAD --',
+    'git reset -q --hard abc --', 'git reset --hard abc -- && echo ok', 'git reset --pathspec-from-file=list.txt abc', 'git reset --pathspec-from-file list.txt HEAD~1',
+    'git reset --pathspec-from-file=- --hard origin/main'])
+    assert.match(sp(c) ?? '', REFS, c)
+  // `--` followed by a path, a reset to HEAD and `--soft` to an ancestor keep their decision
+  for (const c of ['git reset abc -- src/a.ts', 'git reset HEAD~1 -- src/a.ts', 'git reset origin/main -- src/a.ts src/b.ts', 'git reset -q abc -- .', 'git reset --', 'git reset HEAD --',
+    'git reset --soft HEAD~1 --', 'git reset --pathspec-from-file=list.txt HEAD', 'git reset --pathspec-from-file list.txt'])
+    assert.equal(sp(c), null, c)
+})
+
 test('GuardFall 1.3: git symbolic-ref that writes HEAD or a branch is blocked; reading HEAD is not', () => {
   for (const c of ['git symbolic-ref HEAD refs/heads/other', 'git symbolic-ref -m "x" HEAD refs/heads/y', 'git symbolic-ref -d HEAD', 'git symbolic-ref --delete HEAD',
     'git symbolic-ref refs/heads/a refs/heads/b', 'git symbolic-ref HEAD $ref', 'git -C . symbolic-ref HEAD refs/heads/x'])
@@ -244,6 +256,24 @@ test('GuardFall 1.3: a commit with an allowed message file (or none) keeps its c
   assert.deepEqual(classifyBash('git commit -F msg.txt', cfg), {kind: 'commit', heredoc: false, push: false})
   // chained commits keep their own block
   for (const c of ['git commit -F .env && echo ok', 'cat .env | git commit -F -']) assert.equal(kind(c), 'commit-chained', c)
+})
+
+test('GuardFall 1.3: a commit input file name with a space is checked whole, as a file read is', () => {
+  const spaced = {...cfg, paths: {...cfg.paths, secrets: [...cfg.paths.secrets, 'secret notes.txt']}}
+  const input = (c: string) => { const k = classifyBash(c, spaced); return k.kind === 'commit' ? k.input : undefined }
+  for (const c of ['git commit -F "secret notes.txt"', "git commit --file 'secret notes.txt'", 'git commit --file="secret notes.txt"', 'git commit -F"secret notes.txt"',
+    'git commit -F secret\\ notes.txt', 'git commit -F "docs/secret notes.txt"', 'git merge -F "secret notes.txt" feature']) {
+    const hit = input(c)
+    assert.ok(hit && hit.pattern === 'secret notes.txt', `${c} -> ${JSON.stringify(classifyBash(c, spaced))}`)
+    const k = classifyBash(c, spaced)
+    assert.ok(k.kind === 'commit')
+    const r = H.commitInputRefusal(k, 'C:/work/repo')
+    assert.match(r.msg, /^BLOCK \(stopbar\): /)
+    assert.equal(r.event.wrapper, 'BLOCK')
+  }
+  // a spaced name outside the patterns keeps the plain commit gate
+  for (const c of ['git commit -F "release notes.txt"', "git commit --file='release notes.txt'", 'git commit -F release\\ notes.txt'])
+    assert.deepEqual(classifyBash(c, spaced), {kind: 'commit', heredoc: false, push: false}, c)
 })
 
 test('GuardFall 1.3: the hook refuses a commit input secret with a redacted reason: pattern and path, never the raw command or file content', () => {

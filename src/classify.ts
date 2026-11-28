@@ -442,6 +442,13 @@ export function commitInput(part: string, paths: Paths, shell: 'bash' | 'powersh
   const check = (option: string, v: Word | undefined): CommitInput | null => {
     if (!v || v.w === '-') return null
     if (v.dyn) return {option, token: v.w, pattern: 'expansion'}
+    // the whole path (one shell word, quotes removed) as a file read checks it, so a name with a space is not split;
+    // for bash also with its escapes removed (`secret\ notes.txt`), as PowerShell keeps `\` as a path separator
+    const whole = shell === 'bash' ? [v.w, v.w.replace(/\\(.)/g, '$1')] : [v.w]
+    for (const p of whole) {
+      const pattern = secretPattern(p, paths) ?? secretPattern(posix.normalize(norm(p)), paths)
+      if (pattern) return {option, token: v.w, pattern}
+    }
     const hit = secretInCommand(v.raw, paths, () => true, shell)
     return hit ? {option, token: hit.token, pattern: hit.pattern} : null
   }
@@ -696,18 +703,20 @@ function resetMoves(args: string[] | null): boolean {
   const pos: string[] = []
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
-    if (a === '--') { paths = true; break }
+    // git counts the paths actually given: `--` with none after it is `git reset <target>`
+    if (a === '--') { paths = i + 1 < args.length; break }
     if (a.startsWith('--')) {
+      // a pathspec file may be empty, and then git moves the branch: its target is checked like any other
+      if (longIs(a, '--pathspec-from-file', 12)) { if (!a.includes('=')) i++; continue }
       const m = RESET_MODES.find((o) => longIs(a, o, 4))
       if (m) mode = m
-      else if (longIs(a, '--patch', 4) || longIs(a, '--pathspec-from-file', 12)) paths = true
-      if (longIs(a, '--pathspec-from-file', 12) && !a.includes('=')) i++
+      else if (longIs(a, '--patch', 4)) paths = true
       continue
     }
     if (a.length > 1 && a.startsWith('-')) { if (a.includes('p')) paths = true; continue }
     pos.push(a)
   }
-  // index and path resets (`--`, `-p`, a pathspec file, `<commit> <paths>`) and a reset to HEAD move no branch
+  // index and path resets (`-- <paths>`, `-p`, `<commit> <paths>`) and a reset to HEAD move no branch
   if (paths || pos.length !== 1) return false
   const t = pos[0]
   if (t === '.' || t.startsWith('./') || t === 'HEAD' || t === '@') return false
