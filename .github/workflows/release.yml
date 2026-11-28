@@ -3,26 +3,32 @@ name: release
 # Publishes to npm with provenance when a version tag (v*) is pushed. npm Trusted Publishing (OIDC): no npm token in the
 # repository. The owner connects the Trusted Publisher once on npmjs.com (package stopbar -> repository
 # polszewski-pl/stopbar -> workflow release.yml).
+#
+# Job graph: verify -> ci (the full ci.yml: test matrix, prove, lean) -> publish -> github-release.
+# publish runs only when the tagged commit is on main, the tag matches package.json and every ci.yml job is green.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
-  publish:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 24
-          registry-url: 'https://registry.npmjs.org'
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+          fetch-depth: 0
+      - name: Tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          commit="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "tag $GITHUB_REF_NAME points to $commit, which is not on main" >&2
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME points to $commit on main"
       - name: Tag matches package.json version
         run: |
           want="v$(node -p "require('./package.json').version")"
@@ -30,4 +36,52 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match package.json version ($want)" >&2
             exit 1
           fi
+
+  ci:
+    needs: verify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [verify, ci]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm ci
       - run: npm publish --provenance --access public
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Create GitHub Release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes="$RUNNER_TEMP/release-notes.md"
+          # The section of this version: from its "## " heading ("## [x.y.z] (date)" or "## x.y.z (date)") up to the
+          # next "## " heading, without the heading itself.
+          awk -v v="$version" '
+            /^## / { if (found) exit; h = $2; gsub(/[][]/, "", h); if (h == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "CHANGELOG.md has no section for $version" >&2
+            exit 1
+          fi
+          printf '\nnpm package with provenance attestation: https://www.npmjs.com/package/stopbar/v/%s#provenance\n' \
+            "$version" >> "$notes"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$notes"
