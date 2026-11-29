@@ -70,6 +70,8 @@ let ids = 0
 const withId = () => ({tool_use_id: `rev4-run-${ids++}`})
 const green = (d: string, id = false) => {
   client(d, BUILD, true, undefined, id ? withId() : {}); client(d, TEST, true, undefined, id ? withId() : {})
+  // since revision 6 an id-less pass confirms nothing: `stopbar run` confirms the gates; the id-less events stay in the history
+  if (!id) { assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0) }
   const f = fresh(d); assert.ok(f.allowed, JSON.stringify(f.at)); return f
 }
 const run = (d: string, which: Gate, env: Record<string, string> = {}) => {

@@ -62,7 +62,8 @@ const client = (d: string, cmd: string, passed: boolean, text?: string, extra: o
   assert.equal(pre(d, cmd, extra).code, 0)
   return passed ? pass(d, cmd, text, extra) : fail(d, cmd, text, extra)
 }
-const green = (d: string) => { client(d, BUILD, true); client(d, TEST, true); const f = fresh(d); assert.ok(f.allowed, JSON.stringify(f.at)); return f }
+// since revision 6 an id-less pass confirms nothing: `stopbar run` confirms the gates; the id-less events stay in the history
+const green = (d: string) => { client(d, BUILD, true); client(d, TEST, true); assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0); const f = fresh(d); assert.ok(f.allowed, JSON.stringify(f.at)); return f }
 const run = (d: string, which: Gate, env: Record<string, string> = {}) => {
   const keep = {...process.env}
   Object.assign(process.env, env)

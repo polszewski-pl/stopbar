@@ -55,6 +55,8 @@ const fail = (d: string, cmd: string, extra: object = {}) => ev(d, 'PostToolUseF
 const gate = (d: string, cmd: string, ok: boolean, extra: object = {}) => { assert.equal(pre(d, cmd, extra).code, 0); return ok ? pass(d, cmd, extra) : fail(d, cmd, extra) }
 function green(d: string) {
   gate(d, BUILD, true); gate(d, TEST, true)
+  // since revision 6 an id-less pass confirms nothing: `stopbar run` confirms the gates; the id-less events stay in the history
+  assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0)
   const f = fresh(d)
   assert.ok(f.allowed, `green setup: ${JSON.stringify(f)}`)
   return f
@@ -208,8 +210,9 @@ tcase('case 2: the write of a failed result fails: the run stays unconfirmed aft
 tcase('case 2: the write of a passing result fails: unconfirmed, the older pass of the same tree allows nothing', () => {
   const d = repo()
   green(d)
-  assert.equal(pre(d, BUILD).code, 0)
-  const out = withFault('state-write', () => pass(d, BUILD))
+  const id = {tool_use_id: 'case2-pass'} // a pass the wrapper records (an id-less pass records nothing since revision 6)
+  assert.equal(pre(d, BUILD, id).code, 0)
+  const out = withFault('state-write', () => pass(d, BUILD, id))
   assert.equal(out.code, 2)
   const f = fresh(d)
   note('2 hook: build passes, state write fails', 0, out, f)

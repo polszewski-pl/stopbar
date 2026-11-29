@@ -137,6 +137,8 @@ function allowed(v: Verdict, why: string) {
 }
 const green = (d: string, id = true) => {
   client(d, BUILD, true, undefined, id ? withId() : {}); client(d, TEST, true, undefined, id ? withId() : {})
+  // since revision 6 an id-less pass confirms nothing: `stopbar run` confirms the gates; the id-less events stay in the history
+  if (!id) { assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0) }
   const k = kernelOf(d)
   assert.equal(k.buildOkRev, k.treeRev); assert.equal(k.testsOkRev, k.treeRev); assert.deepEqual(openOnDisk(d), [])
 }
@@ -281,7 +283,7 @@ type Foreign = 'background refusal' | 'halted refusal' | 'unmarked'
 for (const [gate, cmd] of GATES) {
   for (const kind of ['background refusal', 'halted refusal', 'unmarked'] as Foreign[]) {
     const boundary = kind === 'unmarked'
-    tcase(`L ${gate}, ${kind} (#3): ${boundary ? 'boundary: an id-less post event without a start and without a mark shifts the pairing'
+    tcase(`L ${gate}, ${kind} (#3): ${boundary ? 'boundary: an id-less post event without a start and without a mark shifts the pairing, so no id-less pass confirms the gate'
       : 'the report of a call that PreToolUse refused does not let a late result of the older run confirm the newer one'}`, () => {
       const d = repo(kind === 'halted refusal' ? {cap: '15'} : {})
       green(d, false)
@@ -322,12 +324,12 @@ for (const [gate, cmd] of GATES) {
       const lateA = pass(d, cmd, `${gate} ok, run A late`)
       const commit = trace('the late pass of run A', lateA)
       if (boundary) {
-        // boundary (a decision for the PO): without an id the late pass of run A cannot be told from the report of run B,
-        // so it passes revision 3 for run B
+        // boundary (decided by the PO in revision 6): without an id the late pass of run A cannot be told from the report
+        // of run B, so it confirms nothing (gate-persist-rev6.test.ts)
         T?.diagnostic(`L ${gate} boundary: PreToolUse commit ${commit} after the late pass of run A`)
-        assert.equal(commit, 0, 'boundary: the late pass of run A is taken as the report of run B')
-        assert.equal(okRevOf(d, gate), kernelOf(d).treeRev, 'boundary: revision 3 passed by the result of run A')
-        assert.deepEqual(openOnDisk(d), [], 'boundary: run B is closed by the result of run A')
+        assert.equal(commit, 2, 'boundary: the late pass of run A confirms nothing')
+        assert.notEqual(okRevOf(d, gate), kernelOf(d).treeRev, 'boundary: revision 3 is not passed by the result of run A')
+        assert.deepEqual(openOnDisk(d), [gate], 'boundary: run B stays unconfirmed')
       }
       else {
         assert.equal(commit, 2, 'the late pass of run A confirms nothing')
@@ -454,6 +456,7 @@ test('O (#3, #7): a full id-less history (16 events) and stopbar reset on a vali
     {t: 'fulltest', outcome: 'pass', id: true}, {t: 'commit', heredoc: false, msg: 'o3'}, // a run with an id confirms the gate
     {t: 'corruptState', how: 'garbage'}, // the reset of a damaged state starts a fresh history
     {t: 'build', outcome: 'pass'}, {t: 'fulltest', outcome: 'pass'}, {t: 'commit', heredoc: false, msg: 'o4'},
+    {t: 'build', outcome: 'pass', id: true}, {t: 'fulltest', outcome: 'pass', id: true}, {t: 'commit', heredoc: false, msg: 'o5'}, // since revision 6
   ])
   assert.ok((cov.anonSeenFull ?? 0) >= 2, 'the full history is covered, also after the reset')
   assert.ok((cov.resetKeptHistory ?? 0) >= 1, 'the reset of a valid state keeps the history')

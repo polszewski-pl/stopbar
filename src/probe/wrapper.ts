@@ -263,7 +263,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
         const ended = (what: 'result' | 'unknown') => { evidence.push({gate, rev: startRev, what}) }
         const out = a.out ?? ''
-        let repeated = false
+        let repeated = false, unbound = false
         if (a.id) { withId = true; inc('gateRunsWithId') } else {
           withoutId = true; inc('gateRunsWithoutId')
           // the event text of one outcome and one `out` is the same every time
@@ -275,6 +275,9 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
           if (!known && !full) seen.add(key)
           anonSeen.set(gate, seen)
           if (known) anonWaiting.add(gate)
+          // since 1.3.0, revision 6: a pass without an id is not bound to the start it follows (it may report an earlier
+          // run or tree), so it records nothing and the gate stays unconfirmed, as a repeated outcome
+          unbound = !repeated && a.outcome === 'pass'
         }
         if (a.outcome === 'bgPost') {
           ended('unknown')
@@ -284,10 +287,10 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
           break
         }
         const op = a.t === 'build' ? 'RUN_BUILD' : 'RUN_TESTS'
-        if (repeated) {
+        if (repeated || unbound) {
           // not recorded (no kernel step); a NOTE says so (exit 2), except for a user interrupt, which records nothing
           // anyway; the run cannot be matched to its result, so it stays without one, also when interrupted
-          inc('anonRepeatUnconfirmed')
+          inc(repeated ? 'anonRepeatUnconfirmed' : 'anonPassUnconfirmed')
           ended('unknown')
           const c = postCode(mSync(0))
           expCode = a.outcome === 'interrupt' ? c : 2

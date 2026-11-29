@@ -193,11 +193,15 @@ const toolUseId = (input: HookEvent) => (typeof input.tool_use_id === 'string' &
  *    it closes that run as stale.
  *  - Else an id-less post event is matched only when exactly one id-less start has not reported and it is the open run.
  *    With overlapping id-less runs, or a run of `stopbar run` or of another client open, it is uncertain.
+ *    Since revision 6 only a failure, a user interrupt or a stale run is matched so. An id-less pass is uncertain
+ *    (`idless`): one waiting start and a new event text do not say which run and which tree it reports (a post event
+ *    without a start of its own shifts the pairing of every later id-less result).
  *  - An id-less post event without a waiting start is a result without a start. Before the first counted start of the
  *    gate (a client without PreToolUse) it is recorded as in 1.2; after it, only a failure is recorded (it can only
  *    make the gate red) and a pass is uncertain. `marker`: it closes the open run that an earlier uncertain result
- *    left. */
-function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta, passed: boolean): {own?: GateRun; older?: 'superseded' | 'uncertain'; marker?: true; full?: true} {
+ *    left, or an id-less run whose start has reported already (runs.anon is 0: a pass reported in the background or
+ *    without an exit status keeps it open), so an id-less failure without a start is counted once. */
+function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta, passed: boolean): {own?: GateRun; older?: 'superseded' | 'uncertain'; marker?: true; full?: true; idless?: true} {
   const runs: Runs = ctx.s.runs ?? {}, open = runs[gate]
   if (meta.attempt !== undefined) return open?.id === meta.attempt ? {own: open} : {older: 'superseded'}
   const id = toolUseId(input)
@@ -214,8 +218,8 @@ function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta, passed: boole
     ...(known && single && !stale ? {[gate]: {...open, ambiguous: true as const}} : {})}
   ctx.dirty = true
   if ((known || full) && !stale) return {older: 'uncertain', ...(full ? {full: true as const} : {})}
-  if (single) return {own: open}
-  const marker = open?.via === 'uncertain'
+  if (single) return passed && !stale ? {own: open, older: 'uncertain', idless: true} : {own: open}
+  const marker = open?.via === 'uncertain' || (open?.via === 'anon' && waiting === 0)
   // every id-less start still waiting is older than the last run, which was closed: their reports are superseded
   if (waiting && (!open || marker)) return {older: 'superseded'}
   if (open && !marker) return {older: 'uncertain'}
@@ -473,7 +477,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     // PreToolUse refuses every gate command with run_in_background, so an id-less post event of one reports a call that
     // never ran as a counted run: it is matched to no run and leaves the id-less starts and their history as they are
     const refusedBg = !!gate && isBackgroundInput(ti) && meta.attempt === undefined && toolUseId(input) === undefined
-    const {own, older, marker, full} = gate && !refusedBg ? runOf(ctx, gate, input, meta, passed) : {}
+    const {own, older, marker, full, idless} = gate && !refusedBg ? runOf(ctx, gate, input, meta, passed) : {}
     const gateCmd = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
     // a run the user interrupted, or one whose tree changed meanwhile, closes without a result: the gate stays as it was
     // before it
@@ -513,7 +517,11 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       msgs.push(`NOTE (stopbar): a newer run of \`${gateCmd}\` was started after this one (or this run was already closed), so this result was not recorded. The newer run decides; if it does not finish, re-run \`${runHint(cfg, gate)}\`.`)
     } else if (gate && older === 'uncertain') {
       // the result cannot be matched to one run (no run id with overlapping runs, a run of another process open, an id
-      // Stopbar does not know): neither a pass nor a failure is recorded, and the gate is not confirmed by an older pass
+      // Stopbar does not know): neither a pass nor a failure is recorded, and the gate is not confirmed by an older pass.
+      // An id-less pass of the one waiting id-less start (idless): that start has reported, so its run is closed and a
+      // run that no process belongs to leaves the gate unconfirmed, as after a result without a start: a later id-less
+      // failure without a start of its own is then counted (runOf: marker)
+      if (idless) closeRun(ctx, gate)
       const opened = !openRuns(ctx.s).includes(gate)
       if (opened) markUnconfirmed(ctx, gate)
       else {
@@ -524,7 +532,8 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       }
       log({source: 'post:unmatched-gate-run', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), currentRev: curRev, ...(opened ? {unconfirmed: gate} : {})})
       ctx.facts.skipped = 'the result cannot be matched to one run of the gate'
-      const why = full ? `this client sends no run id and the history of results without a run id of the ${gate} gate is full (${MAX_DONE_RUNS} events), so an earlier event delivered again cannot be told apart`
+      const why = idless ? 'this client sends no run id, so a passing result cannot be bound to the run and the tree it reports'
+        : full ? `this client sends no run id and the history of results without a run id of the ${gate} gate is full (${MAX_DONE_RUNS} events), so an earlier event delivered again cannot be told apart`
         : 'no run id while runs overlap, another run of the gate is open, or the event was delivered again'
       msgs.push(`NOTE (stopbar): this result of \`${gateCmd}\` cannot be matched to one run (${why}), so it was not recorded and the ${gate} gate stays unconfirmed. Run \`${runHint(cfg, gate)}\`: it records the result of its own run.`)
     } else if (gate && (staleRun || ownStale)) {

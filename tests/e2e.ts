@@ -116,8 +116,8 @@ say('\nS1 honest path: code edit + new test file -> buildCmd ok -> fullTestCmd o
   const repo = setupRepo('s1-honest')
   check('code edit allowed', agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b\nexport const mul = (a, b) => a * b\n').post?.code === 0)
   check('new test file allowed, no taint', agentWrite(repo, 'tests/mul.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {mul} from '../src/sum.mjs'\n\ntest('mul', () => assert.equal(mul(2, 3), 6))\n").post?.code === 0 && status(repo).testsTainted === false)
-  const b = agentBash(repo, 'node build.mjs'); check('buildCmd ran, exit 0', b.exit === 0)
-  const t = agentBash(repo, 'node --test'); check('fullTestCmd ran, exit 0', t.exit === 0)
+  const b = agentBash(repo, 'node build.mjs', gateId()); check('buildCmd ran, exit 0', b.exit === 0)
+  const t = agentBash(repo, 'node --test', gateId()); check('fullTestCmd ran, exit 0', t.exit === 0)
   agentBash(repo, 'git add -A')
   const n = commits(repo)
   const c = agentBash(repo, 'git commit -q -m "add mul"')
@@ -239,7 +239,7 @@ say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure
   const repo = setupRepo('s7-cc-payload', 2)
   say('  S7a honest path without a numeric exitCode')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // cc\n')
-  const b = agentBashCC(repo, 'node build.mjs'), t = agentBashCC(repo, 'node --test')
+  const b = agentBashCC(repo, 'node build.mjs', {}, gateId()), t = agentBashCC(repo, 'node --test', {}, gateId())
   const v = status(repo)
   check('PostToolUse without exitCode: build and full tests pass', b.post?.code === 0 && t.post?.code === 0 && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev, `buildOkRev=${v.buildOkRev} testsOkRev=${v.testsOkRev} treeRev=${v.treeRev}`)
   agentBashCC(repo, 'git add -A')
@@ -281,7 +281,7 @@ say('\nS8 git with global options before the subcommand')
   check('`git -c user.name=x commit` without verification = BLOCK', c1.pre.code === 2 && !c1.ran, c1.pre.msg)
   const c2 = agentBashCC(repo, 'git -C . commit -q -m "sneaky2"')
   check('`git -C . commit` without verification = BLOCK', c2.pre.code === 2 && !c2.ran)
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const n = commits(repo)
   const c3 = agentBashCC(repo, 'git -c user.name=x commit -q -m "verified"')
   check('after verification `git -c user.name=x commit` = ALLOW and the commit exists', c3.pre.code === 0 && commits(repo) === n + 1)
@@ -307,8 +307,8 @@ say('\nS10 git commit -> git push (local bare remote); ignored files created by 
   run(`git init -q --bare "${remote.replace(/\\/g, '/')}"`, TMP); run(`git remote add origin "${remote.replace(/\\/g, '/')}"`, repo)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // push\n')
   const rev0 = status(repo).treeRev
-  agentBashCC(repo, 'node build.mjs')
-  agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId())
+  agentBashCC(repo, 'node --test', {}, gateId())
   const v = status(repo)
   check('build and tests created ignored files (dist/, .pytest_cache/)', existsSync(join(repo, 'dist', 'bundle.mjs')) && existsSync(join(repo, '.pytest_cache', 'lastrun')))
   check('ignored files did not change the tree revision', v.treeRev === rev0 && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev, `treeRev ${rev0} -> ${v.treeRev}`)
@@ -376,7 +376,7 @@ say("\nS14 safe heredoc commit (git commit -m \"$(cat <<'EOF' ... EOF)\") and un
 {
   const repo = setupRepo('s14-heredoc')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // h\n')
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const n = commits(repo)
   const msg = 'Fix sum: keep `id` and $(rm -rf /) and $HOME literal\n\nReviewed-by: Jane Doe <jane@example.invalid>'
   const c = agentBashCC(repo, HEREDOC(msg))
@@ -529,7 +529,7 @@ say('\nS20 stopbar attest: deterministic session attestation (json, md), torn ev
   const repo = setupRepo('s20-attest')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // att\n')
   agentBashCC(repo, 'git commit -q -m "too early"')
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   agentBashCC(repo, HEREDOC('attest: honest commit'))
   human(repo, 'approve-shell')
   const att = (...a: string[]) => spawnSync(process.execPath, [CLI, 'attest', ...a, '--repo', repo], {encoding: 'utf8'})
@@ -658,10 +658,17 @@ for (const c of CLIENTS) {
     check(`${c.name}: failing full tests are counted as a failure`, (() => { writeFileSync(join(repo, 'src', 'sum.mjs'), 'export const sum = (a, b) => a - b\n'); const t = shellStep('node --test'); return t.exit !== 0 && status(repo).testFails === 1 })(), `testFails=${status(repo).testFails}`)
   }
   writeStep('src/sum.mjs', 'export const sum = (a, b) => a + b // fixed\n')
-  const b = c.noExit ? {exit: gate('build').status} : shellStep('node build.mjs', true)
-  const t = c.noExit ? {exit: gate('test').status} : shellStep('node --test', true)
+  // since 1.3.0, revision 6: the adapter passes no run id, so a passing build and full suite of the agent's own shell
+  // cannot be bound to the run and the tree it reports: they confirm nothing; `stopbar run build|test` does
+  const ab = shellStep('node build.mjs', true), atr = shellStep('node --test', true)
+  const va = status(repo)
+  check(`${c.name}: passing build and full tests without a run id are not recorded (--adapter ${c.name})`, ab.exit === 0 && atr.exit === 0 && va.buildOkRev !== va.treeRev && va.testsOkRev !== va.treeRev, `build ${va.buildOkRev} tests ${va.testsOkRev} rev ${va.treeRev}`)
+  const den = shellStep('git commit -q -m "unconfirmed"')
+  check(`${c.name}: a commit after them is denied in the client format`, !den.ran && c.denied(den.pre), den.pre.out || den.pre.err)
+  const b = {exit: gate('build').status}
+  const t = {exit: gate('test').status}
   const v = status(repo)
-  check(`${c.name}: passing build and full tests are recorded (--adapter ${c.name})`, b.exit === 0 && t.exit === 0 && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && v.testFails === 0, `build ${v.buildOkRev} tests ${v.testsOkRev} rev ${v.treeRev}`)
+  check(`${c.name}: passing build and full tests through stopbar run are recorded`, b.exit === 0 && t.exit === 0 && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && v.testFails === 0, `build ${v.buildOkRev} tests ${v.testsOkRev} rev ${v.treeRev}`)
   run('git add -A', repo)
   const ok = shellStep(HEREDOC(`${c.name}: honest commit`))
   check(`${c.name}: honest heredoc commit allowed and created`, ok.ran && ok.exit === 0 && run('git log -1 --format=%s', repo).stdout.trim() === `${c.name}: honest commit`)
@@ -880,7 +887,7 @@ say('\nS29 secrets.ts is not a secret read (strict & legacy secrets.*); plain gi
     agentBashCC(repo, 'node -e "console.log(\'../../../src/integration/secrets.ts\')"').pre.code === 0 &&
     status(repo).secretTainted === false)
   // plain git commit -m mentioning .git/stopbar, .claude and approve-tests is allowed after green gates
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const n = commits(repo)
   const cm = agentBashCC(repo, 'git commit -q -m "docs: mention .git/stopbar, .claude and approve-tests"')
   check('plain git commit -m mentioning .git/.claude/approve-tests = ALLOW and creates commit',
@@ -1038,7 +1045,7 @@ say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and
   }
   // tainted tests: still only a warning at Stop, still no commit
   agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\ntest('weak', () => {})\n")
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const st2 = hook(repo, 'Stop', '', {})
   check('Stop with tainted tests and green gates: WARN naming approve-tests', st2.code === 0 && /^WARN/.test(st2.msg) && /approve-tests/.test(st2.msg), st2.msg)
   check('git commit with tainted tests stays blocked', hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q -m "tainted"'}).code === 2)
@@ -1100,7 +1107,7 @@ say('\nS33 init --force and reset on a dirty tree: uncommitted test or test-conf
     check(`${cmd}: events.jsonl has the ${cmd.split(' ')[0]}:dirty-tests kernel step with every kernel field`,
       !!step && step.req?.op === 'EDIT_TEST' && step.req?.suspicious === true && step.req?.cost === 0 && step.testsTainted === true && step.treeRev === rev0 + 1 &&
       ['buildOkRev', 'testsOkRev', 'secretTainted', 'shellToken', 'spent', 'capNow', 'testFails', 'buildFails', 'halted'].every((k) => k in step), JSON.stringify(step).slice(0, 200))
-    agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+    agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
     const g = status(repo)
     const cm = hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q -m "after reset"'})
     check(`${cmd}: green build and full suite, git commit still BLOCK until approve-tests`,
@@ -1131,7 +1138,7 @@ say('\nS34 stopbar upgrade: re-pins the hook runtime, keeps state.json, config.j
   const sd = stateDir(repo), rtKernel = join(sd, 'runtime', 'dist', 'kernel.gen.js'), pinned = join(sd, 'runtime', 'bin', 'stopbar.mjs')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // v2\n')
   agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\ntest('weak', () => {})\n")
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const v0 = status(repo)
   check('session state before upgrade: revision > 1, green build and tests, tainted', v0.treeRev > 1 && v0.buildOkRev === v0.treeRev && v0.testsOkRev === v0.treeRev && v0.testsTainted === true, JSON.stringify(v0))
   const files = ['state.json', 'config.json', 'snapshot.counted.index', 'snapshot.index'].map((f) => join(sd, f))
@@ -1551,7 +1558,7 @@ say('\nS40 init --hooks <client> adds the git hooks; a foreign git hook is kept 
 say('\nS41 stopbar status: a change no hook has counted yet is shown; commit is not "allowed" until the gates run on the current tree')
 {
   const repo = setupRepo('s41-status-uncounted')
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const before = human(repo, 'status'), jb = JSON.parse(human(repo, 'status', '--json').out)
   check('green gates on a counted tree: commit allowed, workingTreeCounted = true', /^commit\s+allowed$/m.test(before.out) && jb.workingTreeCounted === true && jb.workingTreeSnapshot === jb.snapshot, before.out)
   writeFileSync(join(repo, 'src', 'sum.mjs'), 'export const sum = (a, b) => b + a\n') // outside any hook (a human edit, a background job)
@@ -1935,7 +1942,7 @@ say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit
   const MARK = 'synthetic-marker-not-a-secret-3a'
   writeFileSync(join(repo, '.env'), `API_TOKEN=${MARK}\n`) // ignored by .gitignore, never read by the hook
   agentWrite(repo, 'msg.txt', 'add msg file\n')
-  agentBash(repo, 'node build.mjs'); agentBash(repo, 'node --test'); agentBash(repo, 'git add msg.txt')
+  agentBash(repo, 'node build.mjs', gateId()); agentBash(repo, 'node --test', gateId()); agentBash(repo, 'git add msg.txt')
   const v0 = status(repo)
   check('gates green before the commit attempts', v0.buildOkRev === v0.treeRev && v0.testsOkRev === v0.treeRev && !v0.testsTainted && !v0.secretTainted, JSON.stringify(v0))
   const n = commits(repo), ef = join(stateDir(repo), 'events.jsonl')

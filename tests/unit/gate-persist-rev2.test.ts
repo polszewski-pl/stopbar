@@ -56,6 +56,8 @@ const fail = (d: string, cmd: string, extra: object = {}) => ev(d, 'PostToolUseF
 const gate = (d: string, cmd: string, ok: boolean, extra: object = {}) => { assert.equal(pre(d, cmd, extra).code, 0); return ok ? pass(d, cmd, extra) : fail(d, cmd, extra) }
 function green(d: string) {
   gate(d, BUILD, true); gate(d, TEST, true)
+  // since revision 6 an id-less pass confirms nothing: `stopbar run` confirms the gates; the id-less events stay in the history
+  assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0)
   const f = fresh(d)
   assert.ok(f.allowed, `green setup: ${JSON.stringify(f.at)}`)
   return f
@@ -361,7 +363,7 @@ tcase('post only: after an interrupt, the first failure without a start on the n
   note('post only: a pass without a start', 0, p, f)
   assert.equal(f.k.testFails, 1); assert.deepEqual(unconfirmed(f), ['test'])
   refused(f, 'pass without a start')
-  gate(d, BUILD, true)
+  assert.equal(run(d, 'build').code, 0) // the build gate passes (an id-less pass confirms nothing since revision 6)
   // one test run with a start whose result equals the pass without a start: it may be that event again
   const dup = gate(d, TEST, true)
   f = fresh(d)
