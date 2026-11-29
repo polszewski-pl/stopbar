@@ -49,6 +49,12 @@ export function runGate(which: string, o: Opts): {code: number; msg?: string} {
     const code = exit !== 0 ? exit : f.failed ? 2 : after.code === 0 || diagOnly ? 0 : 2
     return {code, msg: `${head}; recorded as ${f.saved.passed ? 'a pass' : 'a failure'} (saved in state.json)${tail ? `\n${tail}` : ''}`}
   }
+  if (f.unconfirmed) {
+    // the kernel did not take the result (halted session or budget): no result is on disk, only the unconfirmed gate
+    const why = f.unconfirmed.why === 'halted' ? 'the session was halted' : 'the session reached its budget'
+    const tail = f.failed ? `\nWARN (stopbar): the unconfirmed gate is saved in state.json, but a later step of the same hook call failed:\n${after.msg}` : after.msg ? `\n${after.msg}` : ''
+    return {code: 2, msg: `${head}, but ${why} when it finished, so the result was not counted: the ${which} gate is unconfirmed (saved in state.json) and allows no commit; after \`stopbar resume\`, re-run \`${runHint(cfg, which)}\`${tail}`}
+  }
   if (f.skipped) return {code: exit || 2, msg: `${head}, but was not recorded\n${after.msg ?? ''}`.trimEnd()}
   return {code: 2, msg: `${head}, but the result was not saved: the ${which} gate stays unconfirmed and allows no commit; re-run \`${runHint(cfg, which)}\`${after.msg ? `\n${after.msg}` : ''}`}
 }

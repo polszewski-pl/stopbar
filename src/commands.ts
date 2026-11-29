@@ -6,7 +6,7 @@ import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
-import {classifyChanges, commitVerdict, openRuns, whyBlocked} from './hook.ts'
+import {classifyChanges, commitVerdict, openRuns, runsAfterReset, whyBlocked} from './hook.ts'
 import {CODE_PARTS, PKG_ROOT} from './pkg.ts'
 import {changesSinceRef, findRepo, forgetSnapshots, hasRefTree, markCounted, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, paths, readConfig, readEvents, readState, type Saved, VERSION, withLock, writeConfig, writeState} from './store.ts'
@@ -225,6 +225,12 @@ export function human(cmd: string, o: Opts): Out {
   return withLock(repo, () => {
     if (cmd === 'reset') {
       const {s, snap} = freshWithSnap(repo, cfg)
+      // a run started before the reset is no run of the fresh state: its late result must not pass it (runsAfterReset).
+      // A damaged state.json has nothing to keep.
+      let old: Saved | undefined
+      try { old = readState(repo) } catch { /* the reset repairs it */ }
+      const runs = runsAfterReset(old?.runs)
+      if (runs) s.runs = runs
       const dirty = dirtyTests(repo, cfg, snap)
       writeState(repo, s)
       appendEvent(repo, {source: 'human:reset'})

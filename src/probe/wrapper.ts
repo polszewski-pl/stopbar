@@ -137,7 +137,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   let st = IT.init(P)
   let modelSteps = 0
   let head = new Map(work), counted = new Map(work), countedCopy = true
-  const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean}
+  const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean; spent: number; capNow: number}
   // since 1.3.0: a gate run that a background launch (bgPost) reported without its result stays unconfirmed: per gate,
   // the model revision its accepted start ran at. At that revision a commit and Stop are refused before the COMMIT step
   // (no kernel step); a later accepted start of the same gate replaces the run, a reset forgets it, and at another
@@ -150,6 +150,10 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   // and stays unconfirmed, as a bgPost run. A run with an id is matched by its id. A reset forgets them.
   const SEEN_LIMIT = 16
   const anonSeen = new Map<'build' | 'test', Set<string>>()
+  // since 1.3.0, revision 4: a repeated outcome is no report of the start it follows (it may be an earlier event
+  // delivered again), so that start counts as still waiting: every later run of the gate without an id overlaps it and
+  // records nothing (unconfirmed, as a repeated outcome). Per gate, set by the first repeated outcome; a reset forgets it.
+  const anonWaiting = new Set<'build' | 'test'>()
   let withId = false, withoutId = false
   const kstep = (req: Record<string, unknown>) => {
     st = IT.step(P, st, R.encodeInput({op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0, ...req}, {maxRetries, cap}))
@@ -251,9 +255,11 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         if (a.id) { withId = true; inc('gateRunsWithId') } else {
           withoutId = true; inc('gateRunsWithoutId')
           const seen = anonSeen.get(gate) ?? new Set<string>()
-          repeated = seen.has(a.outcome) || seen.size >= SEEN_LIMIT
-          if (!repeated) seen.add(a.outcome)
+          const known = seen.has(a.outcome)
+          repeated = known || seen.size >= SEEN_LIMIT || anonWaiting.has(gate)
+          if (!known && seen.size < SEEN_LIMIT) seen.add(a.outcome)
           anonSeen.set(gate, seen)
+          if (known) anonWaiting.add(gate)
         }
         if (a.outcome === 'bgPost') {
           unconfirmed.set(gate, startRev)
@@ -270,7 +276,13 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
           const c = postCode(mSync(0))
           expCode = a.outcome === 'interrupt' ? c : 2
         } else {
-          if (a.outcome !== 'interrupt') kstep({op, passed: a.outcome === 'pass', fullSuite: a.t === 'fulltest', cost})
+          if (a.outcome !== 'interrupt') {
+            // the kernel does not execute the step when the session is halted or the step reaches the budget (from the
+            // model state before the step): nothing is counted and the gate stays unconfirmed at the start revision
+            const v = view()
+            if (v.halted || v.capNow <= v.spent + cost) { inc('gateNotExecuted'); unconfirmed.set(gate, startRev) }
+            kstep({op, passed: a.outcome === 'pass', fullSuite: a.t === 'fulltest', cost})
+          }
           expCode = postCode(mSync(0))
         }
         gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, {...okResp, ...idOf})
@@ -361,7 +373,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         gotCode = hook('Stop', '', {})
         if (gotCode !== 2) break
         if (readFileSync(join(sd, 'events.jsonl'), 'utf8') !== logBefore) { gotCode = -1; break } // fail closed writes nothing
-        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear(); anonSeen.clear()
+        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear(); anonSeen.clear(); anonWaiting.clear()
         // reset on a dirty tree: test or test-config changes against the base ref (else HEAD) keep the session tainted
         const ref = useBase ? baseTree : head
         if ([...new Set([...ref.keys(), ...work.keys()])].some((f) => differsFromRef(f, ref))) { kstep({op: 'EDIT_TEST', suspicious: true, cost: 0}); inc('resetDirtyTests') }
