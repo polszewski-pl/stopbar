@@ -164,9 +164,11 @@ tcase('case 1: a failed build after a pass, then the tree sync fails: red, build
 tcase('case 1: each failed run with a later fault counts once toward maxRetries and halts at the limit', () => {
   const d = repo({'max-retries': '2'})
   green(d)
-  withFault('sync', () => gate(d, TEST, false))
+  // two runs, each with its own tool_use_id for its start and its result (two identical id-less events could be one
+  // event delivered twice: gate-persist-rev3.test.ts)
+  withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-1'}))
   assert.equal(fresh(d).k.testFails, 1)
-  const out = withFault('sync', () => gate(d, TEST, false))
+  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-2'}))
   const f = fresh(d)
   note('1 hook: 2nd failure + sync fault, maxRetries 2', 1, out, f)
   assert.equal(f.k.testFails, 2); assert.equal(f.k.halted, true)

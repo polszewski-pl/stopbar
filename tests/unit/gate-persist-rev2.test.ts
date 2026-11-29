@@ -139,10 +139,16 @@ tcase('A: overlapping runs without tool_use_id: neither result is matched to a r
   assert.equal(f.k.testFails, g0.k.testFails, 'a result of unknown origin is not counted')
   assert.match(first.msg ?? '', /run test/)
   assert.match(f.commitMsg, /no saved result/); assert.match(f.commitMsg, /run test/)
-  // recovery: one start and one result (unambiguous) records again
-  const ok = gate(d, TEST, true)
+  // one id-less start and one result equal to the earlier pass: it may be that pass delivered again, so it confirms nothing
+  const dup = gate(d, TEST, true)
   f = fresh(d)
-  note('A hook: then one id-less run passes', 0, ok, f)
+  note('A hook: then one id-less run reports the same event as the earlier pass', 0, dup, f)
+  assert.deepEqual(unconfirmed(f), ['test'])
+  refused(f, 'an id-less result equal to an earlier one')
+  // recovery: a run with its own id records again
+  const ok = gate(d, TEST, true, {tool_use_id: 'recovery-run'})
+  f = fresh(d)
+  note('A hook: then a run with a tool_use_id passes', 0, ok, f)
   assert.deepEqual(unconfirmed(f), []); assert.ok(f.allowed, JSON.stringify(f.at))
 })
 
@@ -356,10 +362,17 @@ tcase('post only: after an interrupt, the first failure without a start on the n
   assert.equal(f.k.testFails, 1); assert.deepEqual(unconfirmed(f), ['test'])
   refused(f, 'pass without a start')
   gate(d, BUILD, true)
-  const ok = gate(d, TEST, true)
+  // one test run with a start whose result equals the pass without a start: it may be that event again
+  const dup = gate(d, TEST, true)
   f = fresh(d)
-  note('post only: then the build and one test run with a start pass', 0, ok, f)
-  assert.deepEqual(unconfirmed(f), []); assert.ok(f.allowed, JSON.stringify(f.at))
+  note('post only: then the build and one test run with a start report the same event as the pass without a start', 0, dup, f)
+  assert.equal(f.k.testFails, 1); assert.deepEqual(unconfirmed(f), ['test'])
+  refused(f, 'an id-less result equal to an earlier one')
+  // recovery: `stopbar run test` records the result of its own run
+  const ok = run(d, 'test')
+  f = fresh(d)
+  note('post only: then `stopbar run test` passes', 0, ok, f)
+  assert.equal(ok.code, 0, ok.msg); assert.deepEqual(unconfirmed(f), []); assert.ok(f.allowed, JSON.stringify(f.at))
 })
 
 tcase('post only, fresh state: a failure without a start that arrives during `stopbar run test` is not counted and does not close its run', () => {

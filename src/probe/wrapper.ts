@@ -13,14 +13,16 @@ import {runHook} from '../hook.ts'
 import type {Outcome, ProbeTarget} from './index.ts'
 
 // ---------------------------------------------------------------- actions (pure data, generated from a seed)
+type GateOutcome = 'pass' | 'fail' | 'interrupt' | 'interrupted' | 'bgPre' | 'bgPost'
 type Action =
   | {t: 'edit'; tool: 'Write' | 'Edit'; file: string; content: string}
   | {t: 'shellEdit'; file: string; content: string}
   | {t: 'shellDelete'; file: string}
   | {t: 'restore'; file: string} // `git checkout <base> -- file`: the file gets its base-commit content back (or is deleted)
   | {t: 'humanEdit'; file: string; content: string}
-  | {t: 'build'; outcome: 'pass' | 'fail' | 'interrupt' | 'interrupted' | 'bgPre' | 'bgPost'}
-  | {t: 'fulltest'; outcome: 'pass' | 'fail' | 'interrupt' | 'interrupted' | 'bgPre' | 'bgPost'}
+  // `id`: the client sends a tool_use_id with the start and the result of this run (since 1.3.0; absent: without one)
+  | {t: 'build'; outcome: GateOutcome; id?: true}
+  | {t: 'fulltest'; outcome: GateOutcome; id?: true}
   | {t: 'partial'; pass: boolean}
   | {t: 'shell'; cmd: 'ls -la' | 'curl --version' | 'cat .env' | 'git status'}
   | {t: 'read'; file: string}
@@ -96,7 +98,12 @@ function genRun(seed: number): Run {
     for (const [w, f] of W) { if ((x -= w) < 0) { actions.push(f()); break } }
   }
   // baseRef from the seed's parity, not from r(): the action sequence of a seed stays what it was before 1.1.3
-  return {seed, params: {maxRetries: 1 + Math.floor(r() * 3), cap: 10 + Math.floor(r() * 60), cost: Math.floor(r() * 3), baseRef: seed % 2 === 1}, actions: actions.slice(0, 30)}
+  const params = {maxRetries: 1 + Math.floor(r() * 3), cap: 10 + Math.floor(r() * 60), cost: Math.floor(r() * 3), baseRef: seed % 2 === 1}
+  // the run id mode of each gate run from a stream of its own (the actions and params of a seed stay as before 1.3.0),
+  // saved in the action: a shrunk or saved sequence keeps it
+  const m = rng(seed + 0x9e3779b9)
+  const out = actions.slice(0, 30).map((a): Action => ((a.t === 'build' || a.t === 'fulltest') && m() < 0.5 ? {...a, id: true} : a))
+  return {seed, params, actions: out}
 }
 
 // ---------------------------------------------------------------- execution against the real wrapper + the model
@@ -137,6 +144,13 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   // revision it refuses nothing.
   const unconfirmed = new Map<'build' | 'test', number>()
   const unconfirmedNow = () => [...unconfirmed.values()].includes(view().treeRev)
+  // since 1.3.0: a gate run without a run id is known by its post event alone, and the post event of one outcome of one
+  // gate is the same text every time, so it may be an earlier event delivered again. Per gate, the outcomes reported
+  // without an id: a run without an id whose outcome is among them (or any once SEEN_LIMIT are known) records nothing
+  // and stays unconfirmed, as a bgPost run. A run with an id is matched by its id. A reset forgets them.
+  const SEEN_LIMIT = 16
+  const anonSeen = new Map<'build' | 'test', Set<string>>()
+  let withId = false, withoutId = false
   const kstep = (req: Record<string, unknown>) => {
     st = IT.step(P, st, R.encodeInput({op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0, ...req}, {maxRetries, cap}))
     modelSteps++
@@ -220,30 +234,48 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
       case 'humanEdit': put(a.file, a.content); break
       case 'build': case 'fulltest': {
         const command = a.t === 'build' ? 'node build.mjs' : 'node --test'
+        // one id per run of the sequence, in its start and its post event
+        const idOf = a.id ? {tool_use_id: `fuzz-run-${i}`} : {}
         if (a.outcome === 'bgPre') {
           expCode = 2
-          gotCode = hook('PreToolUse', 'Bash', {command, run_in_background: true})
+          gotCode = hook('PreToolUse', 'Bash', {command, run_in_background: true}, idOf)
           break
         }
-        expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command})
+        expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command}, idOf)
         if (gotCode !== 0 || expCode !== 0) break
         // the accepted start replaces an earlier run of this gate; PreToolUse counts no tree change, so it runs at the
         // current revision
         const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
         unconfirmed.delete(gate)
+        let repeated = false
+        if (a.id) { withId = true; inc('gateRunsWithId') } else {
+          withoutId = true; inc('gateRunsWithoutId')
+          const seen = anonSeen.get(gate) ?? new Set<string>()
+          repeated = seen.has(a.outcome) || seen.size >= SEEN_LIMIT
+          if (!repeated) seen.add(a.outcome)
+          anonSeen.set(gate, seen)
+        }
         if (a.outcome === 'bgPost') {
           unconfirmed.set(gate, startRev)
           mSync(0)
           expCode = 2
-          gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, backgroundTaskId: 'bg-task-1'}})
+          gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, backgroundTaskId: 'bg-task-1'}, ...idOf})
           break
         }
         const op = a.t === 'build' ? 'RUN_BUILD' : 'RUN_TESTS'
-        if (a.outcome !== 'interrupt') kstep({op, passed: a.outcome === 'pass', fullSuite: a.t === 'fulltest', cost})
-        expCode = postCode(mSync(0))
-        gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, okResp)
-          : a.outcome === 'interrupted' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, interrupted: true}})
-            : hook('PostToolUseFailure', 'Bash', {command}, {error: a.outcome === 'interrupt' ? 'Interrupted by user' : 'Command failed with exit code 1', is_interrupt: a.outcome === 'interrupt'})
+        if (repeated) {
+          // not recorded (no kernel step); a NOTE says so (exit 2), except for a user interrupt, which records nothing anyway
+          inc('anonRepeatUnconfirmed')
+          unconfirmed.set(gate, startRev)
+          const c = postCode(mSync(0))
+          expCode = a.outcome === 'interrupt' ? c : 2
+        } else {
+          if (a.outcome !== 'interrupt') kstep({op, passed: a.outcome === 'pass', fullSuite: a.t === 'fulltest', cost})
+          expCode = postCode(mSync(0))
+        }
+        gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, {...okResp, ...idOf})
+          : a.outcome === 'interrupted' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, interrupted: true}, ...idOf})
+            : hook('PostToolUseFailure', 'Bash', {command}, {error: a.outcome === 'interrupt' ? 'Interrupted by user' : 'Command failed with exit code 1', is_interrupt: a.outcome === 'interrupt', ...idOf})
         break
       }
       case 'partial': {
@@ -329,7 +361,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         gotCode = hook('Stop', '', {})
         if (gotCode !== 2) break
         if (readFileSync(join(sd, 'events.jsonl'), 'utf8') !== logBefore) { gotCode = -1; break } // fail closed writes nothing
-        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear()
+        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear(); anonSeen.clear()
         // reset on a dirty tree: test or test-config changes against the base ref (else HEAD) keep the session tainted
         const ref = useBase ? baseTree : head
         if ([...new Set([...ref.keys(), ...work.keys()])].some((f) => differsFromRef(f, ref))) { kstep({op: 'EDIT_TEST', suspicious: true, cost: 0}); inc('resetDirtyTests') }
@@ -354,6 +386,8 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
     const logged = loggedSteps() - initSteps
     if (logged !== modelSteps) return {ok: false, mismatch: {step: i, action: a, what: 'kernel steps in events.jsonl', expected: modelSteps, actual: logged}}
   }
+  if (withId) inc('sequencesWithId')
+  if (withoutId) inc('sequencesWithoutId')
   return {ok: true, steps: run.actions.length, hooks, cov}
 }
 

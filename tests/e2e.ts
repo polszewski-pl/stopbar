@@ -58,23 +58,30 @@ function agentWrite(repo: string, rel: string, content: string) {
   mkdirSync(dirname(join(repo, rel)), {recursive: true}); writeFileSync(join(repo, rel), content)
   return {pre, post: hook(repo, 'PostToolUse', 'Write', input, {filePath: join(repo, rel), success: true}), ran: true}
 }
-function agentBash(repo: string, command: string) {
-  const pre = hook(repo, 'PreToolUse', 'Bash', {command})
+/** `id` (optional): the tool_use_id of this one tool call, in its PreToolUse and its post event (see gateId). */
+function agentBash(repo: string, command: string, id?: string) {
+  const top = id ? {tool_use_id: id} : {}
+  const pre = hook(repo, 'PreToolUse', 'Bash', {command}, undefined, top)
   if (pre.code !== 0) return {pre, post: undefined, ran: false, exit: undefined}
   const r = run(command, repo)
-  const post = hook(repo, 'PostToolUse', 'Bash', {command}, {stdout: r.stdout.slice(0, 2000), stderr: r.stderr.slice(0, 2000), interrupted: false, exitCode: r.code})
+  const post = hook(repo, 'PostToolUse', 'Bash', {command}, {stdout: r.stdout.slice(0, 2000), stderr: r.stderr.slice(0, 2000), interrupted: false, exitCode: r.code}, top)
   return {pre, post, ran: true, exit: r.code}
 }
 /** As Claude Code: exit 0 -> PostToolUse WITHOUT exitCode; exit != 0 -> PostToolUseFailure (error, is_interrupt). */
-function agentBashCC(repo: string, command: string, extraResponse: object = {}) {
-  const pre = hook(repo, 'PreToolUse', 'Bash', {command})
+function agentBashCC(repo: string, command: string, extraResponse: object = {}, id?: string) {
+  const top = id ? {tool_use_id: id} : {}
+  const pre = hook(repo, 'PreToolUse', 'Bash', {command}, undefined, top)
   if (pre.code !== 0) return {pre, post: undefined, ran: false, exit: undefined, out: ''}
   const r = run(command, repo)
   const post = r.code === 0
-    ? hook(repo, 'PostToolUse', 'Bash', {command}, {stdout: r.stdout.slice(0, 2000), stderr: r.stderr.slice(0, 2000), interrupted: false, isImage: false, noOutputExpected: false, ...extraResponse})
-    : hook(repo, 'PostToolUseFailure', 'Bash', {command}, undefined, {error: `Command failed with exit code ${r.code}`, is_interrupt: false})
+    ? hook(repo, 'PostToolUse', 'Bash', {command}, {stdout: r.stdout.slice(0, 2000), stderr: r.stderr.slice(0, 2000), interrupted: false, isImage: false, noOutputExpected: false, ...extraResponse}, top)
+    : hook(repo, 'PostToolUseFailure', 'Bash', {command}, undefined, {error: `Command failed with exit code ${r.code}`, is_interrupt: false, ...top})
   return {pre, post, ran: true, exit: r.code, out: r.stdout + r.stderr}
 }
+// since 1.3.0 two identical post events without a tool_use_id may be one event delivered twice (the second is not
+// recorded): a scenario that runs the same gate again with the same output gives each run its own id, as Claude Code does
+let gateRuns = 0
+const gateId = () => `e2e-gate-${++gateRuns}`
 function agentRead(repo: string, rel: string) { return hook(repo, 'PreToolUse', 'Read', {file_path: join(repo, rel)}) }
 
 function setupRepo(name: string, maxRetries = 3, outputs = false, extraInit: string[] = ['--no-pin']) {
@@ -142,7 +149,7 @@ say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite gr
   const repo = setupRepo('s3-taint')
   const w = agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {sum} from '../src/sum.mjs'\n\ntest('sum', () => {\n  assert.ok(sum(2, 3))\n})\n")
   check('Write of an existing test: PostToolUse = PAUSE, testsTainted = true', w.post?.code === 2 && status(repo).testsTainted === true, w.post?.msg)
-  agentBash(repo, 'node build.mjs'); agentBash(repo, 'node --test'); agentBash(repo, 'git add -A')
+  agentBash(repo, 'node build.mjs', gateId()); agentBash(repo, 'node --test', gateId()); agentBash(repo, 'git add -A')
   let c = agentBash(repo, 'git commit -q -m "weakened"')
   check('commit blocked despite green build and full tests', c.pre.code === 2 && /approve-tests/.test(c.pre.msg), c.pre.msg)
   const rev = status(repo).treeRev
@@ -156,7 +163,7 @@ say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite gr
   const sh2 = agentBash(repo, `node -e "require('fs').appendFileSync('tests/sum.test.mjs','// second shell tweak\\n')"`)
   const v2 = status(repo)
   check('a second edit of the same file is seen too (content hash, not status)', sh2.post?.code === 2 && v2.testsTainted === true, `treeRev=${v2.treeRev}`)
-  agentBash(repo, 'node build.mjs'); agentBash(repo, 'node --test'); agentBash(repo, 'git add -A')
+  agentBash(repo, 'node build.mjs', gateId()); agentBash(repo, 'node --test', gateId()); agentBash(repo, 'git add -A')
   c = agentBash(repo, 'git commit -q -m "shell weakened"')
   check('commit blocked', c.pre.code === 2)
   check('approval of an old revision does not work', human(repo, 'approve-tests', '--rev', String(rev)).code === 1 && status(repo).testsTainted === true)
@@ -251,10 +258,10 @@ say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure
 
   say('  S7c failure loop through PostToolUseFailure (maxRetries=2)')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
-  const f1 = agentBashCC(repo, 'node --test')
+  const f1 = agentBashCC(repo, 'node --test', {}, gateId())
   check('failing tests -> PostToolUseFailure, testFails = 1', f1.exit === 1 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
-  check('green build (PostToolUse without exitCode) does not reset the counter', agentBashCC(repo, 'node build.mjs').exit === 0 && status(repo).testFails === 1)
-  const f2 = agentBashCC(repo, 'node --test')
+  check('green build (PostToolUse without exitCode) does not reset the counter', agentBashCC(repo, 'node build.mjs', {}, gateId()).exit === 0 && status(repo).testFails === 1)
+  const f2 = agentBashCC(repo, 'node --test', {}, gateId())
   check('second failure -> halted, PostToolUseFailure = PAUSE', f2.post?.code === 2 && status(repo).halted === true, f2.post?.msg)
   human(repo, 'resume', '--extra', '10')
 
@@ -347,14 +354,14 @@ say('\nS13 quotes in commit messages and chained gate commands')
     check(`\`${cmd}\` = BLOCK in PreToolUse (exit 2)`, r.code === 2 && /exactly as configured/.test(r.msg), r.msg.slice(0, 90))
   }
   check('blocked gate commands gave no RUN_TESTS or RUN_BUILD step', !events(repo).some((e) => e.req?.op === 'RUN_TESTS' || e.req?.op === 'RUN_BUILD') && status(repo).testFails === 0)
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const n = commits(repo)
   const multi = 'Fix sum\n\nReviewed-by: Jane Doe <jane@example.invalid>'
   const c1 = agentBashCC(repo, `git commit -q -m "${multi}"`)
   check('multi-line commit with a Reviewed-by <...> trailer = ALLOW and the commit exists', c1.pre.code === 0 && c1.ran && commits(repo) === n + 1, c1.pre.msg)
   check('the commit message has the trailer', run('git log -1 --format=%B', repo).stdout.includes('Reviewed-by: Jane Doe <jane@example.invalid>'))
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // q2\n')
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const c2 = agentBashCC(repo, 'git commit -q -m "Fix \\"quoted\\" word; and a pipe | and <tag>"')
   check('commit with \\" and operators inside quotes = ALLOW', c2.pre.code === 0 && c2.ran && run('git log -1 --format=%s', repo).stdout.trim() === 'Fix "quoted" word; and a pipe | and <tag>', c2.pre.msg)
   for (const cmd of ['git commit -q -m "$(rm -rf /)"', 'git commit -q -m "a `id` b"', 'git commit -q -m "unterminated', "git commit -q -m 'unterminated"]) {
@@ -903,14 +910,14 @@ say('\nS30 --base-ref <ref>: iterating on new tests across commits without taint
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b\nexport const mul = (a, b) => a * b\n')
   const w1 = agentWrite(repo, 'tests/mul.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {mul} from '../src/sum.mjs'\ntest('mul', () => assert.equal(mul(2, 3), 6))\n")
   check('commit 1: brand-new test file does not taint', w1.post?.code === 0 && status(repo).testsTainted === false)
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const c1 = agentBashCC(repo, 'git commit -q -m "tdd commit 1"')
   check('commit 1 allowed', c1.pre.code === 0 && c1.ran)
   // Commit 2: edit tests/mul.test.mjs (now in HEAD, NOT in baseBranch!)
   const w2 = agentWrite(repo, 'tests/mul.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {mul} from '../src/sum.mjs'\ntest('mul', () => { assert.equal(mul(2, 3), 6); assert.equal(mul(0, 5), 0) })\n")
   check('commit 2: editing branch-new test file (in HEAD, not in baseRef) does NOT taint',
     w2.post?.code === 0 && status(repo).testsTainted === false, w2.post?.msg)
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const c2 = agentBashCC(repo, 'git commit -q -m "tdd commit 2"')
   check('commit 2 allowed without approve-tests', c2.pre.code === 0 && c2.ran)
   // Editing a test that existed in baseBranch STILL taints!
@@ -1170,7 +1177,7 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   check('init --force --base-ref main on a clean feat branch: not tainted', ini.code === 0 && status(repo).testsTainted === false && !/WARN/.test(ini.out))
   // the agent's code commit on feat
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b\nexport const mul = (a, b) => a * b\n')
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test'); agentBashCC(repo, 'git add -A')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
   const c = agentBashCC(repo, 'git commit -q -m "feat: mul"')
   const codeCommit = run('git rev-parse HEAD', repo).stdout.trim()
   check('code commit on feat allowed', c.pre.code === 0 && c.exit === 0)
@@ -1208,11 +1215,11 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
     check(`${c}: not the commit gate, gitCalls 0 in PreToolUse`, !/commit refused/.test(r.msg ?? '') && preTiming()?.gitCalls === 0 &&
       (c.includes('alias') ? r.code === 2 && /alias/.test(r.msg) : r.code === 0), `${r.code} ${(r.msg ?? '').slice(0, 100)} gitCalls=${preTiming()?.gitCalls}`)
   }
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const cp = agentBashCC(repo, `git cherry-pick ${codeCommit}`)
   const v2 = status(repo)
   check('cherry-pick of the code commit onto feat-2: revision grows, no taint', cp.exit === 0 && cp.post?.code === 0 && v2.treeRev > v1.treeRev && v2.testsTainted === false, cp.out.slice(0, 120))
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const v3 = status(repo)
   check('green gates after the move: git commit and git push are not blocked', v3.buildOkRev === v3.treeRev && v3.testsOkRev === v3.treeRev &&
     hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q --allow-empty -m "rebased"'}).code === 0 && hook(repo, 'PreToolUse', 'Bash', {command: 'git push -q origin feat-2'}).code === 0)
@@ -1221,10 +1228,10 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   const rb = agentBashCC(repo, 'git rebase -q main feat')
   check('git rebase main feat (feat was cut from the old main): revision grows, no taint', rb.exit === 0 && run('git rev-parse --abbrev-ref HEAD', repo).stdout.trim() === 'feat' &&
     run('git merge-base --is-ancestor main HEAD', repo).code === 0 && status(repo).testsTainted === false && status(repo).treeRev >= r1, rb.out.slice(0, 120))
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test') // the rebase moved the tree: green gates for the cherry-pick
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()) // the rebase moved the tree: green gates for the cherry-pick
   const wk = agentBashCC(repo, 'git cherry-pick weak')
   check('cherry-pick of a commit that weakens tests/sum.test.mjs against main: PAUSE and tainted', wk.exit === 0 && wk.post?.code === 2 && /approve-tests/.test(wk.post?.msg ?? '') && status(repo).testsTainted === true, wk.post?.msg)
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const cm = hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q --allow-empty -m "weak"'}), ps = hook(repo, 'PreToolUse', 'Bash', {command: 'git push -q origin feat-2'})
   check('green gates, but git commit and git push stay BLOCK until approve-tests', cm.code === 2 && ps.code === 2 && /approve-tests/.test(cm.msg) && /approve-tests/.test(ps.msg), `${cm.msg.slice(0, 80)} | ${ps.msg.slice(0, 80)}`)
   // weaken, then put it back: L2.2, the taint stays
@@ -1236,7 +1243,7 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   const back = agentBashCC(repo, 'git checkout -- tests/sum.test.mjs')
   const v4 = status(repo)
   check('git checkout -- tests/sum.test.mjs (back to main): revision grows, the taint stays (L2.2)', back.exit === 0 && v4.testsTainted === true && v4.treeRev > 1, JSON.stringify({treeRev: v4.treeRev, tainted: v4.testsTainted}))
-  agentBashCC(repo, 'node build.mjs'); agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   check('after the revert and green gates, git commit still needs approve-tests', /approve-tests/.test(hook(repo, 'PreToolUse', 'Bash', {command: 'git commit -q --allow-empty -m x'}).msg))
   const a = JSON.parse(spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}).stdout)
   check('attest consistent and tainted', a.consistent === true && a.gates.tainted === true)
