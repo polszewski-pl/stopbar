@@ -20,9 +20,13 @@ type Action =
   | {t: 'shellDelete'; file: string}
   | {t: 'restore'; file: string} // `git checkout <base> -- file`: the file gets its base-commit content back (or is deleted)
   | {t: 'humanEdit'; file: string; content: string}
-  // `id`: the client sends a tool_use_id with the start and the result of this run (since 1.3.0; absent: without one)
-  | {t: 'build'; outcome: GateOutcome; id?: true}
-  | {t: 'fulltest'; outcome: GateOutcome; id?: true}
+  // `id`: the client sends a tool_use_id with the start and the result of this run (since 1.3.0; absent: without one).
+  // `out`: a text the post event carries (stdout, or the error message), so id-less events of one outcome differ; the
+  // generator never sets it (the campaign stays as it was), fixed sequences in the unit tests do
+  | {t: 'build'; outcome: GateOutcome; id?: true; out?: string}
+  | {t: 'fulltest'; outcome: GateOutcome; id?: true; out?: string}
+  // `stopbar reset` on a valid state (the generator never draws it; the damaged-state reset is part of corruptState)
+  | {t: 'reset'}
   | {t: 'partial'; pass: boolean}
   | {t: 'shell'; cmd: 'ls -la' | 'curl --version' | 'cat .env' | 'git status'}
   | {t: 'read'; file: string}
@@ -138,21 +142,29 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   let modelSteps = 0
   let head = new Map(work), counted = new Map(work), countedCopy = true
   const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean; spent: number; capNow: number}
-  // since 1.3.0: a gate run that a background launch (bgPost) reported without its result stays unconfirmed: per gate,
-  // the model revision its accepted start ran at. At that revision a commit and Stop are refused before the COMMIT step
-  // (no kernel step); a later accepted start of the same gate replaces the run, a reset forgets it, and at another
-  // revision it refuses nothing.
-  const unconfirmed = new Map<'build' | 'test', number>()
-  const unconfirmedNow = () => [...unconfirmed.values()].includes(view().treeRev)
+  // since 1.3.0: what the model knows about each gate run, in the order of the inputs: per accepted start, its revision
+  // and how it ended. `result`: the kernel took a pass or a failure; `unknown`: the run ended without a result the
+  // kernel took (a background launch, a repeated id-less event, a session halted or at its budget). A user interrupt is
+  // no evidence and adds nothing. A gate is unconfirmed while its latest evidence is `unknown` at the current revision:
+  // then a commit and Stop are refused before the COMMIT step (no kernel step). Evidence of an older revision refuses
+  // nothing (the tree changed since); a reset starts the history again (a fresh kernel and no open run).
+  const evidence: {gate: 'build' | 'test'; rev: number; what: 'result' | 'unknown'}[] = []
+  const unconfirmedAt = (g: 'build' | 'test') => {
+    const last = evidence.filter((e) => e.gate === g).at(-1)
+    return last?.what === 'unknown' && last.rev === view().treeRev
+  }
+  const unconfirmedNow = () => unconfirmedAt('build') || unconfirmedAt('test')
   // since 1.3.0: a gate run without a run id is known by its post event alone, and the post event of one outcome of one
   // gate is the same text every time, so it may be an earlier event delivered again. Per gate, the outcomes reported
   // without an id: a run without an id whose outcome is among them (or any once SEEN_LIMIT are known) records nothing
-  // and stays unconfirmed, as a bgPost run. A run with an id is matched by its id. A reset forgets them.
+  // and stays unconfirmed, as a bgPost run. A run with an id is matched by its id. The reset of a damaged state forgets
+  // them; `stopbar reset` on a valid state keeps them.
   const SEEN_LIMIT = 16
   const anonSeen = new Map<'build' | 'test', Set<string>>()
   // since 1.3.0, revision 4: a repeated outcome is no report of the start it follows (it may be an earlier event
   // delivered again), so that start counts as still waiting: every later run of the gate without an id overlaps it and
-  // records nothing (unconfirmed, as a repeated outcome). Per gate, set by the first repeated outcome; a reset forgets it.
+  // records nothing (unconfirmed, as a repeated outcome). Per gate, set by the first repeated outcome; kept and
+  // forgotten as anonSeen.
   const anonWaiting = new Set<'build' | 'test'>()
   let withId = false, withoutId = false
   const kstep = (req: Record<string, unknown>) => {
@@ -247,47 +259,54 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         }
         expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command}, idOf)
         if (gotCode !== 0 || expCode !== 0) break
-        // the accepted start replaces an earlier run of this gate; PreToolUse counts no tree change, so it runs at the
-        // current revision
+        // PreToolUse counts no tree change, so the run runs at the current revision; the start alone is no evidence
         const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
-        unconfirmed.delete(gate)
+        const ended = (what: 'result' | 'unknown') => { evidence.push({gate, rev: startRev, what}) }
+        const out = a.out ?? ''
         let repeated = false
         if (a.id) { withId = true; inc('gateRunsWithId') } else {
           withoutId = true; inc('gateRunsWithoutId')
+          // the event text of one outcome and one `out` is the same every time
+          const key = `${a.outcome}:${out}`
           const seen = anonSeen.get(gate) ?? new Set<string>()
-          const known = seen.has(a.outcome)
-          repeated = known || seen.size >= SEEN_LIMIT || anonWaiting.has(gate)
-          if (!known && seen.size < SEEN_LIMIT) seen.add(a.outcome)
+          const known = seen.has(key), full = !known && seen.size >= SEEN_LIMIT
+          if (full) inc('anonSeenFull')
+          repeated = known || full || anonWaiting.has(gate)
+          if (!known && !full) seen.add(key)
           anonSeen.set(gate, seen)
           if (known) anonWaiting.add(gate)
         }
         if (a.outcome === 'bgPost') {
-          unconfirmed.set(gate, startRev)
+          ended('unknown')
           mSync(0)
           expCode = 2
-          gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, backgroundTaskId: 'bg-task-1'}, ...idOf})
+          gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: out, backgroundTaskId: 'bg-task-1'}, ...idOf})
           break
         }
         const op = a.t === 'build' ? 'RUN_BUILD' : 'RUN_TESTS'
         if (repeated) {
-          // not recorded (no kernel step); a NOTE says so (exit 2), except for a user interrupt, which records nothing anyway
+          // not recorded (no kernel step); a NOTE says so (exit 2), except for a user interrupt, which records nothing
+          // anyway; the run cannot be matched to its result, so it stays without one, also when interrupted
           inc('anonRepeatUnconfirmed')
-          unconfirmed.set(gate, startRev)
+          ended('unknown')
           const c = postCode(mSync(0))
           expCode = a.outcome === 'interrupt' ? c : 2
         } else {
           if (a.outcome !== 'interrupt') {
             // the kernel does not execute the step when the session is halted or the step reaches the budget (from the
-            // model state before the step): nothing is counted and the gate stays unconfirmed at the start revision
+            // model state before the step): nothing is counted
             const v = view()
-            if (v.halted || v.capNow <= v.spent + cost) { inc('gateNotExecuted'); unconfirmed.set(gate, startRev) }
+            const taken = !(v.halted || v.capNow <= v.spent + cost)
+            if (!taken) inc('gateNotExecuted')
+            ended(taken ? 'result' : 'unknown')
             kstep({op, passed: a.outcome === 'pass', fullSuite: a.t === 'fulltest', cost})
-          }
+          } else if (unconfirmedAt(gate)) inc('interruptKeptUnconfirmed')
           expCode = postCode(mSync(0))
         }
-        gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, {...okResp, ...idOf})
-          : a.outcome === 'interrupted' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, interrupted: true}, ...idOf})
-            : hook('PostToolUseFailure', 'Bash', {command}, {error: a.outcome === 'interrupt' ? 'Interrupted by user' : 'Command failed with exit code 1', is_interrupt: a.outcome === 'interrupt', ...idOf})
+        const err = (base: string) => (out ? `${base}: ${out}` : base)
+        gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: out}, ...idOf})
+          : a.outcome === 'interrupted' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: out, interrupted: true}, ...idOf})
+            : hook('PostToolUseFailure', 'Bash', {command}, {error: a.outcome === 'interrupt' ? err('Interrupted by user') : err('Command failed with exit code 1'), is_interrupt: a.outcome === 'interrupt', ...idOf})
         break
       }
       case 'partial': {
@@ -373,8 +392,19 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         gotCode = hook('Stop', '', {})
         if (gotCode !== 2) break
         if (readFileSync(join(sd, 'events.jsonl'), 'utf8') !== logBefore) { gotCode = -1; break } // fail closed writes nothing
-        st = IT.init(P); counted = new Map(work); countedCopy = true; unconfirmed.clear(); anonSeen.clear(); anonWaiting.clear()
+        st = IT.init(P); counted = new Map(work); countedCopy = true; evidence.length = 0; anonSeen.clear(); anonWaiting.clear()
         // reset on a dirty tree: test or test-config changes against the base ref (else HEAD) keep the session tainted
+        const ref = useBase ? baseTree : head
+        if ([...new Set([...ref.keys(), ...work.keys()])].some((f) => differsFromRef(f, ref))) { kstep({op: 'EDIT_TEST', suspicious: true, cost: 0}); inc('resetDirtyTests') }
+        expCode = 0; gotCode = C.human('reset', opts({repo: dir})).code
+        break
+      }
+      case 'reset': {
+        // `stopbar reset` on a valid state: a fresh kernel and no open run, but the id-less history stays (the outcomes
+        // reported without an id, and a start that still counts as waiting): an event delivered again after the reset
+        // is still known
+        st = IT.init(P); counted = new Map(work); countedCopy = true; evidence.length = 0
+        if (anonSeen.size || anonWaiting.size) inc('resetKeptHistory')
         const ref = useBase ? baseTree : head
         if ([...new Set([...ref.keys(), ...work.keys()])].some((f) => differsFromRef(f, ref))) { kstep({op: 'EDIT_TEST', suspicious: true, cost: 0}); inc('resetDirtyTests') }
         expCode = 0; gotCode = C.human('reset', opts({repo: dir})).code

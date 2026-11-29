@@ -126,13 +126,18 @@ export function openRuns(s: Saved): Gate[] {
 const keepDone = (done: string[] | undefined, id: string) => [id, ...(done ?? []).filter((x) => x !== id)].slice(0, MAX_DONE_RUNS)
 /** Saves a new open run of `gate` before it starts (a failed write throws: the run is not started). A run of the same gate
  *  that is still open is replaced: its late result is not recorded. An id-less start is counted in runs.anon until its
- *  post event arrives; one that starts while another id-less start has not reported is ambiguous. */
+ *  post event arrives; one that starts while another id-less start has not reported is ambiguous. A run that replaces an
+ *  open run of the same revision and snapshot (a run without a saved result, or an unconfirmed gate) is `unconfirmed`:
+ *  the gate had no confirmed result when it started, so ending without a result (a user interrupt) leaves the gate
+ *  unconfirmed again instead of bringing back an earlier pass. */
 function startRun(ctx: Ctx, gate: Gate, id: string, via: RunVia): GateRun {
   const runs: Runs = ctx.s.runs ?? {}
   // runs.anon[gate] exists from the first counted start of the gate on: a post event without a start is then not the
   // only evidence there is (see runOf)
   const anon = (runs.anon?.[gate] ?? 0) + (via === 'anon' ? 1 : 0)
-  const run: GateRun = {id, rev: decode(ctx.s.kernel).treeRev, snapshot: ctx.s.snapshot, via, ...(via === 'anon' && anon > 1 ? {ambiguous: true as const} : {})}
+  const pending = openRuns(ctx.s).includes(gate)
+  const run: GateRun = {id, rev: decode(ctx.s.kernel).treeRev, snapshot: ctx.s.snapshot, via, ...(via === 'anon' && anon > 1 ? {ambiguous: true as const} : {}),
+    ...(pending ? {unconfirmed: true as const} : {})}
   const prev = runs[gate]
   ctx.s.runs = {...runs, [gate]: run, ...(prev ? {done: keepDone(runs.done, prev.id)} : {}), anon: {...runs.anon, [gate]: anon}}
   writeState(ctx.repo, ctx.s); ctx.dirty = false
@@ -180,8 +185,10 @@ const toolUseId = (input: HookEvent) => (typeof input.tool_use_id === 'string' &
  *    unconfirmed (a run with an id, or `stopbar run`, records).
  *  - An id-less post event whose fingerprint is in runs.seen is uncertain, also after a new id-less start (a start alone
  *    does not say which run reports). Once the history of the gate holds MAX_DONE_RUNS fingerprints, an event not in it
- *    may be one that left it: every id-less result of the gate is then uncertain (`full`) until `init --force` writes a
- *    fresh state (`stopbar reset` keeps the history: runsAfterReset); a run with an id still records.
+ *    may be one that left it: every id-less result of the gate is then uncertain (`full`). The gate itself is not stuck:
+ *    `stopbar run build|test` or a client run with a tool_use_id records its result and confirms the gate again. Only
+ *    the id-less path stays off until `init --force` writes a fresh state (`stopbar reset` keeps the history:
+ *    runsAfterReset).
  *    Either way, when the one waiting id-less run started on an older tree, nothing is recorded whichever run reports:
  *    it closes that run as stale.
  *  - Else an id-less post event is matched only when exactly one id-less start has not reported and it is the open run.
@@ -343,6 +350,17 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     return {code: 0}
   }
   if (v.halted) {
+    // an id-less gate command refused here while an id-less start of the gate has not reported: a client may still send
+    // a post event for the refused call, which must not be taken as the report of the waiting run (it would leave that
+    // run's own late result to confirm a newer run). It is counted as one more id-less report that may arrive, so the
+    // waiting run and the next id-less start are not matched by id-less results.
+    // (a background gate command is left out: its post event is matched to no run, see refusedBg in post)
+    if (SHELL_TOOLS.has(tool) && toolUseId(input) === undefined && !isBackgroundInput(ti)) {
+      const kind = K.classifyBash(String(ti.command ?? ''), cfg, shell).kind
+      const gate: Gate | null = kind === 'build' ? 'build' : kind === 'fulltest' ? 'test' : null
+      const runs = ctx.s.runs, waiting = gate ? runs?.anon?.[gate] ?? 0 : 0
+      if (gate && runs && waiting > 0) { ctx.s.runs = {...runs, anon: {...runs.anon, [gate]: waiting + 1}}; writeState(repo, ctx.s); ctx.dirty = false }
+    }
     appendEvent(repo, {source: 'pre', tool, wrapper: 'PAUSE', reason: 'halted'})
     return {code: 2, msg: `PAUSE (stopbar): the session is halted (testFails=${v.testFails}, buildFails=${v.buildFails}, spent=${v.spent}/${v.capNow}). A human must run: stopbar resume --extra <n>`}
   }
@@ -452,7 +470,10 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const passed = failure ? false : code !== undefined ? code === 0 : !flagged && !unknown
     const note = failure ? ' (PostToolUseFailure)' : code !== undefined ? ` (exit ${code})` : unknown ? ' (no exit code: not counted as a pass)' : ` (no exit code; is_error/interrupted=${flagged})`
     const gate: Gate | null = k.kind === 'build' ? 'build' : k.kind === 'fulltest' ? 'test' : null
-    const {own, older, marker, full} = gate ? runOf(ctx, gate, input, meta, passed) : {}
+    // PreToolUse refuses every gate command with run_in_background, so an id-less post event of one reports a call that
+    // never ran as a counted run: it is matched to no run and leaves the id-less starts and their history as they are
+    const refusedBg = !!gate && isBackgroundInput(ti) && meta.attempt === undefined && toolUseId(input) === undefined
+    const {own, older, marker, full} = gate && !refusedBg ? runOf(ctx, gate, input, meta, passed) : {}
     const gateCmd = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
     // a run the user interrupted, or one whose tree changed meanwhile, closes without a result: the gate stays as it was
     // before it
@@ -463,9 +484,17 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const curRev = decode(ctx.s.kernel).treeRev
     const ownStale = !!own && (own.rev !== curRev || own.snapshot !== ctx.s.snapshot)
     if (failure && input.is_interrupt === true) {
-      // Ctrl+C by the user: not a failed gate and not a retry; the tree is still checked below
-      log({source: 'post:user-interrupt', tool, kind: k.kind})
+      // Ctrl+C by the user: not a failed gate and not a retry; the tree is still checked below. An interrupt is no result:
+      // a run that started while the gate was unconfirmed at this revision leaves it unconfirmed again, so an earlier pass
+      // does not come back; after a valid pass with nothing pending the gate stays as it was
+      const back = !!gate && !!own?.unconfirmed && !ownStale
+      log({source: 'post:user-interrupt', tool, kind: k.kind, ...(back ? {unconfirmed: gate} : {})})
       closeOwn('interrupted by the user')
+      if (back && gate) markUnconfirmed(ctx, gate)
+    } else if (refusedBg && gate) {
+      log({source: 'post:refused-background-gate', tool, kind: k.kind})
+      ctx.facts.skipped = 'a gate command with run_in_background is refused in PreToolUse'
+      msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with run_in_background is refused before it runs, so this result reports no counted run and was not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.`)
     } else if (cfg.requireRun === true && meta.adapter !== 'run' && (k.kind === 'build' || k.kind === 'fulltest')) {
       // config.requireRun: a gate counts only through `stopbar run build|test`, never from the agent's own shell
       const which = k.kind === 'build' ? 'build' : 'test'
@@ -487,6 +516,12 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       // Stopbar does not know): neither a pass nor a failure is recorded, and the gate is not confirmed by an older pass
       const opened = !openRuns(ctx.s).includes(gate)
       if (opened) markUnconfirmed(ctx, gate)
+      else {
+        // the open run of this revision may be the one this result reports: it is unconfirmed from now on, so ending it
+        // without a result (a user interrupt) leaves the gate unconfirmed (saved with the state write before the log)
+        const o = ctx.s.runs?.[gate]
+        if (o && !o.unconfirmed) { ctx.s.runs = {...ctx.s.runs, [gate]: {...o, unconfirmed: true}}; ctx.dirty = true }
+      }
       log({source: 'post:unmatched-gate-run', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), currentRev: curRev, ...(opened ? {unconfirmed: gate} : {})})
       ctx.facts.skipped = 'the result cannot be matched to one run of the gate'
       const why = full ? `this client sends no run id and the history of results without a run id of the ${gate} gate is full (${MAX_DONE_RUNS} events), so an earlier event delivered again cannot be told apart`
