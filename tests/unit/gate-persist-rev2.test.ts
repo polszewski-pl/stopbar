@@ -256,13 +256,14 @@ tcase('B kept: stopGate warn only warns at Stop for the unconfirmed run; commits
 
 tcase('B boundary: a post event without a start (a client without PreToolUse, as in 1.2) and without an exit status changes nothing', () => {
   const d = repo()
-  // gates recorded from post events alone, as a client without PreToolUse reports them
+  // since 1.3.0, revision 7 (N2): post events alone, as a client without PreToolUse reports them, pass no gate and
+  // leave both gates unconfirmed; a background confirmation then changes nothing
   pass(d, BUILD); pass(d, TEST)
   const f0 = fresh(d)
-  assert.ok(f0.allowed, JSON.stringify(f0.at))
+  assert.ok(!f0.allowed, JSON.stringify(f0.at)); assert.deepEqual(unconfirmed(f0), ['build', 'test'])
   pass(d, TEST, {tool_response: {stdout: '', backgroundTaskId: 'task-3'}})
   const f = fresh(d)
-  assert.deepEqual(unconfirmed(f), []); assert.equal(f.tests, true); assert.ok(f.allowed)
+  assert.deepEqual(unconfirmed(f), ['build', 'test']); assert.equal(f.tests, f0.tests); assert.ok(!f.allowed)
 })
 
 // ---------------------------------------------------------------- C: what `stopbar run` says after the state was saved
@@ -297,8 +298,9 @@ tcase('C: `stopbar run test` exits 0 and only the event entry after the saved re
 tcase('C: a client failure whose event entry fails after the save: the failure is on disk and counted once', () => {
   const d = repo()
   green(d)
-  pre(d, TEST)
-  const out = withResultEntryFault(() => fail(d, TEST))
+  // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
+  pre(d, TEST, {tool_use_id: 'c-client-test'})
+  const out = withResultEntryFault(() => fail(d, TEST, {tool_use_id: 'c-client-test'}))
   const f = fresh(d)
   note('C hook: tests fail, event entry fails', 1, out, f)
   assert.equal(out.code, 2); assert.match(out.msg ?? '', /FAIL-CLOSED/)
@@ -334,7 +336,7 @@ tcase('D: a change outside any hook after a pass: attest and status refuse the c
 // ---------------------------------------------------------------- results without a start (no PreToolUse before them)
 const failureEvent = (d: string) => ({session_id: 'unit', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: {command: TEST}, cwd: d, error: 'exit 1', is_interrupt: false})
 
-tcase('post only: after an interrupt, the first failure without a start on the next revision counts once; delivered again it does not', () => {
+tcase('post only: after an interrupt, the first failure without a start on the next revision counts nothing (revision 7, N3); delivered again neither', () => {
   const d = repo()
   assert.equal(pre(d, TEST).code, 0)
   const intr = ev(d, 'PostToolUseFailure', 'Bash', {command: TEST}, {error: 'Interrupted by user', is_interrupt: true})
@@ -348,27 +350,28 @@ tcase('post only: after an interrupt, the first failure without a start on the n
   f = fresh(d)
   note('post only: first failure after the interrupt', 1, first, f)
   assert.ok(f.k.treeRev > rev)
-  assert.equal(first.code, 0, first.msg)
-  assert.equal(f.k.testFails, 1); assert.equal(f.tests, false)
+  // since 1.3.0, revision 7 (N3): a failure without a run id counts nothing and leaves the gate unconfirmed (a NOTE)
+  assert.equal(first.code, 2, first.msg)
+  assert.equal(f.k.testFails, 0); assert.equal(f.tests, false); assert.deepEqual(unconfirmed(f), ['test'])
   const again = runEvent(failureEvent(d))
   const again2 = cli(d, ['hook'], JSON.stringify(failureEvent(d))) // a new process reads the state again
   f = fresh(d)
   note('post only: the same failure delivered again (in process)', 1, again, f)
   note('post only: the same failure delivered again (new process)', 1, {code: again2.code, msg: again2.out}, f)
-  assert.equal(f.k.testFails, 1, 'counted once')
+  assert.equal(f.k.testFails, 0, 'counted never (N3)')
   refused(f, 'failure delivered again')
   // a pass without a start, where this gate has runs with a start: of uncertain origin, it restores nothing
   const p = pass(d, TEST)
   f = fresh(d)
   note('post only: a pass without a start', 0, p, f)
-  assert.equal(f.k.testFails, 1); assert.deepEqual(unconfirmed(f), ['test'])
+  assert.equal(f.k.testFails, 0); assert.deepEqual(unconfirmed(f), ['test'])
   refused(f, 'pass without a start')
   assert.equal(run(d, 'build').code, 0) // the build gate passes (an id-less pass confirms nothing since revision 6)
   // one test run with a start whose result equals the pass without a start: it may be that event again
   const dup = gate(d, TEST, true)
   f = fresh(d)
   note('post only: then the build and one test run with a start report the same event as the pass without a start', 0, dup, f)
-  assert.equal(f.k.testFails, 1); assert.deepEqual(unconfirmed(f), ['test'])
+  assert.equal(f.k.testFails, 0); assert.deepEqual(unconfirmed(f), ['test'])
   refused(f, 'an id-less result equal to an earlier one')
   // recovery: `stopbar run test` records the result of its own run
   const ok = run(d, 'test')
@@ -389,7 +392,7 @@ tcase('post only, fresh state: a failure without a start that arrives during `st
   refused(f, 'failed run')
 })
 
-tcase('post only, fresh state: after a failed `stopbar run test` a pass without a start restores nothing; a new failure counts once', () => {
+tcase('post only, fresh state: after a failed `stopbar run test` a pass without a start restores nothing; a new failure without a start counts nothing (revision 7, N3)', () => {
   const d = repo()
   assert.equal(run(d, 'build').code, 0)
   assert.equal(run(d, 'test', {GATE_EXIT: '1'}).code, 1)
@@ -402,33 +405,36 @@ tcase('post only, fresh state: after a failed `stopbar run test` a pass without 
   const again = cli(d, ['hook'], JSON.stringify(failureEvent(d)))
   f = fresh(d)
   note('fresh state: a failure without a start, then the same event again', 1, fl, f)
-  assert.equal(fl.code, 0, fl.msg); assert.notEqual(again.code, -1)
-  assert.equal(f.k.testFails, 2, 'the new failure once, the repeated event not')
+  // since 1.3.0, revision 7 (N3): neither the failure without a start nor the repeated event is counted
+  assert.equal(fl.code, 2, fl.msg); assert.notEqual(again.code, -1)
+  assert.equal(f.k.testFails, 1, 'only the failure of `stopbar run`')
   const ok = run(d, 'test')
   f = fresh(d)
   note('fresh state: run test passes', 0, ok, f)
   assert.equal(ok.code, 0, ok.msg); assert.ok(f.allowed, JSON.stringify(f.at))
 })
 
-tcase('post only: a client that sends only post events records passes and failures as in 1.2; a failure delivered again counts once', () => {
+// since 1.3.0, revision 7 (N2, N3): a client that sends only post events records no pass and no failure; its gates stay
+// unconfirmed until `stopbar run` or a run with its own id reports
+tcase('post only: a client that sends only post events records no pass and no failure (revision 7, N2, N3); nothing delivered again counts', () => {
   const d = repo()
   pass(d, BUILD); pass(d, TEST)
   let f = fresh(d)
   note('post-only client: build and tests pass', 0, {code: 0}, f)
-  assert.ok(f.allowed, JSON.stringify(f.at))
+  assert.ok(!f.allowed, JSON.stringify(f.at)); assert.deepEqual(unconfirmed(f), ['build', 'test'])
   const fl = runEvent(failureEvent(d))
   f = fresh(d)
   note('post-only client: tests fail', 1, fl, f)
-  assert.equal(fl.code, 0, fl.msg); assert.equal(f.k.testFails, 1); assert.equal(f.tests, false)
+  assert.equal(fl.code, 2, fl.msg); assert.equal(f.k.testFails, 0); assert.equal(f.tests, false)
   const again = cli(d, ['hook'], JSON.stringify(failureEvent(d)))
   f = fresh(d)
   note('post-only client: the same failure again (new process)', 1, {code: again.code, msg: again.out}, f)
-  assert.equal(f.k.testFails, 1, 'counted once')
+  assert.equal(f.k.testFails, 0, 'never counted')
   refused(f, 'post-only client, failure delivered again')
   const ok = pass(d, TEST, {tool_response: {stdout: 'tests 3, pass 3', stderr: '', interrupted: false}})
   f = fresh(d)
   note('post-only client: a new pass', 0, ok, f)
-  assert.equal(f.k.testFails, 0); assert.ok(f.allowed, JSON.stringify(f.at))
+  assert.equal(f.k.testFails, 0); assert.ok(!f.allowed, JSON.stringify(f.at)); assert.deepEqual(unconfirmed(f), ['build', 'test'])
 })
 
 // ---------------------------------------------------------------- state format

@@ -5,13 +5,14 @@
 //    says which run reports, so an id-less pass leaves the gate unconfirmed, also after a restart, in both histories.
 //    Recovery: `stopbar run build|test`, or a run with its own tool_use_id at the current tree.
 // T. controls: runs with a tool_use_id and `stopbar run` record as before.
-// U-Y (review of revision 6): an id-less failure without a start after an id-less pass is counted once; the late
+// U-Y (review of revision 6; since revision 7, F2: an id-less failure is never counted): an id-less failure without a
+//    start after an id-less pass counts nothing; the late
 //    failure of an earlier run is not counted for a newer one after a refused call (background, halted); id-less
 //    failures and interrupts as before; the fuzzer model covers the id-less pass; the reset of a damaged state starts a
 //    fresh id-less history.
-// Z (review of freeze 2): an id-less failure without a start is counted once also after an id-less start reported in
+// Z (review of freeze 2): an id-less failure without a start counts nothing (F2) also after an id-less start reported in
 //    the background or without an exit status. Boundary (orchestrator decision): the report of a gate call refused while
-//    halted, when no id-less start waits, is counted once as a failure (counting a failure is safer than losing one).
+//    halted, when no id-less start waits, was counted once as a failure; since revision 7 (F2) it counts nothing.
 // Decisions are read in this process (status text and JSON, attest, git hook, PreToolUse commit, Stop) and once per case
 // by new processes (the CLI), as after a restart.
 import assert from 'node:assert/strict'
@@ -206,7 +207,7 @@ for (const [gate, cmd] of GATES) {
     refused(v, gate, 'an id-less pass while run A waits')
     // the NOTE names the reason and the recovery
     assert.equal(foreign.code, 2)
-    assert.match(foreign.msg ?? '', /no run id, so a passing result cannot be bound to the run and the tree it reports/)
+    assert.match(foreign.msg ?? '', /no run id, so neither a pass nor a failure can be bound to the run and the tree it reports/)
     assert.match(foreign.msg ?? '', new RegExp(`run ${gate}\``))
     const ownA = pass(d, cmd, `${gate} ok, run A`)
     v = decideCli(d)
@@ -240,7 +241,7 @@ for (const [gate, cmd] of GATES) {
 
 // ---------------------------------------------------------------- U: an id-less failure after an id-less pass
 for (const [gate, cmd] of GATES) {
-  tcase(`U ${gate} (review r6): an id-less failure without a start after an id-less pass is counted once and allows no commit`, () => {
+  tcase(`U ${gate} (review r6): an id-less failure without a start after an id-less pass counts nothing (F2) and allows no commit`, () => {
     const d = repo()
     green(d)
     const f0 = failsOf(d, gate)
@@ -251,14 +252,13 @@ for (const [gate, cmd] of GATES) {
     const f = runEvent(fe)
     let v = decide(d)
     note(`U ${gate}: an id-less failure without a start`, f, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'the failure is counted')
-    assert.notEqual(okRevOf(d, gate), kernelOf(d).treeRev, 'the gate is red')
-    refused(v, gate, 'a counted id-less failure', false, [])
-    // the same event delivered again by a new process: counted once
+    assert.equal(failsOf(d, gate), f0, 'F2: not counted')
+    refused(v, gate, 'F2: an id-less failure leaves the gate unconfirmed')
+    // the same event delivered again by a new process: not counted either (F2)
     const again = cli(d, ['hook'], JSON.stringify(fe))
     v = decideCli(d)
     note(`U ${gate}: the same failure again, read by new processes`, again, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'counted once')
+    assert.equal(failsOf(d, gate), f0, 'never counted (F2)')
     refused(v, gate, 'after a restart')
     recover(d, gate, cmd, 'stopbar run', `U ${gate}`)
     assert.equal(failsOf(d, gate), 0)
@@ -304,16 +304,16 @@ for (const [gate, cmd] of GATES) {
 
 // ---------------------------------------------------------------- W: id-less failures and interrupts as before
 for (const [gate, cmd] of GATES) {
-  tcase(`W ${gate} (control): an id-less failure after its own start is counted once; an interrupt after an id-less pass keeps the gate unconfirmed`, () => {
+  tcase(`W ${gate} (control): an id-less failure after its own start counts nothing (F2); an interrupt after an id-less pass keeps the gate unconfirmed`, () => {
     const d = repo()
     green(d)
     const f0 = failsOf(d, gate)
     const fe = failEvent(d, cmd, `${gate} exit 1, with its own start`)
     assert.equal(pre(d, cmd).code, 0)
     runEvent(fe)
-    assert.equal(failsOf(d, gate), f0 + 1, 'counted')
+    assert.equal(failsOf(d, gate), f0, 'F2: not counted')
     cli(d, ['hook'], JSON.stringify(fe)) // delivered again by a new process
-    assert.equal(failsOf(d, gate), f0 + 1, 'counted once')
+    assert.equal(failsOf(d, gate), f0, 'never counted (F2)')
     refused(decide(d), gate, 'a counted id-less failure, then the same event again')
     assert.equal(run(d, gate).code, 0) // green again
     assert.equal(pre(d, cmd).code, 0); pass(d, cmd, `${gate} ok, W`) // an id-less pass: unconfirmed
@@ -352,7 +352,7 @@ for (const [gate, cmd] of GATES) {
       const fe = failEvent(d, cmd, `${gate} exit 1, before the reset`)
       assert.equal(pre(d, cmd).code, 0)
       runEvent(fe)
-      assert.equal(failsOf(d, gate), 1)
+      assert.equal(failsOf(d, gate), 0, 'F2: not counted')
       if (damaged) writeFileSync(statePath(d), '{"version": 2')
       const r = cli(d, ['reset', '--repo', d])
       assert.equal(r.code, 0, r.msg)
@@ -360,7 +360,7 @@ for (const [gate, cmd] of GATES) {
       assert.equal(pre(d, cmd).code, 0)
       const out = runEvent(fe) // the same failure event after the reset, after a new start
       T?.diagnostic(`Y ${gate} ${damaged ? 'damaged' : 'valid'} state: the same failure after the reset | stopbar ${out.code} | fails ${failsOf(d, gate)} | seen ${disk(d).runs?.seen?.[gate]?.length ?? 0}`)
-      assert.equal(failsOf(d, gate), damaged ? 1 : 0, damaged ? 'a fresh history: the failure is counted' : 'the kept history: an event delivered again is not counted')
+      assert.equal(failsOf(d, gate), 0, 'since revision 7 (F2) an id-less failure is not counted after either reset')
       assert.equal(run(d, 'build').code, 0); assert.equal(run(d, 'test').code, 0)
       allowed(decide(d), `after the reset of a ${damaged ? 'damaged' : 'valid'} state`)
     }
@@ -370,7 +370,7 @@ for (const [gate, cmd] of GATES) {
 // ---------------------------------------------------------------- Z: review of freeze 2
 for (const [gate, cmd] of GATES) {
   for (const how of ['background', 'no exit status'] as const) {
-    tcase(`Z ${gate}, ${how} (review r6): after an id-less start reported ${how === 'background' ? 'in the background' : 'without an exit status'}, an id-less failure without a start is counted once`, () => {
+    tcase(`Z ${gate}, ${how} (review r6): after an id-less start reported ${how === 'background' ? 'in the background' : 'without an exit status'}, an id-less failure without a start counts nothing (F2)`, () => {
       const d = repo()
       green(d)
       const f0 = failsOf(d, gate)
@@ -384,18 +384,18 @@ for (const [gate, cmd] of GATES) {
       assert.deepEqual(openOnDisk(d), [gate])
       const fe = failEvent(d, cmd, `${gate} exit 1, ${how}, a failure without a start`)
       const f = runEvent(fe)
-      assert.equal(failsOf(d, gate), f0 + 1, 'the failure is counted')
-      refused(decide(d), gate, 'a counted failure', false, [])
+      assert.equal(failsOf(d, gate), f0, 'F2: not counted')
+      refused(decide(d), gate, 'F2: unconfirmed')
       const again = cli(d, ['hook'], JSON.stringify(fe)) // the same event again, a new process
       const v = decideCli(d)
       note(`Z ${gate} ${how}: the failure (${f.code}) and the same event again (${again.code}), read by new processes`, f, v)
-      assert.equal(failsOf(d, gate), f0 + 1, 'counted once')
+      assert.equal(failsOf(d, gate), f0, 'never counted (F2)')
       refused(v, gate, 'after a restart')
       recover(d, gate, cmd, 'stopbar run', `Z ${gate} ${how}`)
     })
   }
 
-  tcase(`Z ${gate}, halted refusal (review r6): the report of a gate call refused while halted is counted once (boundary), also after an id-less pass`, () => {
+  tcase(`Z ${gate}, halted refusal (review r6): the report of a gate call refused while halted counts nothing (F2, revision 7), also after an id-less pass`, () => {
     const d = repo({cap: '15'})
     green(d)
     assert.equal(pre(d, cmd).code, 0)
@@ -409,18 +409,17 @@ for (const [gate, cmd] of GATES) {
     const rep = runEvent(fe) // the report of the refused call, after resume
     let v = decide(d)
     note(`Z ${gate} halted: the report of the refused call`, rep, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'boundary: the report of a refused call is counted as a failure')
-    assert.notEqual(okRevOf(d, gate), kernelOf(d).treeRev, 'the gate is red')
-    refused(v, gate, 'the report of a refused call', false, [])
+    assert.equal(failsOf(d, gate), f0, 'F2: the report of a refused call is not counted')
+    refused(v, gate, 'the report of a refused call')
     cli(d, ['hook'], JSON.stringify(fe)) // the same event again, a new process
     v = decideCli(d)
     note(`Z ${gate} halted: the same report again, read by new processes`, null, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'counted once')
+    assert.equal(failsOf(d, gate), f0, 'never counted (F2)')
     refused(v, gate, 'after a restart')
     recover(d, gate, cmd, 'stopbar run', `Z ${gate} halted`)
   })
 
-  tcase(`Z ${gate}, halted refusal without a post event (review r6, regression): a later id-less failure without a start is counted once`, () => {
+  tcase(`Z ${gate}, halted refusal without a post event (review r6, regression): a later id-less failure without a start counts nothing (F2)`, () => {
     const d = repo({cap: '15'})
     green(d)
     toEdge(d)
@@ -432,13 +431,12 @@ for (const [gate, cmd] of GATES) {
     const f = runEvent(fe)
     let v = decide(d)
     note(`Z ${gate} regression: a failure without a start after the refused call`, f, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'the failure is counted')
-    assert.notEqual(okRevOf(d, gate), kernelOf(d).treeRev, 'the gate is not passed')
-    refused(v, gate, 'a failure without a start after a refused call', false, [])
+    assert.equal(failsOf(d, gate), f0, 'F2: not counted')
+    refused(v, gate, 'a failure without a start after a refused call')
     cli(d, ['hook'], JSON.stringify(fe)) // the same event again, a new process
     v = decideCli(d)
     note(`Z ${gate} regression: the same failure again, read by new processes`, null, v)
-    assert.equal(failsOf(d, gate), f0 + 1, 'counted once')
+    assert.equal(failsOf(d, gate), f0, 'never counted (F2)')
     refused(v, gate, 'after a restart')
     recover(d, gate, cmd, 'stopbar run', `Z ${gate} regression`)
   })

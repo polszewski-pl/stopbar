@@ -132,8 +132,8 @@ const keepDone = (done: string[] | undefined, id: string) => [id, ...(done ?? []
  *  unconfirmed again instead of bringing back an earlier pass. */
 function startRun(ctx: Ctx, gate: Gate, id: string, via: RunVia): GateRun {
   const runs: Runs = ctx.s.runs ?? {}
-  // runs.anon[gate] exists from the first counted start of the gate on: a post event without a start is then not the
-  // only evidence there is (see runOf)
+  // runs.anon[gate] exists from the first counted start of the gate on and counts the id-less starts that have not
+  // reported (see runOf)
   const anon = (runs.anon?.[gate] ?? 0) + (via === 'anon' ? 1 : 0)
   const pending = openRuns(ctx.s).includes(gate)
   const run: GateRun = {id, rev: decode(ctx.s.kernel).treeRev, snapshot: ctx.s.snapshot, via, ...(via === 'anon' && anon > 1 ? {ambiguous: true as const} : {}),
@@ -172,11 +172,10 @@ function closeRun(ctx: Ctx, gate: Gate) {
 const toolUseId = (input: HookEvent) => (typeof input.tool_use_id === 'string' && input.tool_use_id.length > 0 && input.tool_use_id.length <= 256 ? input.tool_use_id : undefined)
 /** The run a post event of `gate` reports. `own`: the open run it closes. `older`: not recorded, either `superseded` (the
  *  result of a run that a newer one replaced or that was closed already) or `uncertain` (it cannot be matched to one
- *  run). Neither: no id-less start was ever seen for this gate (a client without PreToolUse, as in 1.2): the result is
- *  recorded as before, without closing a run another process started.
+ *  run). Since revision 7 every gate result is one of these: a result without a run of its own is never recorded.
  *  - `stopbar run` names its run (attempt); a client's tool_use_id must be the open run's id. Any other id is
- *    superseded when a newer run is open or the id is in runs.done, else uncertain (a run that left the bounded history,
- *    or an event delivered again).
+ *    superseded when it is in runs.done (a run replaced or closed), else uncertain: a run that left the bounded
+ *    history, an event delivered again, or an id with no saved start (since revision 7 also while another run is open).
  *  - An id-less post event counts down runs.anon (the id-less starts that have not reported), except one whose
  *    fingerprint is in runs.seen: it may be an earlier event delivered again, which is no report of a start. The start
  *    it would have answered still waits, so a later id-less start overlaps it (ambiguous) and a late report of the
@@ -191,23 +190,26 @@ const toolUseId = (input: HookEvent) => (typeof input.tool_use_id === 'string' &
  *    runsAfterReset).
  *    Either way, when the one waiting id-less run started on an older tree, nothing is recorded whichever run reports:
  *    it closes that run as stale.
- *  - Else an id-less post event is matched only when exactly one id-less start has not reported and it is the open run.
- *    With overlapping id-less runs, or a run of `stopbar run` or of another client open, it is uncertain.
- *    Since revision 6 only a failure, a user interrupt or a stale run is matched so. An id-less pass is uncertain
- *    (`idless`): one waiting start and a new event text do not say which run and which tree it reports (a post event
- *    without a start of its own shifts the pairing of every later id-less result).
- *  - An id-less post event without a waiting start is a result without a start. Before the first counted start of the
- *    gate (a client without PreToolUse) it is recorded as in 1.2; after it, only a failure is recorded (it can only
- *    make the gate red) and a pass is uncertain. `marker`: it closes the open run that an earlier uncertain result
- *    left, or an id-less run whose start has reported already (runs.anon is 0: a pass reported in the background or
- *    without an exit status keeps it open), so an id-less failure without a start is counted once. */
-function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta, passed: boolean): {own?: GateRun; older?: 'superseded' | 'uncertain'; marker?: true; full?: true; idless?: true} {
+ *  - Else an id-less post event answers the open run only when exactly one id-less start has not reported and it is the
+ *    open run: a user interrupt closes it, a stale run closes without a result. With overlapping id-less runs, or a run
+ *    of `stopbar run` or of another client open, it answers no run. One waiting start and a new event text do not say
+ *    which run and which tree it reports (a post event without a start of its own shifts the pairing of every later
+ *    id-less result).
+ *  - Since revision 7 no id-less result is recorded (N2, N3): a pass or a failure without a run id is uncertain
+ *    (`idless`), with or without a waiting start, on a fresh state, after `stopbar reset` and after `init --force`
+ *    alike, so it neither passes a gate nor counts a failure, and it closes no run but the one waiting id-less start it
+ *    answers. Only a run with its own id (a client's tool_use_id paired with its start, or the attempt of `stopbar run`)
+ *    records a result. The bookkeeping above stays: it tells a user interrupt and a stale run apart, and it keeps the
+ *    format of state.json. */
+function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta): {own?: GateRun; older?: 'superseded' | 'uncertain'; full?: true; idless?: true} {
   const runs: Runs = ctx.s.runs ?? {}, open = runs[gate]
   if (meta.attempt !== undefined) return open?.id === meta.attempt ? {own: open} : {older: 'superseded'}
   const id = toolUseId(input)
   if (id !== undefined) {
     if (open?.id === id) return {own: open}
-    return open || runs.done?.includes(id) ? {older: 'superseded'} : {older: 'uncertain'}
+    // since revision 7 (N2): an id with no saved start is uncertain also while another run is open; superseded only
+    // when the id names a run that was replaced or closed (runs.done)
+    return runs.done?.includes(id) ? {older: 'superseded'} : {older: 'uncertain'}
   }
   const fp = fingerprintOf(input), seen = runs.seen?.[gate] ?? [], waiting = runs.anon?.[gate]
   const known = seen.includes(fp), full = !known && seen.length >= MAX_DONE_RUNS
@@ -218,13 +220,9 @@ function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta, passed: boole
     ...(known && single && !stale ? {[gate]: {...open, ambiguous: true as const}} : {})}
   ctx.dirty = true
   if ((known || full) && !stale) return {older: 'uncertain', ...(full ? {full: true as const} : {})}
-  if (single) return passed && !stale ? {own: open, older: 'uncertain', idless: true} : {own: open}
-  const marker = open?.via === 'uncertain' || (open?.via === 'anon' && waiting === 0)
-  // every id-less start still waiting is older than the last run, which was closed: their reports are superseded
-  if (waiting && (!open || marker)) return {older: 'superseded'}
-  if (open && !marker) return {older: 'uncertain'}
-  if (waiting === undefined || !passed) return marker ? {marker: true} : {}
-  return {older: 'uncertain'}
+  // the one waiting id-less start: its run ends here (a stale one closes without a result), and its result is not bound
+  if (single) return stale ? {own: open} : {own: open, older: 'uncertain', idless: true}
+  return {older: 'uncertain', idless: true}
 }
 
 /** The runs that `stopbar reset` keeps: a fresh kernel does not make a run started before it a run of the new state.
@@ -477,7 +475,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     // PreToolUse refuses every gate command with run_in_background, so an id-less post event of one reports a call that
     // never ran as a counted run: it is matched to no run and leaves the id-less starts and their history as they are
     const refusedBg = !!gate && isBackgroundInput(ti) && meta.attempt === undefined && toolUseId(input) === undefined
-    const {own, older, marker, full, idless} = gate && !refusedBg ? runOf(ctx, gate, input, meta, passed) : {}
+    const {own, older, full, idless} = gate && !refusedBg ? runOf(ctx, gate, input, meta) : {}
     const gateCmd = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
     // a run the user interrupted, or one whose tree changed meanwhile, closes without a result: the gate stays as it was
     // before it
@@ -504,7 +502,9 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       const which = k.kind === 'build' ? 'build' : 'test'
       log({source: 'post:require-run', tool, kind: k.kind, ...(meta.adapter ? {adapter: meta.adapter} : {})})
       msgs.push(`NOTE (stopbar): this repository records gates only through \`${runHint(cfg, which)}\` (config.requireRun), so \`${k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd}\` run from the agent's shell is not recorded. Run \`${runHint(cfg, which)}\` instead: it runs the same command and records its real exit status.`)
-    } else if (!failure && bg && (k.kind === 'build' || k.kind === 'fulltest' || (k.kind === 'shell' && k.partialTests))) {
+    } else if (!failure && bg && !(gate && older === 'uncertain' && !own) && (k.kind === 'build' || k.kind === 'fulltest' || (k.kind === 'shell' && k.partialTests))) {
+      // (since revision 7, N4: a background confirmation that names no saved run goes to the unmatched branch below,
+      // so an earlier pass does not stand for it)
       // a background launch fires PostToolUse before the process finishes (e.g. Claude Code backgroundTaskId): never count it
       log({source: 'post:background-gate-ignored', tool, kind: k.kind === 'shell' ? 'partial-tests' : k.kind,
         ...(typeof r.backgroundTaskId === 'string' ? {backgroundTaskId: r.backgroundTaskId} : typeof r.background_task_id === 'string' ? {backgroundTaskId: r.background_task_id} : {})})
@@ -515,13 +515,15 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       log({source: 'post:superseded-gate-run', tool, kind: k.kind, ...(meta.attempt ? {attempt: meta.attempt} : {}), currentRev: curRev})
       ctx.facts.skipped = 'a newer run of the gate was started after this one, or this run was closed already'
       msgs.push(`NOTE (stopbar): a newer run of \`${gateCmd}\` was started after this one (or this run was already closed), so this result was not recorded. The newer run decides; if it does not finish, re-run \`${runHint(cfg, gate)}\`.`)
-    } else if (gate && older === 'uncertain') {
-      // the result cannot be matched to one run (no run id with overlapping runs, a run of another process open, an id
-      // Stopbar does not know): neither a pass nor a failure is recorded, and the gate is not confirmed by an older pass.
-      // An id-less pass of the one waiting id-less start (idless): that start has reported, so its run is closed and a
-      // run that no process belongs to leaves the gate unconfirmed, as after a result without a start: a later id-less
-      // failure without a start of its own is then counted (runOf: marker)
-      if (idless) closeRun(ctx, gate)
+    } else if (gate && older === 'uncertain' && !(idless && own && !failure && unknown)) {
+      // the result cannot be matched to one run (no run id, overlapping runs, a run of another process open, an id
+      // Stopbar does not know): neither a pass nor a failure is recorded, no failure is counted, and the gate is not
+      // confirmed by an older pass (N2, N3). The id-less result of the one waiting id-less start (idless with own): that
+      // start has reported, so its run is closed and a run that no process belongs to leaves the gate unconfirmed. A run
+      // of another process stays open (unconfirmed from now on). The id-less report without an exit status (a client
+      // with requireExitCode) of the one waiting id-less start is no result at all: it goes to the branch for a missing
+      // exit status below, which keeps that run open. Without a run of its own it is unmatched here (N4).
+      if (idless && own) closeRun(ctx, gate)
       const opened = !openRuns(ctx.s).includes(gate)
       if (opened) markUnconfirmed(ctx, gate)
       else {
@@ -532,10 +534,14 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       }
       log({source: 'post:unmatched-gate-run', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), currentRev: curRev, ...(opened ? {unconfirmed: gate} : {})})
       ctx.facts.skipped = 'the result cannot be matched to one run of the gate'
-      const why = idless ? 'this client sends no run id, so a passing result cannot be bound to the run and the tree it reports'
+      // since revision 7: the call still pays its cost as a gate call does, by a step that changes no gate counter
+      // (state.json, with the unconfirmed gate, is written before its log entry)
+      step(ctx, {op: 'SHELL', risky: false, cost: cfg.costPerCall}, `post:unmatched-gate-run:${gate}`, {}, true)
+      const why = idless ? 'this client sends no run id, so neither a pass nor a failure can be bound to the run and the tree it reports'
         : full ? `this client sends no run id and the history of results without a run id of the ${gate} gate is full (${MAX_DONE_RUNS} events), so an earlier event delivered again cannot be told apart`
-        : 'no run id while runs overlap, another run of the gate is open, or the event was delivered again'
-      msgs.push(`NOTE (stopbar): this result of \`${gateCmd}\` cannot be matched to one run (${why}), so it was not recorded and the ${gate} gate stays unconfirmed. Run \`${runHint(cfg, gate)}\`: it records the result of its own run.`)
+        : toolUseId(input) ? 'its run id has no saved start of this gate'
+          : 'no run id while runs overlap, another run of the gate is open, or the event was delivered again'
+      msgs.push(`NOTE (stopbar): this result of \`${gateCmd}\` cannot be matched to one run (${why}), so it was not recorded, no failure was counted, and the ${gate} gate stays unconfirmed. Run \`${runHint(cfg, gate)}\`: it records the result of its own run, and its failures count toward maxRetries (${ctx.s.params.maxRetries}).`)
     } else if (gate && (staleRun || ownStale)) {
       const startedRev = own?.rev ?? meta.expectedRev
       log({source: 'post:stale-gate-run', tool, kind: k.kind, expectedRev: startedRev, currentRev: curRev})
@@ -546,16 +552,17 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       log({source: 'post:gate-without-exit-code', tool, kind: k.kind})
       const still = keepOwn('no exit status')
       if (gate) msgs.push(`NOTE (stopbar): this client does not report the exit status of \`${gateCmd}\`, so the run is not recorded. Run \`${runHint(cfg, gate)}\` instead: it runs the same command and records its real exit status.${still}`)
-    } else if (gate) {
-      // the result, its failure counter and the closing of the run go to disk in one write, before the tree sync and
-      // the log entry: an error after this point cannot bring back an earlier pass. A result without a run of its own
-      // (a client without PreToolUse) closes only the run an uncertain result left.
+    } else if (gate && own) {
+      // the result of the run it names (own), its failure counter and the closing of the run go to disk in one write,
+      // before the tree sync and the log entry: an error after this point cannot bring back an earlier pass. Since
+      // revision 7 (N2) runOf gives no result without a run of its own, so a delivered-again result finds its run
+      // closed (superseded) and is counted once.
       // The kernel does not execute the step while the session is halted or when it would reach the budget (kernel.ts:
       // exec): the result is not counted, so the gate is left unconfirmed at this revision, in the same write, and an
       // earlier pass allows no commit after `stopbar resume` either. Read from the kernel state before the step.
       const v0 = decode(ctx.s.kernel), cost = cfg.costPerCall
       const notRun: NotRun | undefined = v0.halted ? 'halted' : v0.capNow <= v0.spent + cost ? 'budget' : undefined
-      if (own || (marker && !notRun)) closeRun(ctx, gate)
+      if (own) closeRun(ctx, gate)
       if (notRun) {
         markUnconfirmed(ctx, gate)
         msgs.push(`NOTE (stopbar): the session ${notRun === 'halted' ? 'is halted' : 'reached its budget'}, so this result of \`${gateCmd}\` was not counted: the ${gate} gate stays unconfirmed and allows no commit. After \`stopbar resume\`, re-run \`${runHint(cfg, gate)}\`.`)

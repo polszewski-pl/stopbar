@@ -23,8 +23,10 @@ type Action =
   // `id`: the client sends a tool_use_id with the start and the result of this run (since 1.3.0; absent: without one).
   // `out`: a text the post event carries (stdout, or the error message), so id-less events of one outcome differ; the
   // generator never sets it (the campaign stays as it was), fixed sequences in the unit tests do
-  | {t: 'build'; outcome: GateOutcome; id?: true; out?: string}
-  | {t: 'fulltest'; outcome: GateOutcome; id?: true; out?: string}
+  // `nostart` (since 1.3.0, revision 7): the client sends the result only, with no PreToolUse (a pass, a failure or an
+  // interrupted result; with `id`, an id that names no started run)
+  | {t: 'build'; outcome: GateOutcome; id?: true; out?: string; nostart?: true}
+  | {t: 'fulltest'; outcome: GateOutcome; id?: true; out?: string; nostart?: true}
   // `stopbar reset` on a valid state (the generator never draws it; the damaged-state reset is part of corruptState)
   | {t: 'reset'}
   | {t: 'partial'; pass: boolean}
@@ -106,7 +108,10 @@ function genRun(seed: number): Run {
   // the run id mode of each gate run from a stream of its own (the actions and params of a seed stay as before 1.3.0),
   // saved in the action: a shrunk or saved sequence keeps it
   const m = rng(seed + 0x9e3779b9)
-  const out = actions.slice(0, 30).map((a): Action => ((a.t === 'build' || a.t === 'fulltest') && m() < 0.5 ? {...a, id: true} : a))
+  const withIds = actions.slice(0, 30).map((a): Action => ((a.t === 'build' || a.t === 'fulltest') && m() < 0.5 ? {...a, id: true} : a))
+  // since revision 7: results without a start, from a stream of their own (the id modes above stay as they were)
+  const ns = rng(seed + 0x7f4a7c15)
+  const out = withIds.map((a): Action => ((a.t === 'build' || a.t === 'fulltest') && ['pass', 'fail', 'interrupted'].includes(a.outcome) && ns() < 0.2 ? {...a, nostart: true} : a))
   return {seed, params, actions: out}
 }
 
@@ -163,9 +168,12 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   const anonSeen = new Map<'build' | 'test', Set<string>>()
   // since 1.3.0, revision 4: a repeated outcome is no report of the start it follows (it may be an earlier event
   // delivered again), so that start counts as still waiting: every later run of the gate without an id overlaps it and
-  // records nothing (unconfirmed, as a repeated outcome). Per gate, set by the first repeated outcome; kept and
+  // records nothing (unconfirmed, as a repeated outcome). Per gate, the starts without an id that have not reported
+  // (runs.anon): one more per accepted start without an id and per refused gate call without an id while one waits
+  // (halted), one less per outcome without an id that is not repeated (also one without a start, revision 7). Kept and
   // forgotten as anonSeen.
-  const anonWaiting = new Set<'build' | 'test'>()
+  const anonWaiting = new Map<'build' | 'test', number>()
+  const waitingOf = (g: 'build' | 'test') => anonWaiting.get(g) ?? 0
   let withId = false, withoutId = false
   const kstep = (req: Record<string, unknown>) => {
     st = IT.step(P, st, R.encodeInput({op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0, ...req}, {maxRetries, cap}))
@@ -252,13 +260,45 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         const command = a.t === 'build' ? 'node build.mjs' : 'node --test'
         // one id per run of the sequence, in its start and its post event
         const idOf = a.id ? {tool_use_id: `fuzz-run-${i}`} : {}
+        const g0 = a.t === 'build' ? 'build' as const : 'test' as const
+        // the event text of one outcome and one `out` is the same every time, a result without a start included: known
+        // (repeated) or not, and one waiting start less when not
+        const anonKey = () => {
+          const key = `${a.outcome}:${a.out ?? ''}`
+          const seen = anonSeen.get(g0) ?? new Set<string>()
+          const known = seen.has(key), full = !known && seen.size >= SEEN_LIMIT
+          if (!known && !full) seen.add(key)
+          anonSeen.set(g0, seen)
+          if (!known && waitingOf(g0) > 0) anonWaiting.set(g0, waitingOf(g0) - 1)
+          return {known, full}
+        }
+        if (a.nostart && (a.outcome === 'pass' || a.outcome === 'fail' || a.outcome === 'interrupted')) {
+          // since 1.3.0, revision 7 (N2, N3): a result without a saved start records nothing, with an id that names no
+          // started run or without an id: no kernel step, the gate is unconfirmed at the current revision, a NOTE says so
+          const nid = a.id ? {tool_use_id: `fuzz-nostart-${i}`} : {}
+          if (!a.id) anonKey()
+          inc(a.id ? 'noStartWithId' : 'noStartWithoutId')
+          evidence.push({gate: g0, rev: view().treeRev, what: 'unknown'})
+          kstep({op: 'SHELL', risky: false, cost}) // the cost of the call, no gate counter
+          mSync(0)
+          expCode = 2
+          const o = a.out ?? ''
+          gotCode = a.outcome === 'pass' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: o}, ...nid})
+            : a.outcome === 'interrupted' ? hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: o, interrupted: true}, ...nid})
+              : hook('PostToolUseFailure', 'Bash', {command}, {error: o ? `Command failed with exit code 1: ${o}` : 'Command failed with exit code 1', is_interrupt: false, ...nid})
+          break
+        }
         if (a.outcome === 'bgPre') {
           expCode = 2
           gotCode = hook('PreToolUse', 'Bash', {command, run_in_background: true}, idOf)
           break
         }
         expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command}, idOf)
-        if (gotCode !== 0 || expCode !== 0) break
+        if (gotCode !== 0 || expCode !== 0) {
+          // refused while halted: without an id, one more report may arrive while a start without an id waits
+          if (!a.id && halted() && waitingOf(g0) > 0) anonWaiting.set(g0, waitingOf(g0) + 1)
+          break
+        }
         // PreToolUse counts no tree change, so the run runs at the current revision; the start alone is no evidence
         const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
         const ended = (what: 'result' | 'unknown') => { evidence.push({gate, rev: startRev, what}) }
@@ -266,21 +306,22 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         let repeated = false, unbound = false
         if (a.id) { withId = true; inc('gateRunsWithId') } else {
           withoutId = true; inc('gateRunsWithoutId')
-          // the event text of one outcome and one `out` is the same every time
-          const key = `${a.outcome}:${out}`
-          const seen = anonSeen.get(gate) ?? new Set<string>()
-          const known = seen.has(key), full = !known && seen.size >= SEEN_LIMIT
+          // a start without an id that has not reported: this start overlaps it
+          const waiting = waitingOf(gate) > 0
+          anonWaiting.set(gate, waitingOf(gate) + 1)
+          const {known, full} = anonKey()
           if (full) inc('anonSeenFull')
-          repeated = known || full || anonWaiting.has(gate)
-          if (!known && !full) seen.add(key)
-          anonSeen.set(gate, seen)
-          if (known) anonWaiting.add(gate)
+          repeated = known || full || waiting
           // since 1.3.0, revision 6: a pass without an id is not bound to the start it follows (it may report an earlier
-          // run or tree), so it records nothing and the gate stays unconfirmed, as a repeated outcome
-          unbound = !repeated && a.outcome === 'pass'
+          // run or tree), so it records nothing and the gate stays unconfirmed, as a repeated outcome; since revision 7
+          // (N3) a failure without an id is not bound either: no failure is counted. A user interrupt records nothing.
+          unbound = !repeated && a.outcome !== 'interrupt'
         }
         if (a.outcome === 'bgPost') {
           ended('unknown')
+          // since revision 7 (N4): a background confirmation without an id that answers no run (repeated, or while an
+          // earlier start waits) is unmatched: it pays the cost of the call, as every unmatched result
+          if (!a.id && repeated) kstep({op: 'SHELL', risky: false, cost})
           mSync(0)
           expCode = 2
           gotCode = hook('PostToolUse', 'Bash', {command}, {tool_response: {...okResp.tool_response, stdout: out, backgroundTaskId: 'bg-task-1'}, ...idOf})
@@ -290,7 +331,9 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         if (repeated || unbound) {
           // not recorded (no kernel step); a NOTE says so (exit 2), except for a user interrupt, which records nothing
           // anyway; the run cannot be matched to its result, so it stays without one, also when interrupted
-          inc(repeated ? 'anonRepeatUnconfirmed' : 'anonPassUnconfirmed')
+          inc(repeated ? 'anonRepeatUnconfirmed' : a.outcome === 'pass' ? 'anonPassUnconfirmed' : 'anonFailUnconfirmed')
+          // since revision 7: an unmatched result pays the cost of the call by a step that changes no gate counter
+          if (a.outcome !== 'interrupt') kstep({op: 'SHELL', risky: false, cost})
           ended('unknown')
           const c = postCode(mSync(0))
           expCode = a.outcome === 'interrupt' ? c : 2

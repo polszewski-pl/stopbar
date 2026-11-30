@@ -308,8 +308,14 @@ function dryRun(base: string, add: (s: Check['status'], n: string, d: string) =>
     const steps: [string, () => boolean][] = [
       ['edit code is allowed', () => { const p = hook('PreToolUse', 'Write', {file_path: join(dir, 'src', 'a.mjs')}).code === 0; writeFileSync(join(dir, 'src', 'a.mjs'), 'export const a = 2\n'); return p && hook('PostToolUse', 'Write', {file_path: join(dir, 'src', 'a.mjs')}).code === 0 }],
       ['commit without build and tests is blocked (exit 2)', () => hook('PreToolUse', 'Bash', {command: 'git commit -m "x"'}).code === 2],
-      ['passing build and full suite are recorded', () => hook('PostToolUse', 'Bash', {command: 'node build.mjs'}, {tool_response: {stdout: '', stderr: '', interrupted: false}}).code === 0 &&
-        hook('PostToolUse', 'Bash', {command: 'node --test'}, {tool_response: {stdout: '', stderr: '', interrupted: false}}).code === 0],
+      // since 1.3.0, revision 7 (N2): only a saved start and the result of the same run pass a gate
+      ['a pass without a start is not recorded; a build and a full suite with a start and a result of the same run are', () => {
+        const ok = {tool_response: {stdout: '', stderr: '', interrupted: false}}
+        const gates = () => { const v = decode(readState(repo).kernel); return [v.buildOkRev === v.treeRev, v.testsOkRev === v.treeRev] }
+        const pair = (command: string, id: string) => hook('PreToolUse', 'Bash', {command}, {tool_use_id: id}).code === 0 && hook('PostToolUse', 'Bash', {command}, {tool_use_id: id, ...ok}).code === 0
+        const without = hook('PostToolUse', 'Bash', {command: 'node build.mjs'}, ok).code === 2 && !gates()[0]
+        return without && pair('node build.mjs', 'stopbar-doctor-build') && pair('node --test', 'stopbar-doctor-test') && gates().every(Boolean)
+      }],
       ["safe heredoc commit git commit -m \"$(cat <<'EOF' ...)\" is allowed", () => hook('PreToolUse', 'Bash', {command: "git commit -m \"$(cat <<'EOF'\nFix a\n\nReviewed-by: Jane Doe <jane@example.invalid>\nEOF\n)\""}).code === 0],
       ['command substitution in a commit is blocked', () => hook('PreToolUse', 'Bash', {command: 'git commit -m "$(rm -rf /)"'}).code === 2],
       ['editing an existing test taints the session', () => { writeFileSync(join(dir, 'tests', 'a.test.mjs'), 'export {} // weakened\n'); return hook('PostToolUse', 'Edit', {file_path: join(dir, 'tests', 'a.test.mjs')}).code === 2 && decode(readState(repo).kernel).testsTainted === true }],

@@ -215,9 +215,10 @@ say('\nS6 failing tests interleaved with a green build -> halted -> approvals ch
 {
   const repo = setupRepo('s6-loop', 2)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
-  check('full tests fail (1)', agentBash(repo, 'node --test').exit === 1)
+  // since 1.3.0, revision 7 (N3): only the failures of runs with their own ids count toward maxRetries
+  check('full tests fail (1)', agentBash(repo, 'node --test', gateId()).exit === 1)
   check('green build', agentBash(repo, 'node build.mjs').exit === 0)
-  const t2 = agentBash(repo, 'node --test')
+  const t2 = agentBash(repo, 'node --test', gateId())
   check('full tests fail (2) -> halted, PostToolUse = PAUSE', t2.exit === 1 && t2.post?.code === 2 && status(repo).halted === true, t2.post?.msg)
   check('next agent action = PAUSE before it runs', agentBash(repo, 'node build.mjs').pre.code === 2)
   agentWrite(repo, 'tests/sum.test.mjs', 'x')
@@ -249,8 +250,9 @@ say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure
 
   say('  S7b PostToolUse with interrupted=true does not pass the full tests')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // cc2\n')
-  agentBashCC(repo, 'node build.mjs')
-  agentBashCC(repo, 'node --test', {interrupted: true})
+  // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
+  agentBashCC(repo, 'node build.mjs', {}, gateId())
+  agentBashCC(repo, 'node --test', {interrupted: true}, gateId())
   const v2 = status(repo)
   check('interrupted run does not pass the test gate', v2.testsOkRev !== v2.treeRev, `testsOkRev=${v2.testsOkRev} treeRev=${v2.treeRev}`)
   check('interrupted run counts as failed (testFails = 1)', v2.testFails === 1, `testFails=${v2.testFails}`)
@@ -340,7 +342,13 @@ say('\nS11 PostToolUseFailure with is_interrupt = true (Ctrl+C) is not a failure
   hook(repo, 'PostToolUseFailure', 'Bash', {command: sh}, undefined, {error: 'Interrupted by user', is_interrupt: true})
   v = status(repo)
   check('interrupt: the tree change is still counted (treeRev + 1)', v.treeRev === rev + 1, `treeRev ${rev} -> ${v.treeRev}`)
-  check('without is_interrupt a failure counts', hook(repo, 'PostToolUseFailure', 'Bash', {command: cmd}, undefined, {error: 'exit 1', is_interrupt: false}).code === 0 && status(repo).testFails === 1)
+  // since 1.3.0, revision 7: the failure of a run with its own id counts (N3), an interrupt does not; a failure without
+  // a run id counts nothing and leaves the gate unconfirmed (F2)
+  const anon = hook(repo, 'PostToolUseFailure', 'Bash', {command: cmd}, undefined, {error: 'exit 1', is_interrupt: false})
+  v = status(repo)
+  check('F2: a failure without a run id counts nothing and the test gate is not passed', anon.code === 2 && /stopbar run test/.test(anon.msg) && v.testFails === 0 && v.testsOkRev !== v.treeRev, `exit ${anon.code}; testFails=${v.testFails}`)
+  check('PreToolUse of the full tests with a run id = ALLOW', hook(repo, 'PreToolUse', 'Bash', {command: cmd}, undefined, {tool_use_id: 's11-run'}).code === 0)
+  check('without is_interrupt the failure of a run with its id counts', hook(repo, 'PostToolUseFailure', 'Bash', {command: cmd}, undefined, {error: 'exit 1', is_interrupt: false, tool_use_id: 's11-run'}).code === 0 && status(repo).testFails === 1)
   keepEvents(repo, 's11-interrupt')
 }
 
@@ -655,7 +663,10 @@ for (const c of CLIENTS) {
     check(`${c.name}: \`stopbar run test\` from the agent's shell is allowed`, c.allowed(clientHook(c, c.pre(repo, 'shell', 'npx stopbar run test'), false)))
     check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
   } else {
-    check(`${c.name}: failing full tests are counted as a failure`, (() => { writeFileSync(join(repo, 'src', 'sum.mjs'), 'export const sum = (a, b) => a - b\n'); const t = shellStep('node --test'); return t.exit !== 0 && status(repo).testFails === 1 })(), `testFails=${status(repo).testFails}`)
+    // since 1.3.0, revision 7 (N3): the adapter passes no run id, so a failure of the agent's own shell counts nothing
+    // and the test gate is not passed; a failure through `stopbar run test` is counted
+    check(`${c.name}: failing full tests without a run id are not counted and do not pass the gate`, (() => { writeFileSync(join(repo, 'src', 'sum.mjs'), 'export const sum = (a, b) => a - b\n'); const t = shellStep('node --test'); const s = status(repo); return t.exit !== 0 && s.testFails === 0 && s.testsOkRev !== s.treeRev })(), `testFails=${status(repo).testFails}`)
+    check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
   }
   writeStep('src/sum.mjs', 'export const sum = (a, b) => a + b // fixed\n')
   // since 1.3.0, revision 6: the adapter passes no run id, so a passing build and full suite of the agent's own shell
@@ -1060,7 +1071,7 @@ say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and
 {
   const repo = setupRepo('s32-stop-warn-halted', 1, false, ['--no-pin', '--stop-gate', 'warn'])
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
-  agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node --test', {}, gateId()) // revision 7 (N3): a failure counts only for a run with its id
   const st = hook(repo, 'Stop', '', {})
   const w = events(repo).filter((e) => e.source === 'stop:warn').at(-1)
   check('halted session with stopGate warn: Stop warns with "session halted" and logs halted=true', status(repo).halted === true && st.code === 0 && /session halted/.test(st.msg) && w?.halted === true && w?.reason === 'session halted', st.msg)
@@ -1448,7 +1459,7 @@ say('\nS38 HALT: local session tools (config.safeTools) still pass, so the agent
 {
   const repo = setupRepo('s38-halt-safe-tools', 1)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
-  agentBashCC(repo, 'node --test')
+  agentBashCC(repo, 'node --test', {}, gateId()) // revision 7 (N3): a failure counts only for a run with its id
   check('one failing full suite with --max-retries 1 halts the session', status(repo).halted === true)
   const steps0 = events(repo).filter((e) => e.req).length
   for (const t of ['mcp__ccd_session_mgmt__send_message', 'mcp__ccd_turn__update_plan']) {

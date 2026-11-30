@@ -119,7 +119,8 @@ for (const [gate, cmd] of GATES) {
   tcase(`E ${gate}: a late id-less pass equal to an earlier one, after a new id-less start, passes nothing; a run with an id recovers`, () => {
     const d = repo()
     green(d)
-    fail(d, cmd) // a failure without a start: the gate is red
+    // since 1.3.0, revision 7 (N3): only the failure of a run with its own id makes the gate red
+    assert.equal(pre(d, cmd, {tool_use_id: `e-red-${gate}`}).code, 0); fail(d, cmd, undefined, {tool_use_id: `e-red-${gate}`})
     let f = fresh(d)
     assert.equal(ok(f, gate), false); assert.equal(fails(f, gate), 1)
     assert.equal(pre(d, cmd).code, 0) // a new id-less run starts
@@ -149,23 +150,23 @@ for (const [gate, cmd] of GATES) {
     assert.equal(fails(f, gate), 0)
   })
 
-  tcase(`E ${gate}: two identical id-less failures with max-retries 2 count once; no halt`, () => {
+  tcase(`E ${gate}: two identical id-less failures with max-retries 2 count nothing (revision 7, N3); no halt`, () => {
     const d = repo({'max-retries': '2'})
     green(d)
     const f1 = client(d, cmd, false)
     let f = fresh(d)
     note(`E ${gate} hook: first id-less failure`, 1, f1, f)
-    assert.equal(fails(f, gate), 1); assert.equal(f.k.halted, false)
+    assert.equal(fails(f, gate), 0, 'N3: not counted'); assert.equal(f.k.halted, false)
     const f2 = client(d, cmd, false) // a new start, then a failure equal to the first one
     f = fresh(d)
     note(`E ${gate} hook: new start, the same failure event`, 1, f2, f)
-    assert.equal(fails(f, gate), 1, 'not counted again'); assert.equal(f.k.halted, false, 'no halt by maxRetries')
+    assert.equal(fails(f, gate), 0, 'not counted (N3)'); assert.equal(f.k.halted, false, 'no halt by maxRetries')
     assert.deepEqual(unconfirmed(f), [gate])
     refused(f, 'identical failure')
     const f3 = again(d, failEvent(d, cmd))
     f = fresh(d)
     note(`E ${gate} hook: the same failure again (new process)`, 1, f3, f)
-    assert.equal(fails(f, gate), 1); assert.equal(f.k.halted, false)
+    assert.equal(fails(f, gate), 0); assert.equal(f.k.halted, false)
     refused(f, 'identical failure, new process')
     const rec = run(d, gate)
     f = fresh(d)
@@ -178,7 +179,7 @@ function gate_(d: string, cmd: string) { return client(d, cmd, true, 'ok with id
 
 // ---------------------------------------------------------------- F: the bounded history of fingerprints
 for (const [gate, cmd] of GATES) {
-  tcase(`F ${gate}: the 16th distinct id-less result is recorded as before, the 17th stays unconfirmed; repeats take no place`, () => {
+  tcase(`F ${gate}: the 16th distinct id-less result is not recorded either (revision 7, N3), the 17th stays unconfirmed; repeats take no place`, () => {
     assert.equal(MAX_DONE_RUNS, 16)
     const d = repo()
     green(d) // one fingerprint per gate
@@ -187,18 +188,18 @@ for (const [gate, cmd] of GATES) {
     // repeats of known events take no place
     pass(d, cmd, `${gate} ok, run 7`); again(d, passEvent(d, cmd, `${gate} ok, run 9`))
     assert.equal(seenOf(d, gate).length, 15)
-    // the 16th distinct event: recorded (a failure of an id-less run)
+    // the 16th distinct event: since revision 7 (N3) not recorded either (a failure of an id-less run)
     const r16 = client(d, cmd, false, `exit 1, run 16`)
     let f = fresh(d)
     note(`F ${gate} hook: 16th distinct event (a failure)`, 1, r16, f)
     assert.equal(seenOf(d, gate).length, MAX_DONE_RUNS)
-    assert.equal(ok(f, gate), false); assert.equal(fails(f, gate), 1); assert.deepEqual(unconfirmed(f), [])
-    refused(f, '16th: a recorded failure')
+    assert.equal(fails(f, gate), 0); assert.deepEqual(unconfirmed(f), [gate])
+    refused(f, '16th: an id-less failure, unconfirmed')
     // the 17th: not recorded, the gate stays unconfirmed
     const r17 = client(d, cmd, true, `${gate} ok, run 17`)
     f = fresh(d)
     note(`F ${gate} hook: 17th distinct event (a pass)`, 0, r17, f)
-    assert.equal(ok(f, gate), false); assert.equal(fails(f, gate), 1); assert.deepEqual(unconfirmed(f), [gate])
+    assert.equal(fails(f, gate), 0); assert.deepEqual(unconfirmed(f), [gate])
     refused(f, '17th id-less pass')
     assert.match(r17.msg ?? '', /history/); assert.match(r17.msg ?? '', new RegExp(`run ${gate}`))
     assert.match(f.commitMsg, new RegExp(`run ${gate}`))
@@ -207,7 +208,7 @@ for (const [gate, cmd] of GATES) {
     const o = client(d, ocmd, false, `${og} exit 1, other gate`)
     f = fresh(d)
     note(`F ${gate} hook: an id-less failure of the ${og} gate`, 1, o, f)
-    assert.equal(fails(f, og), 1, 'recorded in its own history'); assert.equal(seenOf(d, og).length, 2)
+    assert.equal(fails(f, og), 0, 'not counted (N3), in its own history'); assert.equal(seenOf(d, og).length, 2)
     // recovery: `stopbar run` for both gates
     const rb = run(d, og), rg = run(d, gate)
     f = fresh(d)
@@ -234,8 +235,9 @@ for (const [gate, cmd] of GATES) {
   tcase(`F ${gate}: a failure delivered again after it left the full history, by a new process: not counted, no halt`, () => {
     const d = repo({'max-retries': '2'})
     green(d)
-    const first = failEvent(d, cmd)
-    assert.equal(pre(d, cmd).code, 0)
+    // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
+    const first = failEvent(d, cmd, undefined, {tool_use_id: `f-first-${gate}`})
+    assert.equal(pre(d, cmd, {tool_use_id: `f-first-${gate}`}).code, 0)
     assert.equal(runEvent(first).code, 0)
     let f = fresh(d)
     assert.equal(fails(f, gate), 1)
@@ -258,7 +260,8 @@ for (const [gate, cmd] of GATES) {
   tcase(`F ${gate}: a full history saved by the previous revision reads; the next id-less result stays unconfirmed`, () => {
     const d = repo()
     green(d)
-    fail(d, cmd, 'exit 1, before the saved history') // red
+    // since 1.3.0, revision 7 (N3): only the failure of a run with its own id makes the gate red
+    assert.equal(pre(d, cmd, {tool_use_id: `f-red-${gate}`}).code, 0); fail(d, cmd, 'exit 1, before the saved history', {tool_use_id: `f-red-${gate}`}) // red
     const s = JSON.parse(readFileSync(statePath(d), 'utf8'))
     // runs.seen as revision 2 writes it: the last MAX_DONE_RUNS fingerprints (32 hex digits each)
     const full = Array.from({length: MAX_DONE_RUNS}, (_, i) => i.toString(16).padStart(32, 'a'))

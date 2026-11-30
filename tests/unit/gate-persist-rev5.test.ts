@@ -350,12 +350,12 @@ for (const [gate, cmd] of GATES) {
     tcase(`M ${gate} (#7): after repeated id-less interrupts ${by} confirms the gate without init --force; a repeated event counts no failure`, () => {
       const d = repo()
       green(d, false)
-      // an id-less failure is counted once; the same event delivered again by a new process is no new failure
+      // since 1.3.0, revision 7 (N3): an id-less failure is not counted, nor the same event delivered again by a new process
       const f = client(d, cmd, false, 'M failure')
-      assert.equal(failsOf(d, gate), 1)
+      assert.equal(failsOf(d, gate), 0)
       const again = cli(d, ['hook'], JSON.stringify(failEvent(d, cmd, 'M failure')))
       T?.diagnostic(`M ${gate}: id-less failure ${f.code}, the same event again ${again.code}, fails ${failsOf(d, gate)}`)
-      assert.equal(failsOf(d, gate), 1, 'a repeated event is no new failure')
+      assert.equal(failsOf(d, gate), 0, 'a repeated event is no new failure')
       assert.equal(run(d, gate).code, 0)
       unconfirm(d, gate, cmd, 'uncertain')
       for (const text of ['', 'second', '']) { assert.equal(pre(d, cmd).code, 0); interrupt(d, cmd, {}, text) }

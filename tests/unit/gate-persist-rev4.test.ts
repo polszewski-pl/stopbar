@@ -257,20 +257,20 @@ for (const [gate, cmd] of GATES) {
     })
   }
 
-  tcase(`H ${gate} post only, fault in the payload entry: a failure without a start is on disk and counted once`, () => {
+  tcase(`H ${gate} post only, fault in the payload entry: a failure without a start counts nothing and leaves the gates unconfirmed (revision 7, N2, N3)`, () => {
     const d = repo()
-    pass(d, BUILD); pass(d, TEST) // a client that sends only post events (as in 1.2)
-    allowed(fresh(d), 'post only green')
+    pass(d, BUILD); pass(d, TEST) // a client that sends only post events (as in 1.2): since revision 7 (N2) no gate passes
+    refused(fresh(d), 'post only: unconfirmed')
     const out = withFault('log:payload:', () => fail(d, cmd))
     let f = fresh(d)
     note(`H ${gate} post only: failure, payload entry fails`, 1, out, f)
     assert.equal(out.code, 2); assert.match(out.msg ?? '', /FAIL-CLOSED/)
-    assert.equal(gate === 'build' ? f.build : f.tests, false); assert.equal(fails(f, gate), 1)
+    assert.equal(fails(f, gate), 0); assert.deepEqual(unconfirmed(f), ['build', 'test'])
     refused(f, 'failure without a start')
     const dup = again(d, failEvent(d, cmd))
     f = fresh(d)
     note(`H ${gate} post only: the same failure again (new process)`, 1, dup, f)
-    assert.equal(fails(f, gate), 1, 'counted once')
+    assert.equal(fails(f, gate), 0, 'never counted (N3)')
   })
 
   tcase(`H ${gate}: the state write itself fails: a counted start stays unconfirmed; a result without a start is lost (boundary)`, () => {
@@ -390,7 +390,7 @@ for (const [gate, cmd] of GATES) {
     allowed(f, 'a run after the reset')
   })
 
-  tcase(`I ${gate} (#9): an id-less run that stopbar run replaced and closed is superseded, also with a new event text`, () => {
+  tcase(`I ${gate} (#9): the late id-less failure of a run that stopbar run replaced leaves the gate unconfirmed (revision 7, F2), also with a new event text`, () => {
     const d = repo()
     green(d)
     assert.equal(pre(d, cmd).code, 0) // run X
@@ -399,8 +399,8 @@ for (const [gate, cmd] of GATES) {
     const lateX = fail(d, cmd, `${gate} exit 1, run X late`) // a fingerprint never seen before
     const f = fresh(d)
     note(`I ${gate} hook: the late failure of the replaced run X`, 1, lateX, f)
-    assert.match(lateX.msg ?? '', /newer run/)
-    assert.equal(fails(f, gate), 0, 'not counted'); allowed(f, 'the newer run decides')
+    assert.match(lateX.msg ?? '', /cannot be matched/)
+    assert.equal(fails(f, gate), 0, 'not counted'); refused(f, 'F2: unconfirmed'); assert.deepEqual(unconfirmed(f), [gate])
     assert.equal(runsOf(d).anon?.[gate], 0, 'every id-less start has reported')
   })
 
@@ -460,17 +460,17 @@ for (const [gate, cmd] of GATES) {
     assert.equal(fails(f, gate), 0); allowed(f, 'the newer run passed')
   })
 
-  tcase(`J ${gate} (#2): an id-less repeated failure is no new failure: not counted, not paid, the gate unconfirmed`, () => {
+  tcase(`J ${gate} (#2): id-less failures, repeated or not, are not counted (revision 7, N3), the gate unconfirmed`, () => {
     const d = repo({'max-retries': '2'})
     green(d)
     client(d, cmd, false)
     const k0 = kern(d)
-    assert.equal(fails(k0, gate), 1)
+    assert.equal(fails(k0, gate), 0)
     const out = client(d, cmd, false) // a new start, the same failure text
     const k = kern(d)
     const f = fresh(d)
     note(`J ${gate}: an id-less repeated failure`, 1, out, f)
-    assert.equal(fails(k, gate), 1); assert.equal(k.spent, k0.spent); assert.equal(k.halted, false)
+    assert.equal(fails(k, gate), 0); assert.equal(k.spent, k0.spent + 1, 'revision 7, point 3: the call pays its cost'); assert.equal(k.halted, false)
     assert.deepEqual(unconfirmed(f), [gate]); refused(f, 'repeated id-less failure')
   })
 }

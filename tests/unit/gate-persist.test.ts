@@ -139,7 +139,8 @@ const nth = (k: number) => { let i = 0; return () => ++i >= k }
 tcase('case 1: a failed full test run after a pass, then the tree sync fails: red, testFails + 1, commit refused', () => {
   const d = repo()
   const g0 = green(d)
-  const out = withFault('sync', () => gate(d, TEST, false))
+  // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
+  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'case1-test'}))
   assert.equal(out.code, 2); assert.match(out.msg ?? '', /FAIL-CLOSED/)
   const f = fresh(d)
   note('1 hook: tests fail, then sync fails', 1, out, f)
@@ -153,7 +154,7 @@ tcase('case 1: a failed full test run after a pass, then the tree sync fails: re
 tcase('case 1: a failed build after a pass, then the tree sync fails: red, buildFails + 1, commit refused', () => {
   const d = repo()
   const g0 = green(d)
-  const out = withFault('sync', () => gate(d, BUILD, false))
+  const out = withFault('sync', () => gate(d, BUILD, false, {tool_use_id: 'case1-build'}))
   assert.equal(out.code, 2)
   const f = fresh(d)
   note('1 hook: build fails, then sync fails', 1, out, f)
@@ -287,8 +288,9 @@ tcase('case 3: only the hook-timing entry fails after the result was saved: the 
 tcase('case 3: a client post event whose hook-timing entry fails keeps the saved failure', () => {
   const d = repo()
   green(d)
-  pre(d, TEST)
-  const out = withFault('timing', () => fail(d, TEST))
+  // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
+  pre(d, TEST, {tool_use_id: 'case3-test'})
+  const out = withFault('timing', () => fail(d, TEST, {tool_use_id: 'case3-test'}))
   assert.equal(out.code, 2)
   const f = fresh(d)
   note('3 hook: tests fail, hook-timing fails', 1, out, f)
