@@ -1,4 +1,4 @@
-// Human commands: init, upgrade, status, approve-tests, approve-shell, resume, reset. The agent cannot run them
+// Human commands: init, upgrade, status, approve-tests, approve-shell, clear-secret, resume, reset. The agent cannot run them
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
@@ -9,7 +9,8 @@ import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
 import {classifyChanges, commitVerdict, openRuns, runsAfterReset, whyBlocked} from './hook.ts'
 import {CODE_PARTS, PKG_ROOT} from './pkg.ts'
 import {changesSinceRef, findRepo, forgetSnapshots, hasRefTree, markCounted, type Repo, type Snap, snapshot} from './repo.ts'
-import {appendEvent, type Gate, paths, readConfig, readEvents, readState, type Saved, VERSION, withLock, writeConfig, writeState} from './store.ts'
+import {appendEvent, type Gate, KERNEL_VERSION, paths, readAnyState, readConfig, readEvents, readState, type Saved, type SavedV2, validateState, VERSION, withLock, writeConfig, writeState} from './store.ts'
+import {CODEC} from './kernel.gen.js'
 
 export type Out = {code: number; msg?: string}
 
@@ -18,7 +19,7 @@ function freshWithSnap(r: Repo, c: Config): {s: Saved; snap: Snap} {
   const params = {maxRetries: c.maxRetries, cap: c.cap}
   const snap = snapshot(r)
   markCounted(r)
-  return {s: {version: 2, kernel: initKernel(params), snapshot: snap.id, params}, snap}
+  return {s: {version: KERNEL_VERSION, kernel: initKernel(params), snapshot: snap.id, params}, snap}
 }
 export const fresh = (r: Repo, c: Config): Saved => freshWithSnap(r, c).s
 
@@ -41,19 +42,29 @@ function countDirtyTests(r: Repo, s: Saved, d: Dirty, source: string): string[] 
   writeState(r, s)
   const a = decode(s.kernel)
   appendEvent(r, {source, req, decision: a.decision, halted: a.halted, testsTainted: a.testsTainted,
-    secretTainted: a.secretTainted, shellToken: a.shellToken, treeRev: a.treeRev, buildOkRev: a.buildOkRev, testsOkRev: a.testsOkRev,
+    secretTainted: a.secretTainted, shellToken: a.shellToken, treeRev: a.treeRev, suspRev: a.suspRev, buildOkRev: a.buildOkRev, testsOkRev: a.testsOkRev,
     spent: a.spent, capNow: a.capNow, testFails: a.testFails, buildFails: a.buildFails, commitExecuted: a.commitExecuted, ref: d.ref, changes: d.files})
   return [`WARN: uncommitted test or test-config changes against ${d.ref}: ${d.files.join(', ')}`,
-    `  the session starts with testsTainted = true (revision ${a.treeRev}); a commit stays blocked until a human reviews them and runs \`stopbar approve-tests\``]
+    `  the session starts with testsTainted = true (suspicious revision ${a.suspRev}); a commit stays blocked until a human reviews them and runs \`stopbar approve-tests\``]
 }
 
-function humanStep(r: Repo, s: Saved, req: Req, source: string) {
+function humanStep(r: Repo, s: Saved, req: Req, source: string, extra: Record<string, unknown> = {}) {
   s.kernel = kstep(s.params, s.kernel, req)
   const after = decode(s.kernel)
   appendEvent(r, {source, req, decision: after.decision, halted: after.halted, testsTainted: after.testsTainted,
-    shellToken: after.shellToken, treeRev: after.treeRev, spent: after.spent, capNow: after.capNow,
-    testFails: after.testFails, buildFails: after.buildFails})
+    secretTainted: after.secretTainted, shellToken: after.shellToken, treeRev: after.treeRev, suspRev: after.suspRev, spent: after.spent, capNow: after.capNow,
+    testFails: after.testFails, buildFails: after.buildFails, ...extra})
   return after
+}
+
+/** Kernel version 2 (1.2.x) -> 3: every field of 1.2.x is kept but the ghost gMaxSusp (gone); suspRev, gSuspRev and the
+ *  ghost gMaxAppr start at 0, so the state satisfies the lemmas of version 3 (I4: gMaxAppr <= suspRev = gSuspRev).
+ *  Only for a state without tainted tests: an approval of 1.2.x named a tree revision, not a suspicious one. */
+export function migrateV2(old: SavedV2): Saved {
+  const v2 = old.kernel.scalars
+  const scalars: Record<string, number> = {}
+  for (const f of CODEC.state) scalars[f.name] = f.name === 'suspRev' || f.name === 'gSuspRev' || f.name === 'gMaxAppr' ? 0 : v2[f.name]
+  return validateState({...old, version: KERNEL_VERSION, kernel: {scalars, maps: old.kernel.maps}})
 }
 
 // ---------------------------------------------------------------- hooks config (Claude Code; other clients in integrations.ts)
@@ -151,7 +162,9 @@ export function init(o: Opts): Out {
 
 /** `stopbar upgrade`: re-pins the hook runtime (<git-dir>/stopbar/runtime) from this package and, with --hooks, rewrites
  *  the hook configuration. state.json, config.json and the snapshots stay as they are (revision, gates, taint, budget), so
- *  active sessions keep their green gates. The log entry has no `req`: it is no kernel step and attest stays consistent. */
+ *  active sessions keep their green gates. The log entry has no `req`: it is no kernel step and attest stays consistent.
+ *  A state.json of 1.2.x (kernel version 2) is converted to version 3 (migrateV2) when its tests are not tainted; with
+ *  tainted tests upgrade refuses and changes nothing (a human runs `stopbar reset`). */
 export function upgrade(o: Opts): Out {
   const repo = findRepo(o.get('repo') ?? process.cwd())
   const hooksOpt = o.get('hooks')
@@ -159,15 +172,23 @@ export function upgrade(o: Opts): Out {
   const targets = hooksOpt === undefined ? [] : parseTargets(hooksOpt) // validated before anything is written
   return withLock(repo, () => {
     const cfg = readConfig(repo)
-    readState(repo) // a missing or damaged state fails closed here, with the fix
+    const old = readAnyState(repo) // a missing or damaged state fails closed here, with the fix
+    if (old.version === 2 && old.kernel.scalars.testsTainted === 1) {
+      return {code: 1, msg: ['refused: state.json of Stopbar 1.2.x (kernel version 2) has tainted tests, and its approvals named a tree revision, not a suspicious one; nothing was changed',
+        '  a human reviews the changed tests and runs `stopbar reset` (kernel version 3; uncommitted test changes taint the new state again), then the build and the full test suite'].join('\n')}
+    }
+    const migrated = old.version === 2 ? migrateV2(old) : null
     const had = existsSync(join(repo.stateDir, 'runtime'))
     const runtime = pinRuntime(repo)
+    if (migrated) writeState(repo, migrated)
     const gitHooksWritten: string[] = []
     let written: string[] = [], failed: unknown
     if (targets.length) { try { written = installHooks(repo, targets, runtime, o.has('force-hooks'), {cli: cliOf(cfg), gitHooksWritten}) } catch (e) { failed = e } }
-    appendEvent(repo, {source: 'human:upgrade', version: VERSION, runtime, kernel: MACHINE, ...(targets.length ? {hooks: targets, gitHooksWritten} : {})})
+    appendEvent(repo, {source: 'human:upgrade', version: VERSION, runtime, kernel: MACHINE, ...(migrated ? {fromKernelVersion: 2} : {}), ...(targets.length ? {hooks: targets, gitHooksWritten} : {})})
     if (failed !== undefined) throw failed
-    const lines = [`Stopbar ${VERSION}: hook runtime re-pinned in ${runtime}`, '  state.json, config.json and the snapshots are unchanged (revision, gates, taint, budget)']
+    const lines = [`Stopbar ${VERSION}: hook runtime re-pinned in ${runtime}`, migrated
+      ? `  state.json converted from kernel version 2 (1.2.x) to ${KERNEL_VERSION}: revision, gates, secret gate, budget and runs kept; suspicious revision 0`
+      : '  state.json, config.json and the snapshots are unchanged (revision, gates, taint, budget)']
     if (targets.length) for (const l of written) lines.push(`  hooks written: ${l}`)
     else if (!had) lines.push(`  there was no pinned runtime (init --no-pin): the hooks still run what they ran; add --hooks <targets> to point them at ${hookCommand(runtime)}`)
     const missing = DEFAULT_SAFE_TOOLS.filter((t) => !(cfg.safeTools ?? DEFAULT_SAFE_TOOLS).includes(t))
@@ -177,11 +198,11 @@ export function upgrade(o: Opts): Out {
   })
 }
 
-/** Why the secret gate is on: the first secret read since the last init or reset, from the event log. */
+/** Why the secret gate is on: the first secret read since the last init, reset or clear-secret, from the event log. */
 export function secretReason(repo: Repo): {text: string; pattern?: string; path?: string; tool?: string; revision?: number} | null {
   const ev = readEvents(repo).events
   let start = 0
-  ev.forEach((e, i) => { if (e.source === 'human:init' || e.source === 'human:reset') start = i + 1 })
+  ev.forEach((e, i) => { if (e.source === 'human:init' || e.source === 'human:reset' || (e.source === 'human:clear-secret' && e.secretTainted === false)) start = i + 1 })
   const hit = ev.slice(start).find((e) => e.req?.op === 'READ_SECRET' && e.secretTainted === true)
   if (!hit) return null
   if (!hit.secret) return {text: `${hit.source} at rev ${hit.treeRev} (pattern not recorded)`, revision: hit.treeRev}
@@ -209,7 +230,7 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
     ...(uncounted ? [`           working tree has uncounted changes since revision ${v.treeRev}; gates will be re-checked on the next hook`] : []),
     `build      ${ok(v.buildOkRev, 'build')}      (${cfg.buildCmd})`,
     `full tests ${ok(v.testsOkRev, 'test')}      (${cfg.fullTestCmd})`,
-    `tainted    ${yn(v.testsTainted)}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
+    `tainted    ${v.testsTainted ? `yes (suspicious revision ${v.suspRev}: \`stopbar approve-tests --rev ${v.suspRev}\` after a review)` : 'no'}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
     ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\` (or \`stopbar approve-tests\`)`] : []),
     `session    ${v.halted ? 'HALTED' : 'running'}   spent ${v.spent}/${v.capNow}   test failures ${v.testFails}/${s.params.maxRetries}   build failures ${v.buildFails}/${s.params.maxRetries}`,
     `commit     ${commit}`,
@@ -226,14 +247,16 @@ export function human(cmd: string, o: Opts): Out {
     if (cmd === 'reset') {
       const {s, snap} = freshWithSnap(repo, cfg)
       // a run started before the reset is no run of the fresh state: its late result must not pass it (runsAfterReset).
-      // A damaged state.json has nothing to keep.
-      let old: Saved | undefined
-      try { old = readState(repo) } catch { /* the reset repairs it */ }
+      // A damaged state.json has nothing to keep; a state of 1.2.x (version 2) is read for its runs and its taint.
+      let old: Saved | SavedV2 | undefined
+      try { old = readAnyState(repo) } catch { /* the reset repairs it */ }
       const runs = runsAfterReset(old?.runs)
       if (runs) s.runs = runs
       const dirty = dirtyTests(repo, cfg, snap)
       writeState(repo, s)
-      appendEvent(repo, {source: 'human:reset'})
+      // the log is append-only: the boundary entry names the kernel and whether the old state had tainted tests (null: unreadable)
+      appendEvent(repo, {source: 'human:reset', version: VERSION, kernel: MACHINE, prevTestsTainted: old ? old.kernel.scalars.testsTainted === 1 : null,
+        ...(old?.version === 2 ? {fromKernelVersion: 2} : {})})
       const warn = countDirtyTests(repo, s, dirty, 'reset:dirty-tests')
       return {code: 0, msg: ['Stopbar state reset: run the build and the full test suite again before a commit', ...warn].join('\n')}
     }
@@ -245,7 +268,7 @@ export function human(cmd: string, o: Opts): Out {
       // the human only (e.g. baseRef absorbed the change); the taint itself stays until reset or approve-tests (L2.2).
       // Read-only; a baseRef that no longer resolves fails closed, as in the hooks.
       const differs = decode(s.kernel).testsTainted && cfg.baseRef && cfg.baseRef !== 'HEAD' ? dirtyTests(repo, cfg, now).suspicious : null
-      return {code: 0, msg: o.has('json') ? JSON.stringify({version: VERSION, repo: repo.root, stateDir: repo.stateDir, config: cfg, stopGate: cfg.stopGate ?? 'block', ...(cfg.requireRun ? {requireRun: true} : {}), snapshot: s.snapshot, params: s.params, kernel: decode(s.kernel),
+      return {code: 0, msg: o.has('json') ? JSON.stringify({version: VERSION, kernelVersion: KERNEL_VERSION, repo: repo.root, stateDir: repo.stateDir, config: cfg, stopGate: cfg.stopGate ?? 'block', ...(cfg.requireRun ? {requireRun: true} : {}), snapshot: s.snapshot, params: s.params, kernel: decode(s.kernel),
         secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
         // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
         // so its pass in `kernel` allows no commit. commitAllowedNow: the same verdict as the status text and attest.
@@ -253,11 +276,19 @@ export function human(cmd: string, o: Opts): Out {
     }
     let res: Out
     if (cmd === 'approve-tests') {
+      // the revision is the suspicious revision (suspRev, kernel version 3): the count of suspicious test or test-config
+      // edits. An approval stays valid after code edits and is void after the next suspicious edit.
       const cur = decode(s.kernel)
-      const rev = o.int('rev', cur.treeRev)
+      const rev = o.int('rev', cur.suspRev)
       const after = humanStep(repo, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests')
-      res = after.decision === 'ALLOW' ? {code: 0, msg: `approved: test changes up to revision ${rev}; tainted=${after.testsTainted}`}
-        : {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current revision ${after.treeRev}`}
+      res = after.decision === 'ALLOW' ? {code: 0, msg: `approved: test changes up to suspicious revision ${rev}; tainted=${after.testsTainted}`}
+        : {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current suspicious revision ${after.suspRev}`}
+    } else if (cmd === 'clear-secret') {
+      const reason = o.get('reason')?.trim()
+      if (!reason) return {code: 1, msg: 'clear-secret needs --reason "<why the secret read is no secret>" (it goes to events.jsonl and attest)'}
+      const after = humanStep(repo, s, {op: 'CLEAR_SECRET'}, 'human:clear-secret', {reason})
+      res = after.decision === 'ALLOW' ? {code: 0, msg: `secret gate cleared (reason: ${reason}); secretTainted=${after.secretTainted}`}
+        : {code: 1, msg: 'refused: the session is halted; run `stopbar resume` first'}
     } else if (cmd === 'approve-shell') {
       const after = humanStep(repo, s, {op: 'APPROVE_SHELL'}, 'human:approve-shell')
       res = after.shellToken ? {code: 0, msg: 'approved: one risky or outbound call'} : {code: 1, msg: 'refused: the session is halted; run `stopbar resume` first'}

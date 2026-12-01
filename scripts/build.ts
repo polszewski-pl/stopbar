@@ -34,18 +34,17 @@ writeFileSync(join(DIST, 'kernel.gen.d.ts'), "// Types of dist/kernel.gen.js for
 
 // 2. the proven rule -> standalone step function, plus the codec between the wrapper's requests and the machine's numbers
 const kernelSrc = readFileSync(join(SRC, 'kernel.ts'))
-const {kernel} = await import(pathToFileURL(join(SRC, 'kernel.ts')).href)
+const {kernel, OPS} = await import(pathToFileURL(join(SRC, 'kernel.ts')).href)
 const {compileJs} = await import('gdp-wired/machine')
 const R = kernel('none')
 if (R.machine.name !== 'stopbar_kernel_none') throw new Error(`unexpected machine ${R.machine.name}`)
 const machineJs: string = compileJs(R.machine)
 
-const OPS = ['EDIT_CODE', 'EDIT_TEST', 'RUN_BUILD', 'RUN_TESTS', 'READ_SECRET', 'SHELL', 'APPROVE_TESTS', 'APPROVE_SHELL', 'RESUME', 'COMMIT']
 const P = {maxRetries: 2, cap: 9}
 const sample = {op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0}
 const inputs = R.machine.inputs.map((name: string) => {
   if (name === 'op') {
-    const idx = OPS.map((op) => R.encodeInput({...sample, op}, P).op)
+    const idx = OPS.map((op: string) => R.encodeInput({...sample, op}, P).op)
     if (idx.some((v: number, i: number) => v !== i)) throw new Error(`op encoding is not the expected order: ${idx}`)
     return {name, kind: 'oneOf', values: OPS}
   }

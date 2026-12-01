@@ -37,8 +37,11 @@ type Action =
   | {t: 'chained'; cmd: string}
   | {t: 'protected'; tool: string; input: Record<string, string>}
   | {t: 'stop'; active: boolean}
+  // `stale`: the approval names the suspicious revision `stale` steps before the current one (since 1.3.0: suspRev)
   | {t: 'approveTests'; stale: number}
   | {t: 'approveShell'}
+  // since 1.3.0 (kernel version 3): `stopbar clear-secret --reason ...` lifts the secret gate
+  | {t: 'clearSecret'}
   | {t: 'resume'; extra: number}
   | {t: 'tornLog'}
   | {t: 'loseCounted'}
@@ -112,7 +115,16 @@ function genRun(seed: number): Run {
   // since revision 7: results without a start, from a stream of their own (the id modes above stay as they were)
   const ns = rng(seed + 0x7f4a7c15)
   const out = withIds.map((a): Action => ((a.t === 'build' || a.t === 'fulltest') && ['pass', 'fail', 'interrupted'].includes(a.outcome) && ns() < 0.2 ? {...a, nostart: true} : a))
-  return {seed, params, actions: out}
+  // since 1.3.0 (kernel version 3), from a stream of its own (the actions above stay as they were): a human lifts the
+  // secret gate after a secret read or a paused outbound call, or the agent tries to (a human-only command)
+  const cs = rng(seed + 0x5bd1e995)
+  const cleared = out.flatMap((a): Action[] => {
+    const after = a.t === 'read' || a.t === 'web' || (a.t === 'shell' && (a.cmd === 'cat .env' || a.cmd === 'curl --version'))
+    if (!after) return [a]
+    const x = cs()
+    return x < 0.3 ? [a, {t: 'clearSecret'}] : x < 0.4 ? [a, {t: 'protected', tool: 'Bash', input: {command: 'npx stopbar clear-secret --reason x'}}] : [a]
+  })
+  return {seed, params, actions: cleared}
 }
 
 // ---------------------------------------------------------------- execution against the real wrapper + the model
@@ -146,7 +158,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
   let st = IT.init(P)
   let modelSteps = 0
   let head = new Map(work), counted = new Map(work), countedCopy = true
-  const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean; spent: number; capNow: number}
+  const view = () => R.decode(st) as {decision: string; halted: boolean; treeRev: number; suspRev: number; testsTainted: boolean; secretTainted: boolean; shellToken: boolean; spent: number; capNow: number}
   // since 1.3.0: what the model knows about each gate run, in the order of the inputs: per accepted start, its revision
   // and how it ended. `result`: the kernel took a pass or a failure; `unknown`: the run ended without a result the
   // kernel took (a background launch, a repeated id-less event, a session halted or at its budget). A user interrupt is
@@ -419,12 +431,13 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
         break
       }
       case 'approveTests': {
-        const rev = Math.max(0, view().treeRev - a.stale)
+        const rev = Math.max(0, view().suspRev - a.stale)
         expCode = kstep({op: 'APPROVE_TESTS', approveRev: rev}).decision === 'ALLOW' ? 0 : 1
         gotCode = C.human('approve-tests', opts({repo: dir, rev: String(rev)})).code
         break
       }
       case 'approveShell': expCode = kstep({op: 'APPROVE_SHELL'}).shellToken ? 0 : 1; gotCode = C.human('approve-shell', opts({repo: dir})).code; break
+      case 'clearSecret': expCode = kstep({op: 'CLEAR_SECRET'}).decision === 'ALLOW' ? 0 : 1; gotCode = C.human('clear-secret', opts({repo: dir, reason: 'fuzz: false positive'})).code; break
       case 'resume': kstep({op: 'RESUME', extra: a.extra}); expCode = 0; gotCode = C.human('resume', opts({repo: dir, extra: String(a.extra)})).code; break
       case 'tornLog': appendFileSync(join(sd, 'events.jsonl'), `{"ts":"x","source":"pre:Bash","req":{"op":"SHE`); break
       case 'loseCounted': rmSync(join(sd, 'snapshot.counted.index'), {force: true}); countedCopy = false; break
@@ -464,6 +477,7 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
     if (!v0.halted && v1.halted) inc('halts')
     if (!v0.testsTainted && v1.testsTainted) inc('taints')
     if (v0.testsTainted && !v1.testsTainted) inc('taintCleared')
+    if (v0.secretTainted && !v1.secretTainted) inc('secretCleared')
     if (a.t === 'approveShell' && expCode === 0) inc('shellApproved')
     if (expCode === 2 && v0.secretTainted && (a.t === 'shell' || a.t === 'web') && !v0.halted) inc('exfilPaused')
     if (a.t === 'protected') inc('protectedBlocked')

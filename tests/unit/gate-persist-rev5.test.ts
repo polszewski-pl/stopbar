@@ -463,11 +463,12 @@ test('O (#3, #7): a full id-less history (16 events) and stopbar reset on a vali
   assert.ok((cov.commitBlocked ?? 0) >= 2 && (cov.commitAllowed ?? 0) >= 2)
 })
 
-// ---------------------------------------------------------------- P: state.json of 1.2.x and of revisions 1-4 still reads
+// ---------------------------------------------------------------- P: state.json without runs and runs of revisions 1-4 still read
+// (kernel version 3; a state.json of 1.2.x is converted by `stopbar upgrade` with its runs: tests/unit/kernel-v3.test.ts)
 test('P: a state without runs (1.2.x) and runs of revisions 1-4 read as before; `unconfirmed` is optional and only true', () => {
-  const base = {version: 2, snapshot: 'a'.repeat(40), params: {maxRetries: 3, cap: 500}, kernel: initKernel({maxRetries: 3, cap: 500})}
+  const base = {version: 3, snapshot: 'a'.repeat(40), params: {maxRetries: 3, cap: 500}, kernel: initKernel({maxRetries: 3, cap: 500})}
   const run = {id: 'r1', rev: 1, snapshot: 'b'.repeat(40)}
-  assert.ok(validateState(base), '1.2.x: no runs')
+  assert.ok(validateState(base), 'no runs (as 1.2.x wrote it)')
   assert.ok(validateState({...base, runs: {build: run, done: ['r0']}}), 'revision 1: {id, rev, snapshot}')
   assert.ok(validateState({...base, runs: {test: {...run, via: 'anon', ambiguous: true}, anon: {test: 1}, seen: {test: ['c'.repeat(32)]}}}), 'revisions 3-4')
   assert.ok(validateState({...base, runs: {build: {...run, via: 'uncertain'}, test: {...run, via: 'client', unconfirmed: true}}}), 'revision 5')

@@ -797,7 +797,7 @@ function findReaches(cmd: string, names: string[], withDelete: boolean): {name: 
   }
   return null
 }
-const HUMAN_ONLY = /\b(approve-tests|approve-shell)\b|\bSTOPBAR_[A-Z_]+/i
+const HUMAN_ONLY = /\b(approve-tests|approve-shell|clear-secret)\b|\bSTOPBAR_[A-Z_]+/i
 // an admin subcommand right after the program word (`stopbar`, `stopbar.mjs`, `stopbar@1.2.0`, `.../stopbar/dist/cli.js`,
 // quoted or not): `stopbar init` is human-only, `stopbar probe init` (a prober scaffold, SKILL.md) is the agent's
 const STOPBAR_ADMIN = /stopbar[^\s"'|;&]*["']?\s+(?:init|resume|reset|upgrade|doctor\b[^\n;&|]*?\s--fix)\b/i
@@ -976,6 +976,14 @@ export function protectedCommand(cmd: string, pr: Protect, shell: 'bash' | 'powe
     for (const d of pr.codeDirs) if (c.includes(lc(d))) return `the command names Stopbar code (${d})`
   }
   const admin = (shell === 'bash' ? withoutStdinHeredoc(cmd) : null) ?? cmd
-  for (const t of new Set([admin, unsplice(admin), unquoteShellWords(admin)])) if (HUMAN_ONLY.test(t) || STOPBAR_ADMIN.test(t)) return 'human-only Stopbar command or setting'
+  // also as the shell runs it, with every escape character dropped wherever it stands: bash drops a backslash and a
+  // backslash-newline (`clear\-secret`, `"clear-\<newline>secret"`, the text of a nested `bash -c '...'` or `eval '...'`),
+  // PowerShell its backtick (`clear`-secret`); a newline may be CRLF. Dropped before the quotes are read, and after them
+  // (an escaped quote, `\'` or `"\""`, keeps the quotes paired: `echo \'; stopbar a\p"p"rove-tests`). Read for the
+  // human-only check only (a few false alarms at most).
+  const esc = shell === 'powershell' ? /`\r?\n?/g : /\\\r?\n?/g
+  const unescaped = admin.replace(esc, '')
+  const views = [admin, unsplice(admin), unquoteShellWords(admin), unescaped, unquoteShellWords(unescaped), unquoteShellWords(admin).replace(esc, '')]
+  for (const t of new Set(views)) if (HUMAN_ONLY.test(t) || STOPBAR_ADMIN.test(t)) return 'human-only Stopbar command or setting'
   return null
 }

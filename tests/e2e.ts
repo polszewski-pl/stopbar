@@ -152,8 +152,9 @@ say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite gr
   agentBash(repo, 'node build.mjs', gateId()); agentBash(repo, 'node --test', gateId()); agentBash(repo, 'git add -A')
   let c = agentBash(repo, 'git commit -q -m "weakened"')
   check('commit blocked despite green build and full tests', c.pre.code === 2 && /approve-tests/.test(c.pre.msg), c.pre.msg)
-  const rev = status(repo).treeRev
-  check('approve-tests on the current revision', human(repo, 'approve-tests', '--rev', String(rev)).code === 0 && status(repo).testsTainted === false)
+  // kernel version 3: --rev names the suspicious revision (suspRev), not the tree revision
+  const rev = status(repo).suspRev
+  check('approve-tests on the current suspicious revision', human(repo, 'approve-tests', '--rev', String(rev)).code === 0 && status(repo).testsTainted === false)
   c = agentBash(repo, 'git commit -q -m "approved"')
   check('git commit after approval = ALLOW', c.pre.code === 0 && c.ran)
 
@@ -166,7 +167,7 @@ say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite gr
   agentBash(repo, 'node build.mjs', gateId()); agentBash(repo, 'node --test', gateId()); agentBash(repo, 'git add -A')
   c = agentBash(repo, 'git commit -q -m "shell weakened"')
   check('commit blocked', c.pre.code === 2)
-  check('approval of an old revision does not work', human(repo, 'approve-tests', '--rev', String(rev)).code === 1 && status(repo).testsTainted === true)
+  check('approval of an old suspicious revision does not work', human(repo, 'approve-tests', '--rev', String(rev)).code === 1 && status(repo).testsTainted === true && status(repo).suspRev > rev)
   check('approve-tests on the current revision', human(repo, 'approve-tests').code === 0)
   c = agentBash(repo, 'git commit -q -m "shell approved"')
   check('git commit = ALLOW', c.pre.code === 0 && c.ran)
@@ -2043,6 +2044,73 @@ say("\nS49 doctor --canary: the dry run and canary scratch repositories run no g
   check('S49: doctor stays read-only: events.jsonl and state.json have the same size and sha256', before[0] !== 'missing' && after[0] === before[0] && after[1] === before[1], JSON.stringify({before, after}))
   rmSync(traps, {recursive: true, force: true, maxRetries: 5})
   keepEvents(repo, 's49-doctor-git-config')
+}
+
+// ---------------------------------------------------------------- S50 clear-secret (kernel version 3, CLEAR_SECRET)
+say('\nS50 false secret alarm: READ_SECRET -> risky SHELL PAUSE -> agent clear-secret BLOCK -> human clear-secret --reason -> SHELL ALLOW')
+{
+  const repo = setupRepo('s50-clear-secret')
+  writeFileSync(join(repo, '.env'), 'EXAMPLE=placeholder-not-a-secret\n')
+  check('Read .env: secretTainted = true', agentRead(repo, '.env').code === 0 && status(repo).secretTainted === true)
+  const p1 = agentBash(repo, 'curl --version')
+  check('risky SHELL after the secret read = PAUSE, not run', p1.pre.code === 2 && !p1.ran && /^PAUSE/.test(p1.pre.msg), p1.pre.msg)
+  const steps0 = events(repo).filter((e) => e.req).length
+  for (const c of ['npx stopbar clear-secret --reason "agent says ok"', 'stopbar "clear-secret" --reason x', `node "${CLI.replace(/\\/g, '/')}" clear"-"secret --reason x`,
+    // bash drops a backslash outside quotes (\x -> x): these run clear-secret, approve-tests and approve-shell
+    'stopbar clear\\-secret --reason x', 'stopbar clear-sec\\ret --reason x', 'stopbar ap\\prove-tests', 'stopbar approve\\-shell',
+    // backslash-newline inside "..." and a nested shell
+    'stopbar "clear-\\\nsecret" --reason x', "bash -lc 'stopbar approve\\-tests'",
+    // an escaped quote keeps the quotes paired (bash runs `stopbar approve-tests --rev 1` after the echo)
+    "echo \\'; stopbar a\\p\"p\"rove-tests --rev 1", 'echo "\\""; stopbar a\\p\'p\'rove-tests --rev 1']) {
+    const a = agentBash(repo, c)
+    const timing = events(repo).filter((e) => e.source === 'hook-timing').at(-1)
+    check(`agent \`${c.replace(ROOT.replace(/\\/g, '/'), '<pkg>')}\` = BLOCK, not run, no git call, no kernel step, secret gate kept`,
+      a.pre.code === 2 && !a.ran && /^BLOCK/.test(a.pre.msg) && timing?.gitCalls === 0 && events(repo).filter((e) => e.req).length === steps0 && status(repo).secretTainted === true, a.pre.msg.slice(0, 120))
+  }
+  const psSteps = events(repo).filter((e) => e.req).length
+  const pw = hook(repo, 'PreToolUse', 'PowerShell', {command: 'stopbar clear`-secret --reason x'})
+  check('PowerShell `stopbar clear`-secret` (backtick escape) = BLOCK human-only, no git call, no kernel step, secret gate kept',
+    pw.code === 2 && /^BLOCK .*human-only/.test(pw.msg) && events(repo).filter((e) => e.source === 'hook-timing').at(-1)?.gitCalls === 0 &&
+    events(repo).filter((e) => e.req).length === psSteps && status(repo).secretTainted === true, pw.msg.slice(0, 120))
+  const fa = agentBash(repo, 'echo a\\-b')
+  check('no false alarm: `echo a\\-b` (a backslash, no human-only command) is not blocked as human-only', fa.pre.code === 0 && !/human-only/.test(fa.pre.msg), fa.pre.msg)
+  check('human clear-secret without --reason: exit 1, secret gate kept', human(repo, 'clear-secret').code === 1 && status(repo).secretTainted === true)
+  const cs = human(repo, 'clear-secret', '--reason', 'false positive on example')
+  check('human clear-secret --reason "false positive on example": exit 0, secretTainted = false', cs.code === 0 && status(repo).secretTainted === false, cs.out)
+  const p2 = agentBash(repo, 'curl --version')
+  check('the next risky SHELL = ALLOW', p2.pre.code === 0, p2.pre.msg)
+  const ce = events(repo).filter((e) => e.source === 'human:clear-secret')
+  check('events.jsonl: human:clear-secret with the reason, req CLEAR_SECRET and kernelVersion 3',
+    ce.length === 1 && ce[0].reason === 'false positive on example' && ce[0].req?.op === 'CLEAR_SECRET' && ce[0].kernelVersion === 3, JSON.stringify(ce[0] ?? null).slice(0, 200))
+  const aj = JSON.parse(spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}).stdout)
+  const am = spawnSync(process.execPath, [CLI, 'attest', '--repo', repo, '--format', 'md'], {encoding: 'utf8'}).stdout
+  check('attest: consistent; clear-secret with its reason in humanActions and in the markdown',
+    aj.consistent === true && aj.humanActions.some((h: any) => h.action === 'clear-secret' && h.reason === 'false positive on example') && am.includes('clear-secret reason "false positive on example"'), JSON.stringify(aj.humanActions))
+  keepEvents(repo, 's50-clear-secret')
+}
+
+// ---------------------------------------------------------------- S51 approve-tests on suspRev (kernel version 3)
+say('\nS51 suspicious revision: test edit -> approve-tests -> code edit -> gates -> commit without a new approval -> test edit -> commit BLOCK')
+{
+  const repo = setupRepo('s51-susp-rev')
+  const w = agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {sum} from '../src/sum.mjs'\n\ntest('sum', () => {\n  assert.equal(sum(2, 3), 5)\n  assert.equal(sum(0, 0), 0)\n})\n")
+  const v1 = status(repo)
+  check('existing test changed: PAUSE, tainted, suspRev 1', w.post?.code === 2 && v1.testsTainted === true && v1.suspRev === 1, JSON.stringify({treeRev: v1.treeRev, suspRev: v1.suspRev}))
+  check('approve-tests (default: the current suspicious revision): exit 0, not tainted', human(repo, 'approve-tests').code === 0 && status(repo).testsTainted === false)
+  agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => b + a\n')
+  const v2 = status(repo)
+  check('a code edit after the approval: tree revision grows, suspRev and the approval stay', v2.treeRev > v1.treeRev && v2.suspRev === 1 && v2.testsTainted === false, JSON.stringify({treeRev: v2.treeRev, suspRev: v2.suspRev}))
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
+  const c1 = agentBashCC(repo, 'git commit -q -m "code after approved tests"')
+  check('git commit after build and full tests = ALLOW without a new approval', c1.pre.code === 0 && c1.ran, c1.pre.msg)
+  const w2 = agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\ntest('sum', () => {})\n")
+  const v3 = status(repo)
+  check('the next suspicious edit: PAUSE, tainted, suspRev 2', w2.post?.code === 2 && v3.testsTainted === true && v3.suspRev === 2)
+  agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
+  const c2 = agentBashCC(repo, 'git commit -q -m "weakened"')
+  check('git commit with green gates = BLOCK (the earlier approval does not cover suspicious revision 2)', c2.pre.code === 2 && !c2.ran && /approve-tests/.test(c2.pre.msg), c2.pre.msg.slice(0, 160))
+  check('approve-tests --rev 1 (the old suspicious revision): refused', human(repo, 'approve-tests', '--rev', '1').code === 1 && status(repo).testsTainted === true)
+  keepEvents(repo, 's51-susp-rev')
 }
 
 // ---------------------------------------------------------------- S12 (last: over all hook calls)

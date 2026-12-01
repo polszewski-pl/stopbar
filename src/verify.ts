@@ -1,20 +1,21 @@
-// `stopbar prove` (alias `verify`): the inductive proof of src/kernel.ts, the 10 mutants (each must fall with a counterexample run),
-// and the link between the proven rule and the step function the hooks run (dist/kernel.gen.js).
+// `stopbar prove` (alias `verify`): the inductive proof of src/kernel.ts, the 13 mutants (each must fall with a counterexample run),
+// the link between the proven rule and the step function the hooks run (dist/kernel.gen.js), and the Lean export in proofs/.
 // Loads gdp-wired (the prover); hooks never do.
 import {createHash} from 'node:crypto'
-import {existsSync, readFileSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import * as G from './kernel.gen.js'
+// the op codes of the rule: the tuple src/kernel.ts exports (scripts/build.ts reads the same one), not a copy
+import {OPS} from './kernel.ts'
 import {PKG_ROOT} from './pkg.ts'
 
-const OPS = ['EDIT_CODE', 'EDIT_TEST', 'RUN_BUILD', 'RUN_TESTS', 'READ_SECRET', 'SHELL', 'APPROVE_TESTS', 'APPROVE_SHELL', 'RESUME', 'COMMIT']
 const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex')
 
 /** Random requests inside the rule's assumption (human actions cost nothing). */
 export function randomRequest(rnd: () => number) {
   const op = OPS[Math.floor(rnd() * OPS.length)]
-  const human = op === 'APPROVE_TESTS' || op === 'APPROVE_SHELL' || op === 'RESUME'
+  const human = op === 'APPROVE_TESTS' || op === 'APPROVE_SHELL' || op === 'RESUME' || op === 'CLEAR_SECRET'
   const b = () => rnd() < 0.5
   return {op, cost: human ? 0 : Math.floor(rnd() * 4), passed: b(), fullSuite: b(), suspicious: b(), risky: b(), treeChanged: b(),
     approveRev: Math.floor(rnd() * 6), extra: Math.floor(rnd() * 5)}
@@ -77,11 +78,15 @@ export const KNOWN_RUNS: Record<string, {params: {maxRetries: number; cap: numbe
   M2: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'EDIT_TEST', suspicious: true}, {op: 'RUN_TESTS', passed: true, fullSuite: true}]},
   M3: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'READ_SECRET'}, {op: 'EDIT_CODE'}]},
   M3b: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'READ_SECRET'}, {op: 'SHELL', risky: true}]},
+  M3c: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'READ_SECRET'}, {op: 'RUN_TESTS'}]},
   M4: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'RUN_TESTS', fullSuite: true}, {op: 'RUN_BUILD', passed: true}, {op: 'RUN_TESTS', fullSuite: true}]},
   M4b: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'RUN_TESTS'}, {op: 'RUN_TESTS', passed: true}, {op: 'RUN_TESTS'}]},
   M5: {params: {maxRetries: 2, cap: 3}, trace: [{op: 'RUN_BUILD', cost: 3, passed: true}, {op: 'APPROVE_SHELL'}]},
   M6: {params: {maxRetries: 1, cap: 1}, trace: [{op: 'SHELL', suspicious: true, treeChanged: true}, {op: 'RUN_TESTS', passed: true, fullSuite: true}, {op: 'APPROVE_TESTS', approveRev: 0}, {op: 'RUN_BUILD', passed: true}, {op: 'COMMIT'}]},
+  M6b: {params: {maxRetries: 2, cap: 100}, trace: [{op: 'EDIT_TEST', suspicious: true}, {op: 'APPROVE_TESTS', approveRev: 1}, {op: 'EDIT_TEST', suspicious: true},
+    {op: 'APPROVE_TESTS', approveRev: 1}, {op: 'RUN_BUILD', passed: true}, {op: 'RUN_TESTS', passed: true, fullSuite: true}, {op: 'COMMIT'}]},
   M7: {params: {maxRetries: 2, cap: 3}, trace: [{op: 'RUN_BUILD', cost: 3, passed: true}, {op: 'APPROVE_SHELL'}]},
+  M8: {params: {maxRetries: 2, cap: 3}, trace: [{op: 'READ_SECRET'}, {op: 'RUN_BUILD', cost: 3, passed: true}, {op: 'CLEAR_SECRET'}]},
 }
 type Named = {name: string}
 const show = (q: Record<string, unknown>) => {
@@ -89,7 +94,36 @@ const show = (q: Record<string, unknown>) => {
   return flags.length ? `${q.op}(${flags.join(',')})` : String(q.op)
 }
 
-export async function verify(o: {out?: string; lean?: string; log?: (s: string) => void} = {}) {
+// ---------------------------------------------------------------- Lean export in proofs/
+const LEAN_TITLE = 'Stopbar kernel (gdp-wired 0.60.0)'
+/** The files proofs/ keeps of the Lean project; the other files are gdp-wired's library, pinned by PROJECT.sha256. */
+export const PROOF_FILES = ['StopbarKernel.lean', 'lean-toolchain', 'lakefile.lean'] as const
+/** The Lean project of the unmutated kernel as gdp-wired 0.60.0 exports it (toLean + leanProject). */
+export async function leanFiles(): Promise<Record<string, string>> {
+  const {k} = await loadKernel()
+  const {toLean, leanProject} = await import('gdp-wired/lean')
+  const r = k.kernel('none'), {laws: L, stepLaws: S} = k.laws(r)
+  const text = toLean([{id: 'stopbar_kernel', machine: r.machine, laws: [...L, ...k.lemmas(r)], stepLaws: S}], {title: LEAN_TITLE})
+  return leanProject(text, {name: 'StopbarKernel'})
+}
+const projectSha = (files: Record<string, string>) => Object.keys(files).sort().map((f) => `${sha(files[f])}  ${f}`).join('\n') + '\n'
+/** proofs/ equals the regenerated Lean project byte for byte, and no file of the project has a `sorry`. */
+export async function checkProofs(dir = join(PKG_ROOT, 'proofs')): Promise<{ok: boolean; dir: string; stale: string[]; sorry: string[]; mainSha256: string}> {
+  const files = await leanFiles()
+  const want: Record<string, string> = {...Object.fromEntries(PROOF_FILES.map((f) => [f, files[f]])), 'PROJECT.sha256': projectSha(files)}
+  const stale = Object.keys(want).filter((f) => !existsSync(join(dir, f)) || readFileSync(join(dir, f), 'utf8') !== want[f])
+  const sorry = Object.keys(files).filter((f) => /\bsorry\b/.test(files[f]))
+  return {ok: stale.length === 0 && sorry.length === 0, dir, stale, sorry, mainSha256: sha(files['StopbarKernel.lean'])}
+}
+/** Writes proofs/ from the regenerated Lean project (`prove --write-proofs`, after a change of src/kernel.ts). */
+export async function writeProofs(dir = join(PKG_ROOT, 'proofs')) {
+  const files = await leanFiles()
+  mkdirSync(dir, {recursive: true})
+  for (const f of PROOF_FILES) writeFileSync(join(dir, f), files[f])
+  writeFileSync(join(dir, 'PROJECT.sha256'), projectSha(files))
+}
+
+export async function verify(o: {out?: string; lean?: string; writeProofs?: boolean; log?: (s: string) => void} = {}) {
   const log = o.log ?? ((s: string) => process.stdout.write(s + '\n'))
   const {k, gw} = await loadKernel()
   const {kernel, laws, lemmas, MUTANTS} = k
@@ -100,6 +134,11 @@ export async function verify(o: {out?: string; lean?: string; log?: (s: string) 
   const generated = await checkGenerated()
   log(`   machine ${generated.machineName}: same compileJs output=${generated.sameMachine}, kernel.ts hash matches=${generated.sameSource}, ` +
     `differential ${generated.differential.steps} steps, mismatches=${generated.differential.mismatches}`)
+
+  if (o.writeProofs) await writeProofs()
+  const proofs = await checkProofs()
+  log(`   proofs/ (${PROOF_FILES.join(', ')}, PROJECT.sha256) equals the Lean export: ${proofs.stale.length === 0}` +
+    `${proofs.stale.length ? ` (stale: ${proofs.stale.join(', ')}; run prove --write-proofs)` : ''}; sorry: ${proofs.sorry.length}; StopbarKernel.lean sha256 ${proofs.mainSha256}`)
 
   log('2. inductive proof of the original kernel (laws + lemmas I1-I5)')
   let original: {proven: unknown; checked: unknown; stuck: unknown; goal: unknown; why: unknown; ms: number; laws: string[]; stepLaws: string[]}
@@ -144,7 +183,7 @@ export async function verify(o: {out?: string; lean?: string; log?: (s: string) 
   if (o.lean) {
     const {toLean} = await import('gdp-wired/lean')
     const r = kernel('none'), {laws: L, stepLaws: S} = laws(r)
-    const text = toLean([{id: 'stopbar_kernel', machine: r.machine, laws: [...L, ...lemmas(r)], stepLaws: S}], {title: 'Stopbar kernel (gdp-wired 0.60.0)'})
+    const text = toLean([{id: 'stopbar_kernel', machine: r.machine, laws: [...L, ...lemmas(r)], stepLaws: S}], {title: LEAN_TITLE})
     writeFileSync(o.lean, text)
     lean = {file: o.lean, lines: text.split('\n').length, theorems: (text.match(/^\s*theorem\s/gm) ?? []).length, sorry: (text.match(/\bsorry\b/g) ?? []).length, leanChecked: false}
     log(`4. Lean export ${o.lean}: ${lean.lines} lines, ${lean.theorems} theorems, ${lean.sorry} sorry (not checked by Lean here)`)
@@ -152,9 +191,9 @@ export async function verify(o: {out?: string; lean?: string; log?: (s: string) 
 
   const killed = Object.values(mutants).filter((x) => x.killed).length
   const total = Object.keys(mutants).length
-  const ok = generated.ok && original.proven === true && original.checked === true && killed === total && total === 10
-  const summary = `original proven=${original.proven} checked=${original.checked}; mutants killed ${killed}/${total}; generated step ok=${generated.ok}`
-  const out = {...head, generated, original, mutants, ...(lean ? {lean} : {}), ok, summary}
+  const ok = generated.ok && proofs.ok && original.proven === true && original.checked === true && killed === total && total === 13
+  const summary = `original proven=${original.proven} checked=${original.checked}; mutants killed ${killed}/${total}; generated step ok=${generated.ok}; proofs/ ok=${proofs.ok}`
+  const out = {...head, generated, proofs, original, mutants, ...(lean ? {lean} : {}), ok, summary}
   log(`RESULT: ${out.ok ? 'PASS' : 'FAIL'}: ${out.summary}`)
   if (o.out) writeFileSync(o.out, JSON.stringify(out, null, 1) + '\n')
   return out

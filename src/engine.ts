@@ -5,7 +5,7 @@
 import * as G from './kernel.gen.js'
 import type {KState} from './store.ts'
 
-export type Op = 'EDIT_CODE' | 'EDIT_TEST' | 'RUN_BUILD' | 'RUN_TESTS' | 'READ_SECRET' | 'SHELL' | 'APPROVE_TESTS' | 'APPROVE_SHELL' | 'RESUME' | 'COMMIT'
+export type Op = 'EDIT_CODE' | 'EDIT_TEST' | 'RUN_BUILD' | 'RUN_TESTS' | 'READ_SECRET' | 'SHELL' | 'APPROVE_TESTS' | 'APPROVE_SHELL' | 'RESUME' | 'COMMIT' | 'CLEAR_SECRET'
 export type Req = {op: Op; cost?: number; passed?: boolean; fullSuite?: boolean; suspicious?: boolean; risky?: boolean; treeChanged?: boolean; approveRev?: number; extra?: number}
 export type View = Record<string, any> & {decision: 'ALLOW' | 'BLOCK' | 'PAUSE'; halted: boolean; treeRev: number}
 export type Params = {maxRetries: number; cap: number}

@@ -6,6 +6,9 @@ import {CODEC} from './kernel.gen.js'
 import {FailClosed, type Repo} from './repo.ts'
 
 export const VERSION = '1.2.3'
+/** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
+ *  1.2.x wrote state version 2 and log entries without kernelVersion. */
+export const KERNEL_VERSION = 3
 export type KState = {scalars: Record<string, number>; maps: Record<string, unknown>}
 export type Gate = 'build' | 'test'
 /** Who started a gate run, so how its result is matched: `client` a PreToolUse with a tool_use_id, `anon` a PreToolUse
@@ -26,7 +29,12 @@ export type GateRun = {id: string; rev: number; snapshot: string; via?: RunVia; 
 export type Runs = {build?: GateRun; test?: GateRun; done?: string[]; anon?: {build?: number; test?: number}; seen?: {build?: string[]; test?: string[]}}
 const RUN_VIA: readonly string[] = ['client', 'anon', 'run', 'uncertain']
 const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous', 'unconfirmed']
-export type Saved = {version: 2; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs}
+export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs}
+/** The kernel fields of a state.json of 1.2.x (version 2): no suspRev, gSuspRev; gMaxSusp, gone since version 3. */
+export const V2_FIELDS: readonly string[] = ['treeRev', 'buildOkRev', 'testsOkRev', 'testsTainted', 'secretTainted', 'shellToken', 'buildFails', 'testFails', 'spent', 'capNow',
+  'halted', 'decision', 'commitExecuted', 'gRev', 'gBuildOk', 'gTestsOk', 'gMaxSusp', 'gMaxAppr', 'gBuildFails', 'gTestFails']
+export type SavedV2 = Omit<Saved, 'version'> & {version: 2}
+const V2_HINT = 'state.json of Stopbar 1.2.x (kernel version 2): the hooks do not migrate it; a human runs `stopbar upgrade` (kernel version 3; with tainted tests: `stopbar reset`)'
 export const MAX_DONE_RUNS = 16
 
 const files = (r: Repo) => ({
@@ -100,18 +108,23 @@ function atomicWrite(f: string, data: string) {
 }
 
 const isNat = (x: unknown) => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
-export function validateState(s: unknown): Saved {
+export function validateState(s: unknown): Saved { return validate(s, KERNEL_VERSION) as Saved }
+/** A state.json of 1.2.x (version 2) with its own kernel fields: read only by `stopbar upgrade` and `stopbar reset`. */
+export function validateStateV2(s: unknown): SavedV2 { return validate(s, 2) as SavedV2 }
+function validate(s: unknown, version: 2 | 3): Saved | SavedV2 {
   const bad = (why: string): never => { throw new Error(why) }
   if (!s || typeof s !== 'object') bad('not an object')
-  const o = s as Saved
-  if (o.version !== 2) bad(`version must be 2, got ${JSON.stringify(o.version)}`)
+  const o = s as Saved | SavedV2
+  if (o.version !== version) bad(`version must be ${version}, got ${JSON.stringify(o.version)}`)
   if (typeof o.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(o.snapshot)) bad('snapshot must be a git tree id')
   if (!o.params || !isNat(o.params.maxRetries) || !isNat(o.params.cap) || o.params.maxRetries < 1 || o.params.cap < 1) bad('params.maxRetries and params.cap must be integers >= 1')
   const k = o.kernel
   if (!k || typeof k !== 'object' || !k.scalars || typeof k.scalars !== 'object' || !k.maps || typeof k.maps !== 'object') bad('kernel must hold scalars and maps')
-  const names = CODEC.state.map((f) => f.name)
+  // version 2 has the fields of 1.2.x; its bool and oneOf fields are those of version 3 (same names, same kinds)
+  const fields = version === 2 ? V2_FIELDS.map((name) => CODEC.state.find((f) => f.name === name) ?? {name, kind: 'nat' as const}) : CODEC.state
+  const names = fields.map((f) => f.name)
   for (const name of Object.keys(k.scalars)) if (!names.includes(name)) bad(`unknown kernel field ${name}`)
-  for (const f of CODEC.state) {
+  for (const f of fields) {
     const v = k.scalars[f.name]
     if (!isNat(v)) bad(`kernel field ${f.name} must be a natural number`)
     if (f.kind === 'bool' && v > 1) bad(`kernel field ${f.name} must be 0 or 1`)
@@ -147,24 +160,35 @@ export function validateState(s: unknown): Saved {
   }
   return o
 }
-export function readState(r: Repo): Saved {
+const RESET_FIX = 'a human runs `stopbar reset` (fresh kernel state; the event log is kept) and re-runs the build and the full test suite'
+function parseState(r: Repo): unknown {
   const f = files(r).state
-  const fix = 'a human runs `stopbar reset` (fresh kernel state; the event log is kept) and re-runs the build and the full test suite'
-  if (!existsSync(f)) throw new FailClosed(`state.json is missing: ${f}`, fix)
+  if (!existsSync(f)) throw new FailClosed(`state.json is missing: ${f}`, RESET_FIX)
   const raw = readFileSync(f, 'utf8')
-  if (!raw.trim()) throw new FailClosed(`state.json is empty: ${f}`, fix)
-  let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch (e) { throw new FailClosed(`state.json is not valid JSON (${(e as Error).message}): ${f}`, fix) }
-  try { return validateState(parsed) } catch (e) { throw new FailClosed(`state.json is invalid: ${(e as Error).message}: ${f}`, fix) }
+  if (!raw.trim()) throw new FailClosed(`state.json is empty: ${f}`, RESET_FIX)
+  try { return JSON.parse(raw) } catch (e) { throw new FailClosed(`state.json is not valid JSON (${(e as Error).message}): ${f}`, RESET_FIX) }
+}
+const isV2 = (x: unknown) => !!x && typeof x === 'object' && (x as {version?: unknown}).version === 2
+/** The state of kernel version 3. A state of 1.2.x (version 2) fails closed with `stopbar upgrade`: never migrated here. */
+export function readState(r: Repo): Saved {
+  const parsed = parseState(r), f = files(r).state
+  if (isV2(parsed)) throw new FailClosed(`${V2_HINT}: ${f}`, 'a human runs `stopbar upgrade` (state with tainted tests: `stopbar reset`)')
+  try { return validateState(parsed) } catch (e) { throw new FailClosed(`state.json is invalid: ${(e as Error).message}: ${f}`, RESET_FIX) }
+}
+/** For `stopbar upgrade` and `stopbar reset`: the state as saved, of kernel version 3 or of 1.2.x (version 2). */
+export function readAnyState(r: Repo): Saved | SavedV2 {
+  const parsed = parseState(r), f = files(r).state
+  try { return isV2(parsed) ? validateStateV2(parsed) : validateState(parsed) } catch (e) { throw new FailClosed(`state.json is invalid: ${(e as Error).message}: ${f}`, RESET_FIX) }
 }
 export function writeState(r: Repo, s: Saved) { atomicWrite(files(r).state, JSON.stringify(s)) }
 
 // ---------------------------------------------------------------- event log
-/** Appends one JSON line. If the last line was torn (a crash mid-write left no final newline), a newline goes first,
- *  so the torn fragment stays a line of its own and the new entry is never glued onto it. Call under the lock. */
+/** Appends one JSON line with the kernel version (kernelVersion: 3). If the last line was torn (a crash mid-write left
+ *  no final newline), a newline goes first, so the torn fragment stays a line of its own and the new entry is never glued
+ *  onto it. The file is append-only: no command rewrites or truncates it. Call under the lock. */
 export function appendEvent(r: Repo, entry: Record<string, unknown>) {
   const f = files(r).events
-  const line = JSON.stringify({ts: new Date().toISOString(), ...entry}) + '\n'
+  const line = JSON.stringify({ts: new Date().toISOString(), kernelVersion: KERNEL_VERSION, ...entry}) + '\n'
   const fd = openSync(f, 'a+')
   try {
     const size = fstatSync(fd).size
@@ -179,7 +203,9 @@ export function appendEvent(r: Repo, entry: Record<string, unknown>) {
 }
 
 /** One parsed line of events.jsonl: the fields read by status, doctor and attest are typed; the rest stay unknown. */
-export type EventEntry = {source?: string; req?: {op?: string}; secretTainted?: boolean; treeRev?: number; secret?: {pattern: string; path: string; tool: string}; [k: string]: unknown}
+/** `kernelVersion`: 3 on every entry since 1.3.0; absent on the entries of 1.2.x (kernelVersionOf gives 'none'). */
+export type EventEntry = {source?: string; kernelVersion?: number; req?: {op?: string}; secretTainted?: boolean; treeRev?: number; secret?: {pattern: string; path: string; tool: string}; [k: string]: unknown}
+export const kernelVersionOf = (e: {kernelVersion?: unknown}): string => (typeof e.kernelVersion === 'number' ? String(e.kernelVersion) : 'none')
 export type EventLog = {events: EventEntry[]; torn: {line: number; text: string}[]}
 export function readEvents(r: Repo): EventLog {
   const f = files(r).events

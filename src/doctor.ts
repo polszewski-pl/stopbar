@@ -371,7 +371,7 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
       checkWslBash([cfg.buildCmd, cfg.fullTestCmd], add)
       try {
         const s = readState(repo), v = decode(s.kernel)
-        add(v.halted ? 'WARN' : 'OK', 'state.json', `revision ${v.treeRev}; ${v.halted ? 'HALTED' : 'running'}; spent ${v.spent}/${v.capNow}; tainted ${v.testsTainted}`)
+        add(v.halted ? 'WARN' : 'OK', 'state.json', `kernel version ${s.version}; revision ${v.treeRev}; ${v.halted ? 'HALTED' : 'running'}; spent ${v.spent}/${v.capNow}; tainted ${v.testsTainted} (suspicious revision ${v.suspRev}, approve-tests --rev names it); secret gate ${v.secretTainted}`)
         if (s.params.maxRetries !== cfg.maxRetries || s.params.cap !== cfg.cap) add('WARN', 'state.json', `state params ${JSON.stringify(s.params)} differ from config; a human runs \`stopbar reset\` to apply the config`)
       } catch (e) { add('FAIL', 'state.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }

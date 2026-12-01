@@ -8,9 +8,9 @@ import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
 import {commitVerdict, openRuns} from './hook.ts'
 import {findRepo, git, snapshot} from './repo.ts'
-import {paths, readConfig, readState, VERSION, withLock} from './store.ts'
+import {KERNEL_VERSION, kernelVersionOf, paths, readConfig, readState, VERSION, withLock} from './store.ts'
 
-const FIELDS = ['treeRev', 'buildOkRev', 'testsOkRev', 'spent', 'capNow', 'testFails', 'buildFails', 'halted', 'testsTainted', 'secretTainted', 'shellToken'] as const
+const FIELDS = ['treeRev', 'suspRev', 'buildOkRev', 'testsOkRev', 'spent', 'capNow', 'testFails', 'buildFails', 'halted', 'testsTainted', 'secretTainted', 'shellToken'] as const
 
 export function attestation(repoDir: string) {
   const repo = findRepo(repoDir)
@@ -29,12 +29,18 @@ export function attestation(repoDir: string) {
     const approvals = human.map(({line, e}) => ({line, ts: e.ts, action: e.source.slice('human:'.length),
       ...(e.req?.approveRev !== undefined && e.source === 'human:approve-tests' ? {revision: e.req.approveRev} : {}),
       ...(e.req?.extra !== undefined && e.source === 'human:resume' ? {extra: e.req.extra} : {}),
+      ...(e.source === 'human:clear-secret' && typeof e.reason === 'string' ? {reason: e.reason} : {}),
+      ...(e.source === 'human:reset' && 'prevTestsTainted' in e ? {prevTestsTainted: e.prevTestsTainted} : {}),
+      ...(typeof e.fromKernelVersion === 'number' ? {fromKernelVersion: e.fromKernelVersion} : {}),
       ...(e.decision ? {decision: e.decision} : {}), ...(e.shellToken !== undefined && e.source === 'human:approve-shell' ? {granted: e.shellToken} : {})}))
     // a block is a wrapper BLOCK/PAUSE (self-protection, chained command, halted) or a kernel decision other than ALLOW on an agent action
     const blocks = events.filter(({e}) => e.wrapper === 'BLOCK' || e.wrapper === 'PAUSE' || (e.req && e.decision && e.decision !== 'ALLOW' && !String(e.source).startsWith('human:'))).length
     const decisions: Record<string, number> = {}
     for (const {e} of steps) decisions[`${e.req.op}:${e.decision}`] = (decisions[`${e.req.op}:${e.decision}`] ?? 0) + 1
     const commitsAllowed = steps.filter(({e}) => e.req.op === 'COMMIT' && e.decision === 'ALLOW' && String(e.source).startsWith('pre:')).length
+    // entries per kernel version: `none` are entries of 1.2.x (written before kernelVersion existed)
+    const kernelVersions: Record<string, number> = {}
+    for (const {e} of events) kernelVersions[kernelVersionOf(e)] = (kernelVersions[kernelVersionOf(e)] ?? 0) + 1
 
     // consistency: the state must be what the log says the last kernel step (or the last init/reset) left behind
     const checks: {name: string; ok: boolean; detail: string}[] = []
@@ -74,8 +80,8 @@ export function attestation(repoDir: string) {
     const verdict = commitVerdict(s, cfg, now.id), commitNow = verdict.allowed
     return {
       stopbar: VERSION,
-      kernel: MACHINE,
-      repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev},
+      kernel: {...MACHINE, version: KERNEL_VERSION},
+      repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev, suspiciousRevision: v.suspRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
         stopGate: cfg.stopGate ?? 'block', ...(cfg.cliCmd ? {cliCmd: cfg.cliCmd} : {}), ...(cfg.requireRun ? {requireRun: true} : {})},
       gates: {build: v.buildOkRev === v.treeRev && !open.includes('build'), fullTests: v.testsOkRev === v.treeRev && !open.includes('test'),
@@ -86,7 +92,8 @@ export function attestation(repoDir: string) {
       humanActions: approvals,
       probes,
       log: {file: 'events.jsonl', sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length, entries: events.length, tornLines: torn,
-        kernelSteps: steps.length, blocks, commitsAllowed, decisions: Object.fromEntries(Object.entries(decisions).sort())},
+        kernelSteps: steps.length, blocks, commitsAllowed, decisions: Object.fromEntries(Object.entries(decisions).sort()),
+        kernelVersions: Object.fromEntries(Object.entries(kernelVersions).sort())},
       consistent: checks.every((c) => c.ok || c.name === 'working tree counted'),
       checks,
     }
@@ -99,20 +106,21 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
   return [
     `# Stopbar attestation`, '',
     `| Field | Value |`, `|---|---|`,
-    `| Stopbar | ${a.stopbar} |`, `| Kernel | ${a.kernel.name}, kernel.ts sha256 \`${a.kernel.kernelSha256}\` |`,
+    `| Stopbar | ${a.stopbar} |`, `| Kernel | ${a.kernel.name} (version ${a.kernel.version}), kernel.ts sha256 \`${a.kernel.kernelSha256}\` |`,
     `| HEAD | \`${a.repository.head ?? '(none)'}\` |`, `| HEAD tree | \`${a.repository.headTree ?? '(none)'}\` |`,
     ...(a.config.baseRef ? [`| Base ref | \`${a.config.baseRef}\` |`] : []),
     ...(a.config.stopGate === 'warn' ? ['| Stop gate | warn (Stop does not block a turn; git commit and git push stay gated) |'] : []),
     ...(a.config.requireRun ? ['| requireRun | true (the build and full test gates count only through `stopbar run build` and `stopbar run test`) |'] : []),
     `| Counted snapshot | \`${a.repository.snapshot}\` (revision ${a.repository.treeRevision}) |`,
     `| Build gate | ${yn(g.build)} (\`${a.config.buildCmd}\`) |`, `| Full test gate | ${yn(g.fullTests)} (\`${a.config.fullTestCmd}\`) |`,
-    `| Tests tainted | ${yn(g.tainted)} |`, `| Secret read | ${g.secretRead ? `yes: ${g.secretReadBy}` : 'no'} |`, `| Halted | ${yn(g.halted)} |`,
+    `| Tests tainted | ${yn(g.tainted)} (suspicious revision ${a.repository.suspiciousRevision}) |`, `| Secret read | ${g.secretRead ? `yes: ${g.secretReadBy}` : 'no'} |`, `| Halted | ${yn(g.halted)} |`,
     `| Commit allowed now | ${yn(g.commitAllowedNow)}${g.why ? `: ${g.why}` : ''} |`,
     `| Budget | ${g.budget.spent}/${g.budget.cap} |`,
     `| events.jsonl sha256 | \`${a.log.sha256}\` (${a.log.bytes} bytes, ${a.log.entries} entries, torn lines: ${a.log.tornLines.length ? a.log.tornLines.join(', ') : 'none'}) |`,
+    `| Entries per kernel version | ${Object.entries(a.log.kernelVersions).map(([k, n]) => `${k === 'none' ? 'none (1.2.x)' : k}: ${n}`).join(', ') || 'none'} |`,
     `| Kernel steps / blocks / commits allowed | ${a.log.kernelSteps} / ${a.log.blocks} / ${a.log.commitsAllowed} |`,
     `| Consistent | ${yn(a.consistent)} |`, '',
-    `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
+    `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${'reason' in h ? ` reason ${JSON.stringify(h.reason)}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
     `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
       `${p.mutants ? `, mutants ${p.mutants.killed}/${p.mutants.total} killed${p.mutants.survived.length ? ` (survived: ${p.mutants.survived.join(', ')})` : ''}` : ''}` +
       `, at current snapshot: ${yn(p.atCurrentSnapshot)}${p.targetSha256 ? `, target sha256 \`${String(p.targetSha256).slice(0, 16)}\`` : ''} (line ${p.line})`) : ['- none']), '',

@@ -19,14 +19,18 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    --safe-tools: local tools that are never outbound (globs; --force keeps the previous list)
   stopbar upgrade [--hooks <targets>] [--force-hooks] [--repo <dir>]
                                    a human re-pins the hook runtime from this package (and rewrites hooks with --hooks);
-                                   state, gates, taint and budget stay as they are
+                                   state, gates, taint and budget stay as they are; a state.json of 1.2.x (kernel
+                                   version 2) is converted to version 3, unless its tests are tainted (then: reset)
   stopbar hook [--adapter auto|claude|cursor|codex|gemini|antigravity]
                                    the agent hook (JSON on stdin); auto detects the client from the payload
   stopbar git-hook pre-commit|pre-push   fallback gate run by git (installed by init --hooks git)
   stopbar run build|test           runs the configured gate command and records its exit status
   stopbar status [--json]          gates, taint, budget, why a commit is blocked
-  stopbar approve-tests [--rev N]  a human reviewed the changed tests/config up to revision N (default: current)
+  stopbar approve-tests [--rev N]  a human reviewed the changed tests/config up to suspicious revision N (default: the
+                                   current one; status shows it): valid after code edits, void after the next test change
   stopbar approve-shell            a human allows ONE risky or outbound call after a secret was read
+  stopbar clear-secret --reason "<why>"
+                                   a human lifts the secret gate (e.g. a false positive); the reason goes to the log
   stopbar resume --extra N         a human lifts a halt and adds N to the budget
   stopbar reset                    a human starts a fresh kernel state (config and event log stay)
   stopbar doctor [--json] [--strict] [--canary]
@@ -35,7 +39,8 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    must BLOCK dangerous calls (about a second); without it the canary is skipped
 
 Four pillars:
-  PROVE   stopbar prove [--out f.json] [--lean f.lean]   inductive proof of the kernel and the 10 mutants
+  PROVE   stopbar prove [--out f.json] [--lean f.lean] [--write-proofs]   inductive proof of the kernel and the 13
+          mutants; proofs/ must equal the Lean export (--write-proofs writes it after a kernel change)
           (npm run verify:lean checks the Lean export with lake build in Docker)
   PROBE   stopbar probe [--target wrapper|<file> | --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]]
                         [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir]
@@ -53,7 +58,7 @@ Four pillars:
           stopbar probe init [--lang ts|py] [--name sample] [--out probes] [--force] [--repo <dir>]
                                    writes a starter target (<name>.probe.ts or <name>_probe.py, 2 mutants) and
                                    prints the command that runs it
-  GATE    init, upgrade, hook, status, approve-tests, approve-shell, resume, reset, doctor (above)
+  GATE    init, upgrade, hook, status, approve-tests, approve-shell, clear-secret, resume, reset, doctor (above)
   ATTEST  stopbar attest [--format json|md]   deterministic attestation: HEAD, tree, gates, human actions, log sha256,
           probe evidence (the latest probe:result per target, and whether it was taken at the current snapshot)
 All commands take --repo <dir> (default: the current directory) and --help / -h. 'verify' is an alias of 'prove'.`
@@ -71,7 +76,7 @@ function opts(a: string[]) {
 }
 
 // flags that take a value: a --help right after one of them is that value (e.g. --cmd --help), not a request for help
-const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retries', 'cap', 'cost', 'hooks', 'repo', 'cli', 'stop-gate', 'safe-tools', 'rev', 'extra',
+const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retries', 'cap', 'cost', 'hooks', 'repo', 'cli', 'stop-gate', 'safe-tools', 'rev', 'extra', 'reason',
   'target', 'cmd', 'target-file', 'cmd-timeout', 'runs', 'seed', 'jobs', 'work', 'out', 'regressions', 'mutant-runs', 'lang', 'name', 'format', 'lean', 'adapter', 'worker', 'worker-file'].map((f) => `--${f}`))
 /** --help or -h as a word of its own after the subcommand: print the help, run nothing. */
 const wantsHelp = (a: string[]) => a.some((x, i) => (x === '--help' || x === '-h') && !VALUE_FLAGS.has(a[i - 1] ?? ''))
@@ -96,10 +101,10 @@ async function main(): Promise<{code: number; msg?: string}> {
   const o = opts(argv.slice(1))
   if (cmd === 'init') return (await import('./commands.ts')).init(o)
   if (cmd === 'upgrade') return (await import('./commands.ts')).upgrade(o)
-  if (['status', 'approve-tests', 'approve-shell', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
+  if (['status', 'approve-tests', 'approve-shell', 'clear-secret', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
   if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict'), canary: o.has('canary')})
   if (cmd === 'prove' || cmd === 'verify') {
-    const r = await (await import('./verify.ts')).verify({out: o.get('out'), lean: o.get('lean')})
+    const r = await (await import('./verify.ts')).verify({out: o.get('out'), lean: o.get('lean'), writeProofs: o.has('write-proofs')})
     return {code: r.ok ? 0 : 1}
   }
   if (cmd === 'probe') {

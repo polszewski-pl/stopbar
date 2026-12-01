@@ -63,7 +63,7 @@ function step(ctx: Ctx, req: Req, source: string, extra: Record<string, unknown>
   const after = decode(ctx.s.kernel)
   try {
     appendEvent(ctx.repo, {source, req, decision: after.decision, halted: after.halted, testsTainted: after.testsTainted,
-      secretTainted: after.secretTainted, shellToken: after.shellToken, treeRev: after.treeRev, buildOkRev: after.buildOkRev,
+      secretTainted: after.secretTainted, shellToken: after.shellToken, treeRev: after.treeRev, suspRev: after.suspRev, buildOkRev: after.buildOkRev,
       testsOkRev: after.testsOkRev, spent: after.spent, capNow: after.capNow, testFails: after.testFails, buildFails: after.buildFails,
       commitExecuted: after.commitExecuted, ...extra})
   } catch (e) {
@@ -245,7 +245,7 @@ export function whyBlocked(v: View, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd'
   else if (v.buildOkRev !== v.treeRev) r.push(`no passing build at revision ${v.treeRev} (run \`${cfg.buildCmd}\` exactly, alone, or \`${runHint(cfg, 'build')}\`)`)
   if (open.includes('test')) r.push(unsaved('test', 'FULL test suite'))
   else if (v.testsOkRev !== v.treeRev) r.push(`no passing FULL test suite at revision ${v.treeRev} (run \`${cfg.fullTestCmd}\` exactly, alone, or \`${runHint(cfg, 'test')}\`)`)
-  if (v.testsTainted) r.push(`existing tests or test config changed: a human must review and run \`stopbar approve-tests --rev ${v.treeRev}\``)
+  if (v.testsTainted) r.push(`existing tests or test config changed: a human must review and run \`stopbar approve-tests --rev ${v.suspRev}\``)
   return r.join('; ') || 'kernel decision'
 }
 

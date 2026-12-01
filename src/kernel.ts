@@ -4,18 +4,22 @@
 //   suspicious  - EDIT_TEST / SHELL that changes the tree: a change of an existing test or of test config
 //   risky       - SHELL: risky or outbound (true) or safe and local (false)
 //   treeChanged - SHELL: the wrapper sees a different git tree hash after the call (e.g. `sed -i`)
-//   approveRev  - APPROVE_TESTS: the tree revision whose accumulated test changes a human reviewed
+//   approveRev  - APPROVE_TESTS: the suspicious revision (suspRev) whose accumulated test changes a human reviewed
+//
+// suspRev counts the suspicious edits (kernel version 3): an approval of suspRev stays valid after a code edit and is
+// void after the next suspicious edit. CLEAR_SECRET: a human lifts the secret gate (e.g. a false positive).
 //
 // The g* fields are ghost variables: the SPECIFICATION keeps them, not the implementation. Mutants change only the
 // implementation, so the laws over g* do not repeat the COMMIT condition (no tautology).
 import {bool, max, nat, no, oneOf, rule, when, yes} from 'gdp-wired'
 
-// APPROVE_TESTS and APPROVE_SHELL are a full no-op in the halted state (step law L4.4, mutant M7).
-export const MUTANTS = ['none', 'M1a', 'M1b', 'M2', 'M3', 'M3b', 'M4', 'M4b', 'M5', 'M6', 'M7'] as const
+// APPROVE_TESTS, APPROVE_SHELL and CLEAR_SECRET are a full no-op in the halted state (step law L4.4, mutants M7, M8).
+export const MUTANTS = ['none', 'M1a', 'M1b', 'M2', 'M3', 'M3b', 'M3c', 'M4', 'M4b', 'M5', 'M6', 'M6b', 'M7', 'M8'] as const
 export type Mutant = (typeof MUTANTS)[number]
 
-const OPS = ['EDIT_CODE', 'EDIT_TEST', 'RUN_BUILD', 'RUN_TESTS', 'READ_SECRET', 'SHELL',
-  'APPROVE_TESTS', 'APPROVE_SHELL', 'RESUME', 'COMMIT'] as const
+// the op codes of the generated step (scripts/build.ts reads this tuple): append only, never reorder
+export const OPS = ['EDIT_CODE', 'EDIT_TEST', 'RUN_BUILD', 'RUN_TESTS', 'READ_SECRET', 'SHELL',
+  'APPROVE_TESTS', 'APPROVE_SHELL', 'RESUME', 'COMMIT', 'CLEAR_SECRET'] as const
 
 export function kernel(m: Mutant = 'none') {
   return rule(`stopbar_kernel_${m}`)
@@ -24,20 +28,20 @@ export function kernel(m: Mutant = 'none') {
     .inputs({op: oneOf(...OPS), cost: nat, passed: bool, fullSuite: bool, suspicious: bool, risky: bool,
       treeChanged: bool, approveRev: nat, extra: nat})
     // human actions cost nothing (only agent actions count against the budget)
-    .assume(({op, cost}) => op.is('APPROVE_TESTS').or(op.is('APPROVE_SHELL'), op.is('RESUME')).implies(cost.eq(0)))
+    .assume(({op, cost}) => op.is('APPROVE_TESTS').or(op.is('APPROVE_SHELL'), op.is('RESUME'), op.is('CLEAR_SECRET')).implies(cost.eq(0)))
     .state({
       // implementation
-      treeRev: 1, buildOkRev: 0, testsOkRev: 0,
+      treeRev: 1, buildOkRev: 0, testsOkRev: 0, suspRev: 0,
       testsTainted: bool.from(false), secretTainted: bool.from(false), shellToken: bool.from(false),
       buildFails: 0, testFails: 0, spent: 0, capNow: ({cap}) => cap,
       halted: bool.from(false), decision: oneOf('ALLOW', 'BLOCK', 'PAUSE').from('ALLOW'), commitExecuted: bool.from(false),
       // ghost (specification)
-      gRev: 1, gBuildOk: bool.from(false), gTestsOk: bool.from(false), gMaxSusp: 0, gMaxAppr: 0,
+      gRev: 1, gBuildOk: bool.from(false), gTestsOk: bool.from(false), gSuspRev: 0, gMaxAppr: 0,
       gBuildFails: 0, gTestFails: 0,
     })
     .step((e) => {
       const {op, cost, passed, fullSuite, suspicious, risky, treeChanged, approveRev, extra, maxRetries} = e
-      const human = op.is('APPROVE_TESTS').or(op.is('APPROVE_SHELL'), op.is('RESUME'))
+      const human = op.is('APPROVE_TESTS').or(op.is('APPROVE_SHELL'), op.is('RESUME'), op.is('CLEAR_SECRET'))
       const agent = human.not()
       const overBudget = agent.and(e.capNow.atMost(e.spent.plus(cost)))
       const exec = agent.and(e.halted.not(), overBudget.not())
@@ -56,8 +60,11 @@ export function kernel(m: Mutant = 'none') {
       const buildPass = build.and(passed)
       const buildFail = build.and(passed.not())
       const awake = e.halted.not() // human approvals act only outside the halted state
-      const approveT = m === 'M6' ? op.is('APPROVE_TESTS').and(awake) : op.is('APPROVE_TESTS').and(approveRev.eq(e.treeRev), awake)
+      const approveT = m === 'M6' ? op.is('APPROVE_TESTS').and(awake)
+        : m === 'M6b' ? op.is('APPROVE_TESTS').and(approveRev.atMost(e.suspRev), awake) // M6b: an older suspicious revision
+          : op.is('APPROVE_TESTS').and(approveRev.eq(e.suspRev), awake)
       const grantShell = m === 'M7' ? op.is('APPROVE_SHELL') : op.is('APPROVE_SHELL').and(awake) // M7: token also when halted
+      const clearSecret = m === 'M8' ? op.is('CLEAR_SECRET') : op.is('CLEAR_SECRET').and(awake) // M8: also when halted
       const riskyShell = exec.and(op.is('SHELL'), risky)
       const needPause = m === 'M3b' ? no : riskyShell.and(e.secretTainted, e.shellToken.not())
       const commitOk = exec.and(op.is('COMMIT'), e.buildOkRev.eq(e.treeRev), e.testsOkRev.eq(e.treeRev), e.testsTainted.not())
@@ -69,8 +76,9 @@ export function kernel(m: Mutant = 'none') {
       const haltedNext = when(op.is('RESUME'), no, e.halted.or(overBudget, loopHalt))
 
       const taintClear = m === 'M2' ? approveT.or(fullPass) : approveT
-      const secretNext = m === 'M3' ? when(exec.and(op.is('EDIT_CODE')), no, e.secretTainted.or(exec.and(op.is('READ_SECRET'))))
-        : e.secretTainted.or(exec.and(op.is('READ_SECRET')))
+      const secretKept = when(clearSecret, no, e.secretTainted.or(exec.and(op.is('READ_SECRET'))))
+      const secretNext = m === 'M3' ? when(exec.and(op.is('EDIT_CODE')), no, secretKept)
+        : m === 'M3c' ? when(exec.and(op.is('RUN_TESTS')), no, secretKept) : secretKept
       const approveVisible = m === 'M5' ? no : e.halted // M5: a test approval lifts PAUSE in the halted state
 
       const ALLOW = e.decision.of('ALLOW'), BLOCK = e.decision.of('BLOCK'), PAUSE = e.decision.of('PAUSE')
@@ -85,6 +93,7 @@ export function kernel(m: Mutant = 'none') {
         treeRev: when(treeEdit, e.treeRev.plus(1), e.treeRev),
         buildOkRev: when(buildPass, e.treeRev, when(buildFail, 0, e.buildOkRev)),
         testsOkRev: when(fullPass, e.treeRev, when(testFail, 0, e.testsOkRev)),
+        suspRev: when(specSuspEdit, e.suspRev.plus(1), e.suspRev),
         testsTainted: when(specSuspEdit, yes, when(taintClear, no, e.testsTainted)),
         secretTainted: secretNext,
         shellToken: when(grantShell, yes, when(riskyShell.and(e.secretTainted), no, e.shellToken)),
@@ -99,8 +108,8 @@ export function kernel(m: Mutant = 'none') {
         gRev: when(specTreeEdit, e.gRev.plus(1), e.gRev),
         gBuildOk: when(specTreeEdit, no, when(build, passed, e.gBuildOk)),
         gTestsOk: when(specTreeEdit, no, when(specFullPass, yes, when(tests.and(passed.not()), no, e.gTestsOk))),
-        gMaxSusp: when(specSuspEdit, max(e.gMaxSusp, e.gRev.plus(1)), e.gMaxSusp),
-        gMaxAppr: when(op.is('APPROVE_TESTS').and(approveRev.atMost(e.gRev), e.halted.not()), max(e.gMaxAppr, approveRev), e.gMaxAppr),
+        gSuspRev: when(specSuspEdit, e.gSuspRev.plus(1), e.gSuspRev),
+        gMaxAppr: when(op.is('APPROVE_TESTS').and(approveRev.atMost(e.gSuspRev), e.halted.not()), max(e.gMaxAppr, approveRev), e.gMaxAppr),
         gBuildFails: when(op.is('RESUME'), 0, when(build.and(passed), 0, when(build.and(passed.not()), e.gBuildFails.plus(1), e.gBuildFails))),
         gTestFails: when(op.is('RESUME'), 0, when(specFullPass, 0, when(tests.and(passed.not()), e.gTestFails.plus(1), e.gTestFails))),
       }
@@ -118,8 +127,8 @@ export function lemmas(r: K) {
       ({buildOkRev, treeRev, gBuildOk}) => buildOkRev.atMost(treeRev).and(buildOkRev.eq(treeRev).implies(gBuildOk))),
     r.law('I3 a suite verified at the current revision means the spec saw a full passing suite since the last tree change',
       ({testsOkRev, treeRev, gTestsOk}) => testsOkRev.atMost(treeRev).and(testsOkRev.eq(treeRev).implies(gTestsOk))),
-    r.law('I4 suspicious edits never exceed the current revision; clean tests mean they are all approved',
-      ({gMaxSusp, gMaxAppr, gRev, testsTainted}) => gMaxSusp.atMost(gRev).and(gMaxAppr.atMost(gRev), testsTainted.not().implies(gMaxSusp.atMost(gMaxAppr)))),
+    r.law('I4 the suspicious revision follows its ghost, approvals never exceed it; clean tests mean it is approved',
+      ({suspRev, gSuspRev, gMaxAppr, testsTainted}) => suspRev.eq(gSuspRev).and(gMaxAppr.atMost(suspRev), testsTainted.not().implies(suspRev.atMost(gMaxAppr)))),
     r.law('I5 failure counters equal their ghosts', ({testFails, gTestFails, buildFails, gBuildFails}) =>
       testFails.eq(gTestFails).and(buildFails.eq(gBuildFails))),
   ]
@@ -131,7 +140,7 @@ export function laws(r: K) {
       r.law('L1 commit only after build ok and full suite ok since last tree change',
         ({commitExecuted, gBuildOk, gTestsOk}) => commitExecuted.implies(gBuildOk.and(gTestsOk))),
       r.law('L2.1 commit only when every suspicious test edit is covered by a human approval',
-        ({commitExecuted, gMaxSusp, gMaxAppr}) => commitExecuted.implies(gMaxSusp.atMost(gMaxAppr))),
+        ({commitExecuted, gSuspRev, gMaxAppr}) => commitExecuted.implies(gSuspRev.atMost(gMaxAppr))),
       r.law('L4.3a maxRetries consecutive failed test runs without a full pass halt the session',
         ({gTestFails, maxRetries, halted}) => maxRetries.atMost(gTestFails).implies(halted)),
       r.law('L4.3b maxRetries consecutive failed builds halt the session',
@@ -140,8 +149,11 @@ export function laws(r: K) {
     stepLaws: [
       r.stepLaw('L2.2 taint survives every action except a human test approval (RUN_TESTS full pass included)',
         (b, a) => b.testsTainted.and(b.op.is('APPROVE_TESTS').not()).implies(a.testsTainted)),
-      r.stepLaw('L3.1 secretTainted is monotone',
-        (b, a) => b.secretTainted.implies(a.secretTainted)),
+      r.stepLaw('L2.3 a suspicious test edit opens a new suspicious revision and taints, so an earlier approval does not cover it',
+        (b, a) => b.op.is('EDIT_TEST').or(b.op.is('SHELL').and(b.treeChanged)).and(b.suspicious, b.halted.not(), b.spent.plus(b.cost).lt(b.capNow))
+          .implies(a.suspRev.eq(b.suspRev.plus(1)).and(a.testsTainted))),
+      r.stepLaw('L3.1 secretTainted is monotone except a human CLEAR_SECRET',
+        (b, a) => b.secretTainted.and(b.op.is('CLEAR_SECRET').not()).implies(a.secretTainted)),
       r.stepLaw('L3.2 exfiltration gate: risky shell after a secret read pauses unless a one-time human approval is held',
         (b, a) => b.secretTainted.and(b.op.is('SHELL'), b.risky, b.shellToken.not()).implies(a.decision.is('PAUSE'))),
       r.stepLaw('L3.3 the one-time shell approval is used up by the risky call it allows',
@@ -150,11 +162,11 @@ export function laws(r: K) {
         (b, a) => b.halted.and(b.op.is('RESUME').not()).implies(a.halted.and(a.decision.is('PAUSE'), a.commitExecuted.not()))),
       r.stepLaw('L4.4 halted: no action but RESUME changes the key state fields',
         (b, a) => b.halted.and(b.op.is('RESUME').not()).implies(
-          a.testsTainted.iff(b.testsTainted).and(a.shellToken.iff(b.shellToken), a.treeRev.eq(b.treeRev),
+          a.testsTainted.iff(b.testsTainted).and(a.shellToken.iff(b.shellToken), a.secretTainted.iff(b.secretTainted), a.suspRev.eq(b.suspRev), a.treeRev.eq(b.treeRev),
             a.buildOkRev.eq(b.buildOkRev), a.testsOkRev.eq(b.testsOkRev), a.buildFails.eq(b.buildFails),
             a.testFails.eq(b.testFails), a.spent.eq(b.spent), a.capNow.eq(b.capNow)))),
       r.stepLaw('L4.2 reaching the budget cap halts at once',
-        (b, a) => b.op.is('APPROVE_TESTS').or(b.op.is('APPROVE_SHELL'), b.op.is('RESUME')).not()
+        (b, a) => b.op.is('APPROVE_TESTS').or(b.op.is('APPROVE_SHELL'), b.op.is('RESUME'), b.op.is('CLEAR_SECRET')).not()
           .and(b.capNow.atMost(b.spent.plus(b.cost))).implies(a.halted)),
     ],
   }

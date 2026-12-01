@@ -121,7 +121,7 @@ test('event log: a torn last line never swallows the next entry', () => {
 })
 
 test('state validation rejects damaged kernel state', () => {
-  const ok = {version: 2, snapshot: 'a'.repeat(64), params: {maxRetries: 2, cap: 5}, kernel: initKernel({maxRetries: 2, cap: 5})}
+  const ok = {version: 3, snapshot: 'a'.repeat(64), params: {maxRetries: 2, cap: 5}, kernel: initKernel({maxRetries: 2, cap: 5})}
   assert.ok(validateState(ok))
   assert.throws(() => validateState({...ok, version: 1}), /version/)
   assert.throws(() => validateState({...ok, params: {maxRetries: 0, cap: 5}}), /params/)
@@ -152,12 +152,12 @@ test('engine: compileJs of src/kernel.ts equals dist/kernel.gen.js, and it repla
   assert.ok(r.differential.steps >= 2000)
 })
 
-test('each of the 10 mutants has a concrete counterexample run: a law fails on it and every law holds on the original', async () => {
+test('each of the 13 mutants has a concrete counterexample run: a law fails on it and every law holds on the original', async () => {
   const {KNOWN_RUNS, loadKernel} = await import('../../dist/verify.js')
   const {k, gw} = await loadKernel()
   const REQ0 = {op: 'EDIT_CODE', cost: 0, passed: false, fullSuite: false, suspicious: false, risky: false, treeChanged: false, approveRev: 0, extra: 0}
   const mutants = k.MUTANTS.filter((m: string) => m !== 'none')
-  assert.equal(mutants.length, 10)
+  assert.equal(mutants.length, 13)
   for (const m of mutants) {
     const run = KNOWN_RUNS[m]
     const replay = (rule: any) => { const l = k.laws(rule); return gw.replayRefutation(rule, l.laws, l.stepLaws, rule.encodeParams(run.params), run.trace.map((q: object) => rule.encodeInput({...REQ0, ...q}, run.params)), 1000) }
