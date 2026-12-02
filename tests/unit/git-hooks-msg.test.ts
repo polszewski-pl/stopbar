@@ -5,12 +5,14 @@ import assert from 'node:assert/strict'
 import {execFileSync, spawnSync} from 'node:child_process'
 import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
-import {test} from 'node:test'
+import {after, test} from 'node:test'
 import {fileURLToPath} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const CLI = join(ROOT, 'bin', 'stopbar.mjs')
-const TMP = join(ROOT, '.e2e-tmp', 'unit-git-hooks-msg')
+const TMP = tempDir('unit-git-hooks-msg')
+after(() => removeDir(TMP))
 const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false', ...a], {cwd, encoding: 'utf8'})
 const cli = (repo: string, ...a: string[]) => { const r = spawnSync(process.execPath, [CLI, ...a, '--repo', repo], {encoding: 'utf8'}); return `${r.stdout}\n${r.stderr}` }
 

@@ -11,6 +11,7 @@ import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
 import {after, test} from 'node:test'
 import {fileURLToPath} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 import {attestation} from '../../dist/attest.js'
 import {human, init} from '../../dist/commands.js'
 import {decode, encodeInput} from '../../dist/engine.js'
@@ -20,9 +21,9 @@ import {wrapperTarget} from '../../dist/probe/wrapper.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const CLI = join(ROOT, 'bin', 'stopbar.mjs')
-const TMP = join(ROOT, '.e2e-tmp', 'unit-kernel-v3-wiring')
+const TMP = tempDir('unit-kernel-v3-wiring')
 const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...a], {cwd, encoding: 'utf8'})
-after(() => { rmSync(TMP, {recursive: true, force: true, maxRetries: 5}) })
+after(() => removeDir(TMP))
 
 type Opt = Record<string, string>
 type V = ReturnType<typeof decode>

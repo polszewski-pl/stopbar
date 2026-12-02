@@ -3,15 +3,17 @@ import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
-import {test} from 'node:test'
+import {after, test} from 'node:test'
 import {fileURLToPath} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 import {decode, encodeInput, initKernel, kstep, MACHINE} from '../../dist/engine.js'
 import * as G from '../../dist/kernel.gen.js'
 import {changesSinceHead, changesSinceRef, digest, diffEntries, FailClosed, findRepo, inRef, oidOf, parseIndex, readHooksPath, refEntries} from '../../dist/repo.js'
 import {appendEvent, readEvents, validateState} from '../../dist/store.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const TMP = join(ROOT, '.e2e-tmp', 'unit')
+const TMP = tempDir('unit-core')
+after(() => removeDir(TMP))
 const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false', ...a], {cwd, encoding: 'utf8'})
 
 function repo(name: string, initArgs: string[] = []) {

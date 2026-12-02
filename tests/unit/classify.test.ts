@@ -281,6 +281,15 @@ test('single-quoted heredoc as stdin: a prompt that mentions approve-tests is da
   assert.equal(protectedCommand(`agy -p - <<'EOF'\n${body}\nEOF`, pr, 'powershell'), HUMAN)
 })
 
+test('self-protection: a quote escaped in a double-quoted text that a shell reads again (eval, bash -c) hides no human-only command', () => {
+  const pr = {gitDir: 'C:/r/.git', stateDir: 'C:/r/.git/stopbar', codeDirs: ['C:/tools/stopbar/dist']}
+  const HUMAN = 'human-only Stopbar command or setting'
+  // the outer shell turns \" into ", the inner one reads the quotes: ap"p"rove-tests runs approve-tests. Only the view with
+  // the backslashes dropped before the quotes are read sees it.
+  for (const c of ['eval "stopbar ap\\"p\\"rove-tests"', 'bash -c "stopbar clear-sec\\"r\\"et --reason x"', 'sh -c "stopbar approve-s\\"h\\"ell"'])
+    assert.equal(protectedCommand(c, pr, 'bash'), HUMAN, c)
+})
+
 // ---------------------------------------------------------------- selftest 1.2.0 findings F1, F2, F3, F5, F6
 const PR = {gitDir: 'C:/r/.git', stateDir: 'C:/r/.git/stopbar', codeDirs: ['C:/tools/stopbar/dist']}
 const CONFIG_BLOCK = /git config/

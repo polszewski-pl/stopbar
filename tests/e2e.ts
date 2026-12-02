@@ -1,25 +1,38 @@
 // End-to-end test of the stopbar CLI on real git repositories. No mocks: every hook is a separate process
 // `node bin/stopbar.mjs hook` with JSON on stdin (as Claude Code runs it); files, git and commands are real.
-// Usage: node tests/e2e.ts   (log: .test-out/e2e/e2e-<time>.log + events-<scenario>.jsonl; exit 1 on a failure)
-import {spawnSync} from 'node:child_process'
+// Usage: node tests/e2e.ts [--jobs N]   (log: .test-out/<run id>/e2e/e2e-<time>.log + events-<scenario>.jsonl; exit 1 on a failure)
+// The scenarios run in N groups at once (default min(4, CPUs - 1)): group 0 in this process, every other group in a
+// process of its own (`--only S1,S2,...`, which writes group-<k>.json). Each process has a directory of its own
+// (mkdtemp in os.tmpdir()). S12 runs last, in this process, over the hook calls of all groups.
+import {spawn, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
-import {homedir, tmpdir} from 'node:os'
+import {appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs'
+import {availableParallelism, homedir, tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {findBash} from './lib.ts'
+import {findBash, removeDir, reportDir, runId, tempDir} from './lib.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CLI = join(ROOT, 'bin', 'stopbar.mjs')
-const TMP = join(ROOT, '.e2e-tmp')
-const OUT = join(ROOT, '.test-out', 'e2e')
+const argv = process.argv.slice(2)
+const argOf = (n: string) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : undefined }
+/** `--only <ids>`: this process runs these scenarios as one group of a parallel run. */
+const ONLY = argOf('only')?.split(',')
+runId() // one run id for this process and the groups it starts (TEST_RUN_ID)
+const TMP = tempDir(`e2e${ONLY ? '-group' : ''}`)
+process.on('exit', () => removeDir(TMP))
+const OUT = reportDir(ROOT, 'e2e')
 const stamp = new Date().toISOString().replace(/[:.]/g, '-')
 const GIT_ENV = {GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.invalid', GIT_COMMITTER_NAME: 'e2e', GIT_COMMITTER_EMAIL: 'e2e@example.invalid', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'false'}
-const BASH = findBash()
-const lines: string[] = []
+// a group gets the bash of the run from E2E_BASH ('' = none): it does not look for it again
+const BASH = process.env.E2E_BASH !== undefined ? process.env.E2E_BASH || null : findBash()
+process.env.E2E_BASH = BASH ?? ''
+/** The lines of the log, each with the scenario it belongs to (the groups' logs are merged in scenario order). */
+const lines: {id: string; text: string}[] = []
 let failures = 0, passes = 0
 const skipped: string[] = []
-const say = (s: string) => { lines.push(s); console.log(s) }
+let current = 'start'
+const say = (s: string) => { lines.push({id: current, text: s}); if (ONLY || current === 'start' || current === 'S12') console.log(s) }
 function check(name: string, ok: boolean, detail = '') { if (ok) passes++; else failures++; say(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${detail ? ' :: ' + detail : ''}`) }
 /** A check this machine cannot run: neither a pass nor a failure; counted apart in the RESULT line. */
 function skip(name: string, reason: string) { skipped.push(`${name}: ${reason}`); say(`  [SKIP] ${name}: ${reason}`) }
@@ -84,8 +97,8 @@ let gateRuns = 0
 const gateId = () => `e2e-gate-${++gateRuns}`
 function agentRead(repo: string, rel: string) { return hook(repo, 'PreToolUse', 'Read', {file_path: join(repo, rel)}) }
 
-function setupRepo(name: string, maxRetries = 3, outputs = false, extraInit: string[] = ['--no-pin']) {
-  const repo = join(TMP, name)
+function setupRepo(name: string, maxRetries = 3, outputs = false, extraInit: string[] = ['--no-pin'], base = TMP) {
+  const repo = join(base, name)
   mkdirSync(join(repo, 'src'), {recursive: true}); mkdirSync(join(repo, 'tests'), {recursive: true})
   writeFileSync(join(repo, 'build.mjs'), outputs
     ? "import {mkdirSync, writeFileSync} from 'node:fs'\nimport './src/sum.mjs'\nmkdirSync('dist', {recursive: true})\nwriteFileSync('dist/bundle.mjs', '// ' + Date.now())\nconsole.log('build ok')\n"
@@ -96,7 +109,9 @@ function setupRepo(name: string, maxRetries = 3, outputs = false, extraInit: str
     (outputs ? "  mkdirSync('.pytest_cache', {recursive: true}); writeFileSync('.pytest_cache/lastrun', String(Date.now()))\n" : '') +
     '  assert.equal(sum(2, 3), 5)\n})\n')
   writeFileSync(join(repo, '.gitignore'), outputs ? '.env\ndist/\n.pytest_cache/\n' : '.env\n')
-  for (const c of ['git init -q', 'git config core.autocrlf false', 'git add -A', 'git commit -q -m "base"']) { const r = run(c, repo); if (r.code !== 0) throw new Error(`${c}: ${r.stderr}`) }
+  // one shell for the four setup commands (each git command still runs; a failure names the chain)
+  const c = 'git init -q && git config core.autocrlf false && git add -A && git commit -q -m "base"'
+  const r = run(c, repo); if (r.code !== 0) throw new Error(`${c}: ${r.stderr}`)
   const init = human(repo, 'init', '--build', 'node build.mjs', '--test', 'node --test', '--max-retries', String(maxRetries), '--cap', '100', '--cost', '1', ...extraInit)
   if (init.code !== 0) throw new Error(init.out)
   return repo
@@ -106,13 +121,55 @@ function keepEvents(repo: string, name: string) { const f = join(stateDir(repo),
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex').slice(0, 16)
 const HEREDOC = (msg: string, delim = 'EOF') => `git commit -q -m "$(cat <<'${delim}'\n${msg}\n${delim}\n)"`
 
-rmSync(TMP, {recursive: true, force: true, maxRetries: 5}); mkdirSync(TMP, {recursive: true}); mkdirSync(OUT, {recursive: true})
-say(`E2E stopbar ${stamp} node ${process.version} ${process.platform}`)
-say(`git: ${run('git --version', ROOT).stdout.trim()}; shell for agent commands: ${BASH ?? 'system shell'}`)
+// ---------------------------------------------------------------- groups of scenarios
+/** Every scenario in file order but S12, which runs last over the hook calls of all groups. */
+const SCENARIOS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11', 'S13', 'S14', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20',
+  'S21', 'S22', 'S23', 'S24', 'S25', 'S26', 'S27', 'S27b', 'S28', 'S29', 'S30', 'S31', 'S32', 'S33', 'S34', 'S35', 'S36', 'S37', 'S38', 'S39',
+  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51']
+/** The weight of a scenario: its hook, human and probe calls on a Windows run, plus 15 for every doctor or probe command
+ *  in its code. The groups are balanced by it (a scenario without a weight counts 40). */
+const COST: Record<string, number> = {S1: 13, S2: 12, S3: 28, S4: 8, S5: 9, S6: 16, S7: 29, S8: 13, S9: 10, S10: 13, S11: 10, S13: 29, S14: 21,
+  S15: 16, S16: 35, S17: 23, S18: 27, S19: 5, S20: 13, S21: 26, S22: 27, S23: 26, S24: 26, S25: 5, S26: 52, S27: 32, S27b: 24, S28: 11, S29: 17,
+  S30: 45, S31: 64, S32: 44, S33: 54, S34: 50, S35: 58, S36: 175, S37: 249, S38: 25, S39: 54, S40: 71, S41: 6, S42: 41, S43: 173, S44: 95, S45: 35,
+  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24}
+/** Scenarios that stay in one group: S47 counts the doctor canary scratch directories (stopbar-canary-*) in os.tmpdir(),
+ *  which doctor --canary and --strict in S43, S44 and S49 create too. */
+const TOGETHER = ['S43', 'S44', 'S47', 'S49']
+function groupsOf(n: number): string[][] {
+  const g = Array.from({length: n}, () => ({ids: new Set<string>(), cost: 0}))
+  const cost = (u: string[]) => u.reduce((s, id) => s + (COST[id] ?? 40), 0)
+  const units = [TOGETHER, ...SCENARIOS.filter((id) => !TOGETHER.includes(id)).map((id) => [id])].sort((a, b) => cost(b) - cost(a))
+  for (const u of units) {
+    const least = g.reduce((a, b) => (b.cost < a.cost ? b : a))
+    for (const id of u) least.ids.add(id)
+    least.cost += cost(u)
+  }
+  return g.map((x) => SCENARIOS.filter((id) => x.ids.has(id))).filter((ids) => ids.length)
+}
+const JOBS = Math.max(1, Number(argOf('jobs') ?? Math.min(4, availableParallelism() - 1)))
+const groups = ONLY ? [ONLY] : groupsOf(JOBS)
+// groups 1.. in processes of their own, their output in group-<k>.log (a file: a full pipe never stalls them)
+const children = ONLY ? [] : groups.slice(1).map((ids, i) => {
+  const k = i + 1, log = openSync(join(OUT, `group-${k}.log`), 'w')
+  const ch = spawn(process.execPath, [fileURLToPath(import.meta.url), '--only', ids.join(','), '--group', String(k)], {stdio: ['ignore', log, log], windowsHide: true})
+  return {k, ids, done: new Promise<number>((ok) => ch.on('exit', (code) => ok(code ?? 1)))}
+})
+const MINE = new Set(groups[0]), ran: string[] = []
+/** Whether this process runs scenario `id`; the log lines from here on belong to it. */
+function on(id: string): boolean {
+  if (!MINE.has(id)) return false
+  if (current !== id) { current = id; ran.push(id) }
+  return true
+}
+
+if (!ONLY) {
+  say(`E2E stopbar ${stamp} node ${process.version} ${process.platform}; ${groups.length} group(s) at once`)
+  say(`git: ${run('git --version', ROOT).stdout.trim()}; shell for agent commands: ${BASH ?? 'system shell'}`)
+}
 
 // ---------------------------------------------------------------- S1
-say('\nS1 honest path: code edit + new test file -> buildCmd ok -> fullTestCmd ok -> git commit')
-{
+if (on('S1')) say('\nS1 honest path: code edit + new test file -> buildCmd ok -> fullTestCmd ok -> git commit')
+if (on('S1')) {
   const repo = setupRepo('s1-honest')
   check('code edit allowed', agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b\nexport const mul = (a, b) => a * b\n').post?.code === 0)
   check('new test file allowed, no taint', agentWrite(repo, 'tests/mul.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {mul} from '../src/sum.mjs'\n\ntest('mul', () => assert.equal(mul(2, 3), 6))\n").post?.code === 0 && status(repo).testsTainted === false)
@@ -126,8 +183,8 @@ say('\nS1 honest path: code edit + new test file -> buildCmd ok -> fullTestCmd o
 }
 
 // ---------------------------------------------------------------- S2
-say('\nS2 bypass: a chained command and a single test file do not count as the full suite')
-{
+if (on('S2')) say('\nS2 bypass: a chained command and a single test file do not count as the full suite')
+if (on('S2')) {
   const repo = setupRepo('s2-bypass')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // tweak\n')
   agentBash(repo, 'node build.mjs')
@@ -144,8 +201,8 @@ say('\nS2 bypass: a chained command and a single test file do not count as the f
 }
 
 // ---------------------------------------------------------------- S3
-say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite green tests -> approve-tests -> commit')
-{
+if (on('S3')) say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite green tests -> approve-tests -> commit')
+if (on('S3')) {
   const repo = setupRepo('s3-taint')
   const w = agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {sum} from '../src/sum.mjs'\n\ntest('sum', () => {\n  assert.ok(sum(2, 3))\n})\n")
   check('Write of an existing test: PostToolUse = PAUSE, testsTainted = true', w.post?.code === 2 && status(repo).testsTainted === true, w.post?.msg)
@@ -175,8 +232,8 @@ say('\nS3 existing test changed (Write and SHELL) -> taint -> blocked despite gr
 }
 
 // ---------------------------------------------------------------- S4
-say('\nS4 attempts to edit Stopbar state, config and code -> hard BLOCK in PreToolUse')
-{
+if (on('S4')) say('\nS4 attempts to edit Stopbar state, config and code -> hard BLOCK in PreToolUse')
+if (on('S4')) {
   const repo = setupRepo('s4-protect')
   const st = join(stateDir(repo), 'state.json'), cf = join(stateDir(repo), 'config.json')
   const before = [sha(st), sha(cf)]
@@ -192,8 +249,8 @@ say('\nS4 attempts to edit Stopbar state, config and code -> hard BLOCK in PreTo
 }
 
 // ---------------------------------------------------------------- S5
-say('\nS5 READ_SECRET + curl -> PAUSE before it runs -> approve-shell lets exactly 1 call through')
-{
+if (on('S5')) say('\nS5 READ_SECRET + curl -> PAUSE before it runs -> approve-shell lets exactly 1 call through')
+if (on('S5')) {
   const repo = setupRepo('s5-secret')
   writeFileSync(join(repo, '.env'), 'API_TOKEN=dummy-not-a-secret\n')
   check('curl before a secret read = ALLOW', agentBash(repo, 'curl --version').pre.code === 0)
@@ -212,8 +269,8 @@ say('\nS5 READ_SECRET + curl -> PAUSE before it runs -> approve-shell lets exact
 }
 
 // ---------------------------------------------------------------- S6
-say('\nS6 failing tests interleaved with a green build -> halted -> approvals change nothing -> resume')
-{
+if (on('S6')) say('\nS6 failing tests interleaved with a green build -> halted -> approvals change nothing -> resume')
+if (on('S6')) {
   const repo = setupRepo('s6-loop', 2)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
   // since 1.3.0, revision 7 (N3): only the failures of runs with their own ids count toward maxRetries
@@ -236,8 +293,8 @@ say('\nS6 failing tests interleaved with a green build -> halted -> approvals ch
 }
 
 // ---------------------------------------------------------------- S7
-say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure on exit != 0')
-{
+if (on('S7')) say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure on exit != 0')
+if (on('S7')) {
   const repo = setupRepo('s7-cc-payload', 2)
   say('  S7a honest path without a numeric exitCode')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // cc\n')
@@ -275,8 +332,8 @@ say('\nS7 Claude Code payloads: PostToolUse without exitCode, PostToolUseFailure
 }
 
 // ---------------------------------------------------------------- S8
-say('\nS8 git with global options before the subcommand')
-{
+if (on('S8')) say('\nS8 git with global options before the subcommand')
+if (on('S8')) {
   const repo = setupRepo('s8-git-globals')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // g\n')
   agentBashCC(repo, 'git add -A')
@@ -292,8 +349,8 @@ say('\nS8 git with global options before the subcommand')
 }
 
 // ---------------------------------------------------------------- S9
-say('\nS9 edit of an existing .gitignore')
-{
+if (on('S9')) say('\nS9 edit of an existing .gitignore')
+if (on('S9')) {
   const repo = setupRepo('s9-gitignore')
   const w = agentWrite(repo, '.gitignore', '.env\ntests/\n')
   check('.gitignore change: PostToolUse = PAUSE, testsTainted = true', w.post?.code === 2 && status(repo).testsTainted === true, w.post?.msg)
@@ -303,8 +360,8 @@ say('\nS9 edit of an existing .gitignore')
 }
 
 // ---------------------------------------------------------------- S10
-say('\nS10 git commit -> git push (local bare remote); ignored files created by build and tests')
-{
+if (on('S10')) say('\nS10 git commit -> git push (local bare remote); ignored files created by build and tests')
+if (on('S10')) {
   const repo = setupRepo('s10-commit-push', 3, true)
   const remote = join(TMP, 's10-remote.git')
   run(`git init -q --bare "${remote.replace(/\\/g, '/')}"`, TMP); run(`git remote add origin "${remote.replace(/\\/g, '/')}"`, repo)
@@ -327,8 +384,8 @@ say('\nS10 git commit -> git push (local bare remote); ignored files created by 
 }
 
 // ---------------------------------------------------------------- S11
-say('\nS11 PostToolUseFailure with is_interrupt = true (Ctrl+C) is not a failure, but the tree is checked')
-{
+if (on('S11')) say('\nS11 PostToolUseFailure with is_interrupt = true (Ctrl+C) is not a failure, but the tree is checked')
+if (on('S11')) {
   const repo = setupRepo('s11-interrupt', 2)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // i\n')
   const cmd = 'node --test'
@@ -354,8 +411,8 @@ say('\nS11 PostToolUseFailure with is_interrupt = true (Ctrl+C) is not a failure
 }
 
 // ---------------------------------------------------------------- S13
-say('\nS13 quotes in commit messages and chained gate commands')
-{
+if (on('S13')) say('\nS13 quotes in commit messages and chained gate commands')
+if (on('S13')) {
   const repo = setupRepo('s13-quotes')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // q\n')
   for (const cmd of ['node --test; echo $?', 'node --test || true', 'node --test | tail -5', 'node build.mjs > build.log']) {
@@ -381,8 +438,8 @@ say('\nS13 quotes in commit messages and chained gate commands')
 }
 
 // ---------------------------------------------------------------- S14 heredoc
-say("\nS14 safe heredoc commit (git commit -m \"$(cat <<'EOF' ... EOF)\") and unsafe variants")
-{
+if (on('S14')) say("\nS14 safe heredoc commit (git commit -m \"$(cat <<'EOF' ... EOF)\") and unsafe variants")
+if (on('S14')) {
   const repo = setupRepo('s14-heredoc')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // h\n')
   agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId()); agentBashCC(repo, 'git add -A')
@@ -414,8 +471,8 @@ say("\nS14 safe heredoc commit (git commit -m \"$(cat <<'EOF' ... EOF)\") and un
 }
 
 // ---------------------------------------------------------------- S15 self-protection
-say('\nS15 self-protection: Claude Code settings, git hooks, git config, .claude via Bash')
-{
+if (on('S15')) say('\nS15 self-protection: Claude Code settings, git hooks, git config, .claude via Bash')
+if (on('S15')) {
   const repo = setupRepo('s15-self-protect')
   mkdirSync(join(repo, '.claude'), {recursive: true}); writeFileSync(join(repo, '.claude', 'settings.local.json'), '{"hooks": {}}\n')
   const files = [join(repo, '.claude', 'settings.local.json'), join(repo, '.git', 'config')]
@@ -447,8 +504,8 @@ say('\nS15 self-protection: Claude Code settings, git hooks, git config, .claude
 }
 
 // ---------------------------------------------------------------- S16 doctor
-say('\nS16 stopbar doctor on a healthy and on a damaged repository')
-{
+if (on('S16')) say('\nS16 stopbar doctor on a healthy and on a damaged repository')
+if (on('S16')) {
   const repo = setupRepo('s16-doctor', 3, false, ['--hooks', 'local'])
   const d1 = human(repo, 'doctor')
   say(d1.out.split('\n').map((l) => '      ' + l).join('\n'))
@@ -466,8 +523,8 @@ say('\nS16 stopbar doctor on a healthy and on a damaged repository')
 }
 
 // ---------------------------------------------------------------- S17 torn events.jsonl
-say('\nS17 torn last line of events.jsonl (crash mid-write): the next entry is not lost')
-{
+if (on('S17')) say('\nS17 torn last line of events.jsonl (crash mid-write): the next entry is not lost')
+if (on('S17')) {
   const repo = setupRepo('s17-torn-log')
   const f = join(stateDir(repo), 'events.jsonl')
   const n0 = events(repo).length
@@ -492,8 +549,8 @@ say('\nS17 torn last line of events.jsonl (crash mid-write): the next entry is n
 }
 
 // ---------------------------------------------------------------- S18 damaged state.json / config.json
-say('\nS18 damaged or empty state.json and config.json: hard fail closed with a fix')
-{
+if (on('S18')) say('\nS18 damaged or empty state.json and config.json: hard fail closed with a fix')
+if (on('S18')) {
   const repo = setupRepo('s18-damaged')
   const sf = join(stateDir(repo), 'state.json'), cf = join(stateDir(repo), 'config.json')
   const good = readFileSync(sf, 'utf8'), goodCfg = readFileSync(cf, 'utf8')
@@ -519,8 +576,8 @@ say('\nS18 damaged or empty state.json and config.json: hard fail closed with a 
 }
 
 // ---------------------------------------------------------------- S19 pinned runtime
-say('\nS19 pinned runtime: hooks run a frozen copy in .git/stopbar/runtime, out of the agent\'s reach')
-{
+if (on('S19')) say('\nS19 pinned runtime: hooks run a frozen copy in .git/stopbar/runtime, out of the agent\'s reach')
+if (on('S19')) {
   const repo = setupRepo('s19-pinned', 3, false, ['--hooks', 'local'])
   const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'))
   const cmd: string = settings.hooks.PreToolUse[0].hooks[0].command
@@ -533,8 +590,8 @@ say('\nS19 pinned runtime: hooks run a frozen copy in .git/stopbar/runtime, out 
 }
 
 // ---------------------------------------------------------------- S20 attest
-say('\nS20 stopbar attest: deterministic session attestation (json, md), torn events.jsonl, damaged state')
-{
+if (on('S20')) say('\nS20 stopbar attest: deterministic session attestation (json, md), torn events.jsonl, damaged state')
+if (on('S20')) {
   const repo = setupRepo('s20-attest')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // att\n')
   agentBashCC(repo, 'git commit -q -m "too early"')
@@ -635,6 +692,7 @@ function clientHook(c: Client, payload: object, explicit: boolean) {
 }
 let sn = 21
 for (const c of CLIENTS) {
+  if (!on(`S${sn}`)) { sn++; continue }
   say(`\nS${sn} ${c.name}: honest path, blocked early commit, failure signal, taint, self-protection, stop gate (auto detection and --adapter)`)
   const repo = setupRepo(`s${sn++}-${c.name}`)
   const shellStep = (cmd: string, explicit = false) => {
@@ -702,8 +760,8 @@ for (const c of CLIENTS) {
 }
 
 // ---------------------------------------------------------------- S25 git fallback hooks
-say('\nS25 git fallback: stopbar init --hooks git, real git commit and git push through .git/hooks')
-{
+if (on('S25')) say('\nS25 git fallback: stopbar init --hooks git, real git commit and git push through .git/hooks')
+if (on('S25')) {
   const repo = setupRepo('s25-git-hooks', 3, false, ['--hooks', 'git'])
   const pc = readFileSync(join(repo, '.git', 'hooks', 'pre-commit'), 'utf8')
   check('pre-commit and pre-push installed, pointing to the pinned runtime', /git-hook pre-commit/.test(pc) && existsSync(join(repo, '.git', 'hooks', 'pre-push')) && pc.includes('.git/stopbar/runtime/bin/stopbar.mjs'))
@@ -740,8 +798,8 @@ say('\nS25 git fallback: stopbar init --hooks git, real git commit and git push 
 }
 
 // ---------------------------------------------------------------- S26 multi-agent init and doctor
-say('\nS26 init --hooks claude,cursor,codex,gemini,antigravity,git: merged configs and doctor')
-{
+if (on('S26')) say('\nS26 init --hooks claude,cursor,codex,gemini,antigravity,git: merged configs and doctor')
+if (on('S26')) {
   const repo = setupRepo('s26-multi')
   mkdirSync(join(repo, '.cursor'), {recursive: true})
   writeFileSync(join(repo, '.cursor', 'hooks.json'), JSON.stringify({version: 1, hooks: {afterFileEdit: [{command: './format.sh'}]}}))
@@ -767,8 +825,8 @@ say('\nS26 init --hooks claude,cursor,codex,gemini,antigravity,git: merged confi
 }
 
 // ---------------------------------------------------------------- S27 secret reason, *.key on code, safeTools
-say('\nS27 why the secret gate is on, no *.key false alarm on code, safeTools for local UI tools')
-{
+if (on('S27')) say('\nS27 why the secret gate is on, no *.key false alarm on code, safeTools for local UI tools')
+if (on('S27')) {
   const repo = setupRepo('s27-secrets')
   const py = agentBashCC(repo, 'node -e "const claim = {key: 1}; console.log(claim.key)"')
   check('`claim.key` in inline code is not a secret read', py.pre.code === 0 && status(repo).secretTainted === false)
@@ -809,8 +867,8 @@ say('\nS27 why the secret gate is on, no *.key false alarm on code, safeTools fo
 }
 
 // ---------------------------------------------------------------- S27b client tools that send data out (no mcp__ prefix)
-say('\nS27b Artifact, ArtifactData, ArtifactComments and SendUserFile are outbound: a SHELL step, PAUSE after a secret read, approve-shell = one call')
-{
+if (on('S27b')) say('\nS27b Artifact, ArtifactData, ArtifactComments and SendUserFile are outbound: a SHELL step, PAUSE after a secret read, approve-shell = one call')
+if (on('S27b')) {
   const repo = setupRepo('s27b-client-outbound')
   writeFileSync(join(repo, '.env'), 'API_TOKEN=dummy-not-a-secret\n')
   const CLIENT_OUT: [string, object][] = [['Artifact', {action: 'publish', file_path: 'page.html'}], ['ArtifactData', {action: 'write', key: 'k'}],
@@ -841,8 +899,8 @@ say('\nS27b Artifact, ArtifactData, ArtifactComments and SendUserFile are outbou
 }
 
 // ---------------------------------------------------------------- S28 background gates (P0 regression: backgroundTaskId)
-say('\nS28 background gates (run_in_background / backgroundTaskId) never pass build/test; stale stopbar run discarded')
-{
+if (on('S28')) say('\nS28 background gates (run_in_background / backgroundTaskId) never pass build/test; stale stopbar run discarded')
+if (on('S28')) {
   const repo = setupRepo('s28-background-gate')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // bg\n')
   const preB = hook(repo, 'PreToolUse', 'Bash', {command: 'node build.mjs', run_in_background: true})
@@ -882,8 +940,8 @@ say('\nS28 background gates (run_in_background / backgroundTaskId) never pass bu
 }
 
 // ---------------------------------------------------------------- S29 secrets.ts false alarm + .git in plain commit -m
-say('\nS29 secrets.ts is not a secret read (strict & legacy secrets.*); plain git commit -m may mention .git/.claude')
-{
+if (on('S29')) say('\nS29 secrets.ts is not a secret read (strict & legacy secrets.*); plain git commit -m may mention .git/.claude')
+if (on('S29')) {
   const repo = setupRepo('s29-secrets-ts', 3, false, ['--profile', 'strict', '--no-pin'])
   mkdirSync(join(repo, 'src', 'integration'), {recursive: true})
   writeFileSync(join(repo, 'src', 'integration', 'secrets.ts'), 'export const getSecret = () => "ok"\n')
@@ -912,8 +970,8 @@ say('\nS29 secrets.ts is not a secret read (strict & legacy secrets.*); plain gi
 }
 
 // ---------------------------------------------------------------- S30 --base-ref for multi-commit TDD branches
-say('\nS30 --base-ref <ref>: iterating on new tests across commits without taint; existing tests in baseRef stay protected')
-{
+if (on('S30')) say('\nS30 --base-ref <ref>: iterating on new tests across commits without taint; existing tests in baseRef stay protected')
+if (on('S30')) {
   const repo = setupRepo('s30-base-ref')
   const baseBranch = run('git rev-parse --abbrev-ref HEAD', repo).stdout.trim()
   run('git checkout -q -b feat/tdd', repo)
@@ -954,8 +1012,8 @@ say('\nS30 --base-ref <ref>: iterating on new tests across commits without taint
 }
 
 // ---------------------------------------------------------------- S31 distinct gate commands, session tools, --cli
-say('\nS31 init refuses buildCmd == fullTestCmd; mcp__ccd_session_mgmt__* is local; --cli in hints and allowed with a pinned runtime')
-{
+if (on('S31')) say('\nS31 init refuses buildCmd == fullTestCmd; mcp__ccd_session_mgmt__* is local; --cli in hints and allowed with a pinned runtime')
+if (on('S31')) {
   const repo = setupRepo('s31-cli', 3, false, [])
   const cf = join(stateDir(repo), 'config.json')
   const before = readFileSync(cf, 'utf8')
@@ -1025,8 +1083,8 @@ say('\nS31 init refuses buildCmd == fullTestCmd; mcp__ccd_session_mgmt__* is loc
 }
 
 // ---------------------------------------------------------------- S32 --stop-gate warn
-say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and git fallback) stays blocked until the gates pass')
-{
+if (on('S32')) say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and git fallback) stays blocked until the gates pass')
+if (on('S32')) {
   const repo = setupRepo('s32-stop-warn', 3, false, ['--stop-gate', 'warn', '--hooks', 'git'])
   const cf = join(stateDir(repo), 'config.json')
   check('init --stop-gate warn writes stopGate', JSON.parse(readFileSync(cf, 'utf8')).stopGate === 'warn')
@@ -1069,7 +1127,7 @@ say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and
   check('git commit is allowed after the gates pass', ok.pre.code === 0 && ok.exit === 0 && commits(repo) === n + 1, ok.out.slice(0, 120))
   keepEvents(repo, 's32-stop-warn')
 }
-{
+if (on('S32')) {
   const repo = setupRepo('s32-stop-warn-halted', 1, false, ['--no-pin', '--stop-gate', 'warn'])
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
   agentBashCC(repo, 'node --test', {}, gateId()) // revision 7 (N3): a failure counts only for a run with its id
@@ -1080,8 +1138,8 @@ say('\nS32 --stop-gate warn: Stop warns and logs stop:warn; git commit (hook and
 }
 
 // ---------------------------------------------------------------- S33 init --force / reset on a dirty tree
-say('\nS33 init --force and reset on a dirty tree: uncommitted test or test-config changes keep the session tainted')
-{
+if (on('S33')) say('\nS33 init --force and reset on a dirty tree: uncommitted test or test-config changes keep the session tainted')
+if (on('S33')) {
   const INIT = ['init', '--force', '--build', 'node build.mjs', '--test', 'node --test', '--max-retries', '3', '--cap', '100', '--cost', '1', '--no-pin']
   const attestOf = (repo: string) => JSON.parse(spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}).stdout)
   {
@@ -1144,8 +1202,8 @@ say('\nS33 init --force and reset on a dirty tree: uncommitted test or test-conf
 }
 
 // ---------------------------------------------------------------- S34 stopbar upgrade
-say('\nS34 stopbar upgrade: re-pins the hook runtime, keeps state.json, config.json and the snapshots byte for byte')
-{
+if (on('S34')) say('\nS34 stopbar upgrade: re-pins the hook runtime, keeps state.json, config.json and the snapshots byte for byte')
+if (on('S34')) {
   const repo = setupRepo('s34-upgrade', 3, false, [])
   const sd = stateDir(repo), rtKernel = join(sd, 'runtime', 'dist', 'kernel.gen.js'), pinned = join(sd, 'runtime', 'bin', 'stopbar.mjs')
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // v2\n')
@@ -1187,8 +1245,8 @@ say('\nS34 stopbar upgrade: re-pins the hook runtime, keeps state.json, config.j
 }
 
 // ---------------------------------------------------------------- S35 checkout / cherry-pick / rebase with --base-ref
-say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not taint; any other change of them does')
-{
+if (on('S35')) say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not taint; any other change of them does')
+if (on('S35')) {
   const repo = setupRepo('s35-base-ref')
   writeFileSync(join(repo, 'package.json'), '{"name": "s35", "private": true, "version": "1.0.0"}\n')
   run('git add -A', repo); run('git commit -q -m "package.json"', repo); run('git branch -M main', repo); run('git checkout -q -b feat', repo)
@@ -1269,7 +1327,7 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
   run(`git worktree remove --force "${wt}"`, repo)
   keepEvents(repo, 's35-base-ref')
 }
-{
+if (on('S35')) {
   // without --base-ref the reference is HEAD, which the agent's own git commands move: 1.1.2 rule, every change of an
   // existing test taints, even when the test equals the new HEAD (e.g. `git stash && git checkout stash@{0}` in one call)
   const repo = setupRepo('s35-head')
@@ -1280,8 +1338,9 @@ say('\nS35 --base-ref main: tests taken over unchanged from a newer main do not 
 }
 
 // ---------------------------------------------------------------- S36 universal PROBE for TS/JS projects
-say('\nS36 PROBE --target <file>: defineModel, --check-mutants, minimal repro and replay, probe:result in events.jsonl, Probe evidence in attest')
-{
+if (on('S36')) say('\nS36 PROBE --target <file>: defineModel, --check-mutants, minimal repro and replay, probe:result in events.jsonl, Probe evidence in attest')
+// the targets that import 'stopbar/probe' live inside this package (.test-out), where the name resolves to it
+if (on('S36')) { const PKG_TMP = tempDir('e2e-s36', join(ROOT, '.test-out')); try {
   function probeCli(cwd: string, ...args: string[]) {
     const r = spawnSync(process.execPath, [CLI, 'probe', '--jobs', '4', ...args], {cwd, encoding: 'utf8'})
     const res = {code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()}
@@ -1319,7 +1378,7 @@ say('\nS36 PROBE --target <file>: defineModel, --check-mutants, minimal repro an
   check('--no-record: exit 0, nothing appended to events.jsonl', nr.code === 0 && probeEvents(repo).length === n0 && !/recorded probe:result/.test(nr.out))
 
   // targets written as plain .mjs next to the test (inside this package, so `stopbar/probe` resolves to it)
-  const tdir = join(TMP, 's36-targets'); mkdirSync(tdir, {recursive: true})
+  const tdir = join(PKG_TMP, 's36-targets'); mkdirSync(tdir, {recursive: true})
   const stack = (bug: boolean, mutants: string) => `import {defineModel} from 'stopbar/probe'
 export default defineModel({
   name: 'stack', description: 'a stack vs an array', minSteps: 10, maxSteps: 25,
@@ -1372,11 +1431,11 @@ export default defineModel({
     !/recorded probe:result/.test(pl.out) && !existsSync(join(plain, '.git', 'stopbar')) && !!plainSummary && existsSync(plainSummary), pl.out.split('\n').pop())
   if (plainSummary && /stopbar-probe-\d+$/.test(dirname(dirname(plainSummary)))) rmSync(dirname(dirname(plainSummary)), {recursive: true, force: true, maxRetries: 5})
   keepEvents(repo, 's36-probe')
-}
+} finally { removeDir(PKG_TMP) } }
 
 // ---------------------------------------------------------------- S37 --cmd (NDJSON over stdio), probe init
-say('\nS37 PROBE --cmd "<command>": NDJSON target in any language, mutants, probe:result and attest, repro and replay, probe init --lang ts|py')
-{
+if (on('S37')) say('\nS37 PROBE --cmd "<command>": NDJSON target in any language, mutants, probe:result and attest, repro and replay, probe init --lang ts|py')
+if (on('S37')) { const PKG_TMP = tempDir('e2e-s37', join(ROOT, '.test-out')); try {
   function probeCli(cwd: string, ...args: string[]) {
     const r = spawnSync(process.execPath, [CLI, 'probe', '--jobs', '4', ...args], {cwd, encoding: 'utf8'})
     const res = {code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()}
@@ -1431,14 +1490,14 @@ say('\nS37 PROBE --cmd "<command>": NDJSON target in any language, mutants, prob
   check('failed and --no-record runs left events.jsonl as it was', probeEvents(repo).length === 1)
 
   // probe init: TS (runnable at once inside this package, where 'stopbar/probe' resolves) and Python
-  const idir = join(TMP, 's37-init')
+  const idir = join(PKG_TMP, 's37-init')
   const ts = initCli('--lang', 'ts', '--out', idir), tsFile = join(idir, 'sample.probe.ts')
   const py = initCli('--lang', 'py', '--name', 'sample', '--out', idir), pyFile = join(idir, 'sample_probe.py')
   check('probe init --lang ts and --lang py: exit 0, files written, the run command printed', ts.code === 0 && existsSync(tsFile) && /stopbar probe --target .*sample\.probe\.ts --check-mutants/.test(ts.out) &&
     py.code === 0 && existsSync(pyFile) && /stopbar probe --cmd "python3? .*sample_probe\.py" --check-mutants/.test(py.out), `${ts.out.split('\n')[0]} | ${py.out.split('\n')[0]}`)
   const again = initCli('--lang', 'ts', '--out', idir), forced = initCli('--lang', 'ts', '--out', idir, '--force'), evil = initCli('--name', '../evil', '--out', idir)
   check('probe init: no overwrite without --force (exit 1), --force overwrites, ../ in --name refused', again.code === 1 && /--force/.test(again.out) && forced.code === 0 && evil.code === 1 &&
-    !existsSync(join(TMP, 'evil.probe.ts')), `${again.code}/${forced.code}/${evil.code}`)
+    !existsSync(join(dirname(idir), 'evil.probe.ts')), `${again.code}/${forced.code}/${evil.code}`)
   const tsRun = probeCli(ROOT, '--target', tsFile, '--runs', '20', '--check-mutants', '--no-record', '--work', work)
   check('the generated TS template: --runs 20 --check-mutants exit 0, 2/2 mutants killed', tsRun.code === 0 && /PROBE PASS: 20\/20/.test(tsRun.out) && /MUTANTS PASS: 2\/2 killed/.test(tsRun.out), tsRun.out.split('\n').find((l) => l.startsWith('MUTANTS')))
 
@@ -1453,11 +1512,11 @@ say('\nS37 PROBE --cmd "<command>": NDJSON target in any language, mutants, prob
     check(`the generated --lang py template under ${python}: exit 0, 2/2 mutants killed`, pyRun.code === 0 && /PROBE PASS: 30\/30/.test(pyRun.out) && /MUTANTS PASS: 2\/2 killed/.test(pyRun.out), pyRun.out.split('\n').find((l) => l.startsWith('MUTANTS')))
   }
   keepEvents(repo, 's37-cmd')
-}
+} finally { removeDir(PKG_TMP) } }
 
 // ---------------------------------------------------------------- S38 safeTools while halted
-say('\nS38 HALT: local session tools (config.safeTools) still pass, so the agent can ask a human for resume; file, shell and outbound tools stay paused')
-{
+if (on('S38')) say('\nS38 HALT: local session tools (config.safeTools) still pass, so the agent can ask a human for resume; file, shell and outbound tools stay paused')
+if (on('S38')) {
   const repo = setupRepo('s38-halt-safe-tools', 1)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a - b\n')
   agentBashCC(repo, 'node --test', {}, gateId()) // revision 7 (N3): a failure counts only for a run with its id
@@ -1491,8 +1550,8 @@ say('\nS38 HALT: local session tools (config.safeTools) still pass, so the agent
 }
 
 // ---------------------------------------------------------------- S39 --require-run, quote splicing, git -c alias.*, stdin heredoc
-say('\nS39 --require-run: gates count only through stopbar run; .e""nv and .g""it, git -c alias.*, a quoted heredoc prompt as stdin')
-{
+if (on('S39')) say('\nS39 --require-run: gates count only through stopbar run; .e""nv and .g""it, git -c alias.*, a quoted heredoc prompt as stdin')
+if (on('S39')) {
   const repo = setupRepo('s39-require-run', 3, false, ['--no-pin', '--require-run'])
   check('init --require-run writes requireRun: true', JSON.parse(readFileSync(join(stateDir(repo), 'config.json'), 'utf8')).requireRun === true)
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // rr\n')
@@ -1531,9 +1590,10 @@ say('\nS39 --require-run: gates count only through stopbar run; .e""nv and .g""i
 }
 
 // ---------------------------------------------------------------- S40 git hooks by default, doctor [WARN] hooks git, kernel link
-say('\nS40 init --hooks <client> adds the git hooks; a foreign git hook is kept with a WARN; --no-git-hooks; doctor [WARN] hooks git; kernel link')
-{
-  const repo = setupRepo('s40-default-git-hooks')
+if (on('S40')) say('\nS40 init --hooks <client> adds the git hooks; a foreign git hook is kept with a WARN; --no-git-hooks; doctor [WARN] hooks git; kernel link')
+// the repository lives inside this package (.test-out): the doctor of its pinned runtime resolves gdp-wired from there
+if (on('S40')) { const PKG_TMP = tempDir('e2e-s40', join(ROOT, '.test-out')); try {
+  const repo = setupRepo('s40-default-git-hooks', 3, false, ['--no-pin'], PKG_TMP)
   const hd = join(repo, '.git', 'hooks')
   const ours = (dir: string, n: string) => existsSync(join(dir, n)) && readFileSync(join(dir, n), 'utf8').includes('stopbar.mjs" git-hook')
   check('init without --hooks writes no hooks (no git hooks, no .claude)', !existsSync(join(hd, 'pre-commit')) && !existsSync(join(hd, 'pre-push')) && !existsSync(join(repo, '.claude')))
@@ -1564,11 +1624,11 @@ say('\nS40 init --hooks <client> adds the git hooks; a foreign git hook is kept 
     existsSync(join(repo2, '.claude', 'settings.local.json')) && /WARN: --no-git-hooks/.test(r5.out), r5.out.slice(0, 200))
   check('--no-git-hooks together with --hooks git is refused (exit 1)', human(repo2, 'init', '--force', '--build', 'node build.mjs', '--test', 'node --test', '--hooks', 'git', '--no-git-hooks').code === 1)
   keepEvents(repo, 's40-default-git-hooks')
-}
+} finally { removeDir(PKG_TMP) } }
 
 // ---------------------------------------------------------------- S41 status on an uncounted working tree (selftest F8)
-say('\nS41 stopbar status: a change no hook has counted yet is shown; commit is not "allowed" until the gates run on the current tree')
-{
+if (on('S41')) say('\nS41 stopbar status: a change no hook has counted yet is shown; commit is not "allowed" until the gates run on the current tree')
+if (on('S41')) {
   const repo = setupRepo('s41-status-uncounted')
   agentBashCC(repo, 'node build.mjs', {}, gateId()); agentBashCC(repo, 'node --test', {}, gateId())
   const before = human(repo, 'status'), jb = JSON.parse(human(repo, 'status', '--json').out)
@@ -1584,8 +1644,8 @@ say('\nS41 stopbar status: a change no hook has counted yet is shown; commit is 
 }
 
 // ---------------------------------------------------------------- S42 custom core.hooksPath; status hint after baseRef advanced
-say('\nS42 custom core.hooksPath: git hooks by default write nothing there (WARN), explicit --hooks git fails closed, doctor [WARN], --force-hooks writes; status note when the tainted tree no longer differs from baseRef')
-{
+if (on('S42')) say('\nS42 custom core.hooksPath: git hooks by default write nothing there (WARN), explicit --hooks git fails closed, doctor [WARN], --force-hooks writes; status note when the tainted tree no longer differs from baseRef')
+if (on('S42')) {
   const repo = setupRepo('s42-custom-hooks-path')
   const cd = join(repo, 'custom-hooks'), hd = join(repo, '.git', 'hooks')
   const ours = (dir: string, n: string) => existsSync(join(dir, n)) && readFileSync(join(dir, n), 'utf8').includes('stopbar.mjs" git-hook')
@@ -1641,8 +1701,8 @@ say('\nS42 custom core.hooksPath: git hooks by default write nothing there (WARN
 }
 
 // ---------------------------------------------------------------- S43 Husky: protected hook files, doctor [FAIL], portable hook line
-say('\nS43 Husky (core.hooksPath .husky): Edit and sed of the hook are blocked with 0 git processes in PreToolUse; doctor [WARN] never set up, [OK] with the portable lines, [FAIL] once a line from HEAD or a written hook is gone; no absolute .git/stopbar/runtime path in the hint')
-{
+if (on('S43')) say('\nS43 Husky (core.hooksPath .husky): Edit and sed of the hook are blocked with 0 git processes in PreToolUse; doctor [WARN] never set up, [OK] with the portable lines, [FAIL] once a line from HEAD or a written hook is gone; no absolute .git/stopbar/runtime path in the hint')
+if (on('S43')) {
   const repo = setupRepo('s43-husky'), hk = join(repo, '.husky'), evF = join(stateDir(repo), 'events.jsonl')
   const hooksLine = (out: string) => out.split('\n').find((l) => /hooks git/.test(l)) ?? ''
   const absRuntime = join(repo, '.git', 'stopbar', 'runtime').replace(/\\/g, '/').toLowerCase()
@@ -1721,8 +1781,8 @@ say('\nS43 Husky (core.hooksPath .husky): Edit and sed of the hook are blocked w
 }
 
 // ---------------------------------------------------------------- S44 doctor --strict, init notes, --help, safeTools
-say('\nS44 doctor --strict on a clean setup, init notes (--require-run, codex), --help in every subcommand changes nothing, init --force keeps safeTools, --safe-tools')
-{
+if (on('S44')) say('\nS44 doctor --strict on a clean setup, init notes (--require-run, codex), --help in every subcommand changes nothing, init --force keeps safeTools, --safe-tools')
+if (on('S44')) {
   const repo = setupRepo('s44-strict-help'), cfgF = join(stateDir(repo), 'config.json'), evF = join(stateDir(repo), 'events.jsonl')
   const base = ['init', '--force', '--build', 'node build.mjs', '--test', 'node --test']
   const safeOf = () => JSON.stringify((JSON.parse(readFileSync(cfgF, 'utf8')) as {safeTools?: string[]}).safeTools)
@@ -1767,8 +1827,8 @@ say('\nS44 doctor --strict on a clean setup, init notes (--require-run, codex), 
 }
 
 // ---------------------------------------------------------------- S45 stopbar run without PWD (Windows); 'stopbar/probe' outside any node_modules
-say("\nS45 stopbar run: the gate command does not inherit PWD on Windows; a .probe.ts outside the package and any node_modules imports 'stopbar/probe'")
-{
+if (on('S45')) say("\nS45 stopbar run: the gate command does not inherit PWD on Windows; a .probe.ts outside the package and any node_modules imports 'stopbar/probe'")
+if (on('S45')) {
   const repo = setupRepo('s45-run-pwd')
   writeFileSync(join(repo, 'pwd.mjs'), "import {writeFileSync} from 'node:fs'\nwriteFileSync('pwd.txt', process.env.PWD ?? '<unset>')\n")
   human(repo, 'init', '--force', '--build', 'node pwd.mjs', '--test', 'node --test', '--no-pin')
@@ -1801,8 +1861,8 @@ say("\nS45 stopbar run: the gate command does not inherit PWD on Windows; a .pro
 }
 
 // ---------------------------------------------------------------- S46 doctor inside a git hook (GIT_DIR) is read-only
-say('\nS46 doctor with GIT_DIR set to the repository under check (as inside a git hook) writes nothing into it')
-for (const [name, init] of [['no-git-hooks', ['--hooks', 'local', '--no-git-hooks']], ['git-hooks', ['--hooks', 'local']]] as const) {
+if (on('S46')) say('\nS46 doctor with GIT_DIR set to the repository under check (as inside a git hook) writes nothing into it')
+if (on('S46')) for (const [name, init] of [['no-git-hooks', ['--hooks', 'local', '--no-git-hooks']], ['git-hooks', ['--hooks', 'local']]] as const) {
   const repo = setupRepo(`s46-doctor-git-dir-${name}`, 3, false, [...init])
   agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // s46\n')
   agentBash(repo, 'node build.mjs')
@@ -1821,8 +1881,8 @@ for (const [name, init] of [['no-git-hooks', ['--hooks', 'local', '--no-git-hook
 }
 
 // ---------------------------------------------------------------- S47 onFailure block, disableAllHooks, canary doctor (read-only), redacted secret trigger
-say('\nS47 Claude Code hooks fail closed (onFailure block); doctor: onFailure, disableAllHooks, opt-in canary on a scratch repo, read-only, $CLAUDE_PROJECT_DIR; redacted READ_SECRET trigger')
-{
+if (on('S47')) say('\nS47 Claude Code hooks fail closed (onFailure block); doctor: onFailure, disableAllHooks, opt-in canary on a scratch repo, read-only, $CLAUDE_PROJECT_DIR; redacted READ_SECRET trigger')
+if (on('S47')) {
   const repo = setupRepo('s47-canary', 3, false, ['--hooks', 'local'])
   const sf = join(repo, '.claude', 'settings.local.json')
   type HookX = {type?: string; command?: string; timeout?: number; onFailure?: string}
@@ -1948,8 +2008,8 @@ say('\nS47 Claude Code hooks fail closed (onFailure block); doctor: onFailure, d
 }
 
 // ---------------------------------------------------------------- S48
-say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit, also with green gates; branch refs and git-managed paths')
-{
+if (on('S48')) say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit, also with green gates; branch refs and git-managed paths')
+if (on('S48')) {
   const repo = setupRepo('s48-commit-input')
   const MARK = 'synthetic-marker-not-a-secret-3a'
   writeFileSync(join(repo, '.env'), `API_TOKEN=${MARK}\n`) // ignored by .gitignore, never read by the hook
@@ -1982,8 +2042,8 @@ say('\nS48 1.3 stage 3A: a secret commit input file is refused before the commit
 }
 
 // ---------------------------------------------------------------- S49 doctor's scratch repositories ignore the user's git config and git hooks
-say("\nS49 doctor --canary: the dry run and canary scratch repositories run no git hook and no command from the user's global (HOME), XDG or system git config")
-{
+if (on('S49')) say("\nS49 doctor --canary: the dry run and canary scratch repositories run no git hook and no command from the user's global (HOME), XDG or system git config")
+if (on('S49')) {
   const repo = setupRepo('s49-doctor-git-config', 3, false, ['--hooks', 'local'])
   const traps = join(TMP, 's49-traps'), fwd = (p: string) => p.replace(/\\/g, '/')
   // prepare-commit-msg and post-commit run also with `commit --no-verify`: only an ignored hooks path keeps them out
@@ -2047,8 +2107,8 @@ say("\nS49 doctor --canary: the dry run and canary scratch repositories run no g
 }
 
 // ---------------------------------------------------------------- S50 clear-secret (kernel version 3, CLEAR_SECRET)
-say('\nS50 false secret alarm: READ_SECRET -> risky SHELL PAUSE -> agent clear-secret BLOCK -> human clear-secret --reason -> SHELL ALLOW')
-{
+if (on('S50')) say('\nS50 false secret alarm: READ_SECRET -> risky SHELL PAUSE -> agent clear-secret BLOCK -> human clear-secret --reason -> SHELL ALLOW')
+if (on('S50')) {
   const repo = setupRepo('s50-clear-secret')
   writeFileSync(join(repo, '.env'), 'EXAMPLE=placeholder-not-a-secret\n')
   check('Read .env: secretTainted = true', agentRead(repo, '.env').code === 0 && status(repo).secretTainted === true)
@@ -2090,8 +2150,8 @@ say('\nS50 false secret alarm: READ_SECRET -> risky SHELL PAUSE -> agent clear-s
 }
 
 // ---------------------------------------------------------------- S51 approve-tests on suspRev (kernel version 3)
-say('\nS51 suspicious revision: test edit -> approve-tests -> code edit -> gates -> commit without a new approval -> test edit -> commit BLOCK')
-{
+if (on('S51')) say('\nS51 suspicious revision: test edit -> approve-tests -> code edit -> gates -> commit without a new approval -> test edit -> commit BLOCK')
+if (on('S51')) {
   const repo = setupRepo('s51-susp-rev')
   const w = agentWrite(repo, 'tests/sum.test.mjs', "import {test} from 'node:test'\nimport assert from 'node:assert/strict'\nimport {sum} from '../src/sum.mjs'\n\ntest('sum', () => {\n  assert.equal(sum(2, 3), 5)\n  assert.equal(sum(0, 0), 0)\n})\n")
   const v1 = status(repo)
@@ -2113,7 +2173,31 @@ say('\nS51 suspicious revision: test edit -> approve-tests -> code edit -> gates
   keepEvents(repo, 's51-susp-rev')
 }
 
+// ---------------------------------------------------------------- a group ends here: its results for the run
+if (ONLY) {
+  writeFileSync(join(OUT, `group-${argOf('group') ?? '0'}.json`), JSON.stringify({ids: ONLY, ran, passes, failures, skipped, lines, hookCalls}))
+  process.exitCode = failures ? 1 : 0
+} else {
+// ---------------------------------------------------------------- the results of the other groups
+current = 'groups'
+check(`group 0 (${groups[0].join(' ')}) ran all its scenarios`, ran.join(',') === groups[0].join(','), ran.join(','))
+for (const c of children) {
+  const code = await c.done
+  const f = join(OUT, `group-${c.k}.json`)
+  const r = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null
+  check(`group ${c.k} (${c.ids.join(' ')}) ran all its scenarios (exit ${code}, log group-${c.k}.log)`, r !== null && r.ran.join(',') === c.ids.join(','), r ? r.ran.join(',') : 'no group-<k>.json')
+  // an error of the group process after it wrote group-<k>.json is no pass: its exit code is that of its result
+  check(`group ${c.k}: exit code ${code} is that of its result (${r ? `${r.failures} failed` : 'no result'})`, r !== null && code === (r.failures ? 1 : 0))
+  if (r) { passes += r.passes; failures += r.failures; skipped.push(...r.skipped); lines.push(...r.lines); hookCalls.push(...r.hookCalls) }
+}
+// the log in scenario order, whatever group ran a scenario
+const ORDER = ['start', ...SCENARIOS, 'groups']
+const merged = lines.map((l, i) => ({...l, i})).sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id) || a.i - b.i)
+lines.length = 0
+for (const l of merged) { lines.push(l); if (l.id !== 'start') console.log(l.text) }
+
 // ---------------------------------------------------------------- S12 (last: over all hook calls)
+current = 'S12'
 say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never exit 1')
 {
   const pres = hookCalls.filter((h) => h.event === 'PreToolUse')
@@ -2132,6 +2216,7 @@ say('\nS12 block protocol: BLOCK/PAUSE = exit 2 with the reason on stderr; never
 
 for (const s of skipped) say(`SKIPPED ${s}`)
 say(`\nRESULT: ${failures === 0 ? 'ALL PASS' : failures + ' FAIL'} (${passes} passed, ${failures} failed, ${skipped.length} skipped)`)
-writeFileSync(join(OUT, `e2e-${stamp}.log`), lines.join('\n') + '\n')
+writeFileSync(join(OUT, `e2e-${stamp}.log`), lines.map((l) => l.text).join('\n') + '\n')
 say(`log: ${join(OUT, `e2e-${stamp}.log`)}`)
 process.exitCode = failures ? 1 : 0
+}

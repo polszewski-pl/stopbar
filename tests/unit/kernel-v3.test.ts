@@ -12,6 +12,7 @@ import {existsSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:f
 import {dirname, join, resolve} from 'node:path'
 import {after, test} from 'node:test'
 import {fileURLToPath} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 import {attestation} from '../../dist/attest.js'
 import {human, init, upgrade} from '../../dist/commands.js'
 import {doctor} from '../../dist/doctor.js'
@@ -21,10 +22,10 @@ import {findRepo} from '../../dist/repo.js'
 import * as S from '../../dist/store.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const TMP = join(ROOT, '.e2e-tmp', 'unit-kernel-v3')
+const TMP = tempDir('unit-kernel-v3')
 const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...a], {cwd, encoding: 'utf8'})
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex')
-after(() => { rmSync(TMP, {recursive: true, force: true, maxRetries: 5}) })
+after(() => removeDir(TMP))
 
 type Opt = Record<string, string>
 const opts = (o: Opt) => ({get: (k: string) => o[k], has: (k: string) => k in o, int: (k: string, d: number) => (k in o ? Number(o[k]) : d)})

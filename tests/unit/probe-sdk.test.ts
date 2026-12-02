@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import {mkdirSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
-import {test} from 'node:test'
+import {after, test} from 'node:test'
 import {fileURLToPath, pathToFileURL} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 import {ProbeError, loadTarget, shrink} from '../../dist/probe/index.js'
 import {createRng, defineModel, MismatchError} from '../../dist/probe/sdk.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const TMP = join(ROOT, '.e2e-tmp', 'unit-probe')
-rmSync(TMP, {recursive: true, force: true}); mkdirSync(TMP, {recursive: true})
+const TMP = tempDir('unit-probe')
+after(() => removeDir(TMP))
 
 test('createRng: the same seed gives the same sequence, pinned values (equal on every platform)', () => {
   const a = createRng(7), b = createRng(7), c = createRng(8)

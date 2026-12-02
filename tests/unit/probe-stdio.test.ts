@@ -3,17 +3,18 @@ import {spawn, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {dirname, join, resolve} from 'node:path'
-import {test} from 'node:test'
+import {after, test} from 'node:test'
 import {fileURLToPath, pathToFileURL} from 'node:url'
+import {removeDir, tempDir} from '../lib.ts'
 import {loadCmd, probe, ProbeError, shrink} from '../../dist/probe/index.js'
 import {initProbe} from '../../dist/probe/init.js'
 import {CmdClient, commandFile, splitCommand} from '../../dist/probe/stdio.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const TMP = join(ROOT, '.e2e-tmp', 'unit-probe-stdio')
+const TMP = tempDir('unit-probe-stdio')
 const STUB = join(ROOT, 'tests', 'fixtures', 'ndjson-stack.mjs')
 const cmd = (...flags: string[]) => [`"${process.execPath}"`, `"${STUB}"`, ...flags].join(' ')
-rmSync(TMP, {recursive: true, force: true}); mkdirSync(TMP, {recursive: true})
+after(() => removeDir(TMP))
 
 /** Settles within `ms` or fails the test: an error of the external process must never hang the client. */
 function within<T>(p: Promise<T>, ms = 15000): Promise<T> {
