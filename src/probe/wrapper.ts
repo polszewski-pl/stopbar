@@ -305,13 +305,20 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
           gotCode = hook('PreToolUse', 'Bash', {command, run_in_background: true}, idOf)
           break
         }
-        expCode = expectPre(); gotCode = hook('PreToolUse', 'Bash', {command}, idOf)
+        // since 1.3.0, stage 3A2 (P1): the PreToolUse of a gate counts a pending tree change first (a human edit), so the
+        // run starts at the revision of the tree it runs on; a sync the kernel does not take (the budget) halts the
+        // session and refuses the start
+        const haltedBefore = halted()
+        if (!haltedBefore) mSync(0)
+        expCode = expectPre()
+        gotCode = hook('PreToolUse', 'Bash', {command}, idOf)
         if (gotCode !== 0 || expCode !== 0) {
-          // refused while halted: without an id, one more report may arrive while a start without an id waits
-          if (!a.id && halted() && waitingOf(g0) > 0) anonWaiting.set(g0, waitingOf(g0) + 1)
+          // refused while halted: without an id, one more report may arrive while a start without an id waits (only a
+          // session halted before this call: a start refused by its own sync counts no waiting report)
+          if (!a.id && haltedBefore && waitingOf(g0) > 0) anonWaiting.set(g0, waitingOf(g0) + 1)
           break
         }
-        // PreToolUse counts no tree change, so the run runs at the current revision; the start alone is no evidence
+        // the run runs at the current revision (counted by the sync above); the start alone is no evidence
         const gate = a.t === 'build' ? 'build' : 'test', startRev = view().treeRev
         const ended = (what: 'result' | 'unknown') => { evidence.push({gate, rev: startRev, what}) }
         const out = a.out ?? ''
@@ -349,6 +356,14 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
           ended('unknown')
           const c = postCode(mSync(0))
           expCode = a.outcome === 'interrupt' ? c : 2
+        } else if (a.outcome === 'interrupted') {
+          // since 1.3.0, stage 3A2 (row c): a run with its own id reported interrupted without an exit code has no known
+          // result: no gate counter changes, the call pays its cost by a step that changes no gate counter, and the gate
+          // is unconfirmed at this revision (a NOTE says so, exit 2)
+          kstep({op: 'SHELL', risky: false, cost})
+          ended('unknown')
+          mSync(0)
+          expCode = 2
         } else {
           if (a.outcome !== 'interrupt') {
             // the kernel does not execute the step when the session is halted or the step reaches the budget (from the

@@ -22,7 +22,8 @@ tcase('case 1: a failed full test run after a pass, then the tree sync fails: re
   const d = repo()
   const g0 = green(d)
   // since 1.3.0, revision 7 (N3): a failure counts only for a run with its own id
-  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'case1-test'}))
+  // the 1st git add is the sync in PreToolUse of the gate (since stage 3A2, P1); the 2nd is the sync after the result
+  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'case1-test'}), nth(2))
   assert.equal(out.code, 2); assert.match(out.msg ?? '', /FAIL-CLOSED/)
   const f = fresh(d)
   note('1 hook: tests fail, then sync fails', 1, out, f)
@@ -36,7 +37,8 @@ tcase('case 1: a failed full test run after a pass, then the tree sync fails: re
 tcase('case 1: a failed build after a pass, then the tree sync fails: red, buildFails + 1, commit refused', () => {
   const d = repo()
   const g0 = green(d)
-  const out = withFault('sync', () => gate(d, BUILD, false, {tool_use_id: 'case1-build'}))
+  // the 1st git add is the sync in PreToolUse of the gate (since stage 3A2, P1); the 2nd is the sync after the result
+  const out = withFault('sync', () => gate(d, BUILD, false, {tool_use_id: 'case1-build'}), nth(2))
   assert.equal(out.code, 2)
   const f = fresh(d)
   note('1 hook: build fails, then sync fails', 1, out, f)
@@ -51,9 +53,10 @@ tcase('case 1: each failed run with a later fault counts once toward maxRetries 
   green(d)
   // two runs, each with its own tool_use_id for its start and its result (two identical id-less events could be one
   // event delivered twice: gate-persist-rev3.test.ts)
-  withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-1'}))
+  // the 1st git add is the sync in PreToolUse of the gate (since stage 3A2, P1); the 2nd is the sync after the result
+  withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-1'}), nth(2))
   assert.equal(fresh(d).k.testFails, 1)
-  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-2'}))
+  const out = withFault('sync', () => gate(d, TEST, false, {tool_use_id: 'retry-2'}), nth(2))
   const f = fresh(d)
   note('1 hook: 2nd failure + sync fault, maxRetries 2', 1, out, f)
   assert.equal(f.k.testFails, 2); assert.equal(f.k.halted, true)
@@ -73,6 +76,25 @@ tcase('case 1: `stopbar run test` exits 1 and the tree sync after it fails: reco
   assert.equal(f.tests, false); assert.equal(f.k.testFails, 1)
   refused(f, 'run test failure')
 })
+
+for (const [g, cmd] of [['build', BUILD], ['test', TEST]] as const) {
+  tcase(`case 1 (3A2, P1) ${g}: the tree sync in PreToolUse of the gate fails: FAIL-CLOSED, no start saved, counters unchanged`, () => {
+    const d = repo()
+    const g0 = green(d)
+    const out = withFault('sync', () => pre(d, cmd, {tool_use_id: `p1-sync-${g}`}))
+    assert.equal(out.code, 2); assert.match(out.msg ?? '', /FAIL-CLOSED/)
+    let f = fresh(d)
+    note(`1 hook: the sync in PreToolUse of ${g} fails`, -1, out, f)
+    assert.deepEqual((f.st.unconfirmed ?? []).map((u: {gate: string}) => u.gate), [], 'no run start saved')
+    assert.equal(f.k.buildFails, g0.k.buildFails); assert.equal(f.k.testFails, g0.k.testFails)
+    assert.equal(f.k.treeRev, g0.k.treeRev)
+    assert.ok(f.allowed, 'the refused call changed nothing: the earlier pass of the same tree stands')
+    // a post event of the refused call names no saved start: it counts nothing
+    fail(d, cmd, {tool_use_id: `p1-sync-${g}`})
+    f = fresh(d)
+    assert.equal(f.k.buildFails, g0.k.buildFails); assert.equal(f.k.testFails, g0.k.testFails)
+  })
+}
 
 // ---------------------------------------------------------------- case 2: the result write fails or the start is not saved
 tcase('case 2: the write of a failed result fails: the run stays unconfirmed after a restart, the old pass allows nothing', () => {

@@ -14,6 +14,9 @@ export type Internal = {
   tool_name?: string
   tool_input?: Record<string, unknown>
   tool_response?: unknown
+  /** The run id of one tool call, in its pre and post events, from a client whose events carry one (codex, cursor). */
+  tool_use_id?: string
+  is_error?: boolean
   is_interrupt?: boolean
   stop_hook_active?: boolean
   stopbar: {adapter: AdapterName; rawKeys: string[]; requireExitCode?: boolean; event: string; tool?: string}
@@ -83,21 +86,48 @@ export function make(adapter: AdapterName, raw: Record<string, unknown>, event: 
   return {...base, stopbar: {adapter, rawKeys: Object.keys(raw), event, ...extra}} as Internal
 }
 
-/** Exit code inside a tool result: a number field, or text such as "Exit code: 1" / "exited with code 1" / "Exit Code: 1". */
-export function exitCodeIn(r: unknown, depth = 0): number | undefined {
+/** The exit code inside a tool result, and the flags the hook reads beside it (interrupted, is_error === true) of every
+ *  object on the way to that code: the result itself, a JSON text it holds, and the nested fields searched for the code.
+ *  The metadata object of each of them (an object or a JSON text) counts as part of it (since stage 3A2, O-26). */
+export type ExitInfo = {code: number; interrupted: boolean; isError: boolean}
+const flagsOf = (x: unknown): {interrupted: boolean; isError: boolean} => {
+  let v = x
+  if (typeof v === 'string' && v.trim().startsWith('{')) { try { v = JSON.parse(v.trim()) } catch { v = undefined } }
+  const o = v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+  return {interrupted: o.interrupted === true, isError: o.is_error === true}
+}
+export function exitInfoIn(r: unknown, depth = 0): ExitInfo | undefined {
   if (r === null || r === undefined || depth > 3) return undefined
   if (typeof r === 'string') {
     const t = r.trim()
-    if (t.startsWith('{')) { try { return exitCodeIn(JSON.parse(t), depth + 1) } catch { /* plain text */ } }
+    if (t.startsWith('{')) { try { return exitInfoIn(JSON.parse(t), depth + 1) } catch { /* plain text */ } }
     const m = /(?:exit(?:ed with)?[ _]?code|exit status)\s*[:=]?\s*(-?\d+)/i.exec(t)
-    return m ? Number(m[1]) : undefined
+    return m ? {code: Number(m[1]), interrupted: false, isError: false} : undefined
   }
   if (typeof r !== 'object') return undefined
   const o = r as Record<string, unknown>
-  for (const k of ['exitCode', 'exit_code', 'returnCode', 'code', 'status_code']) if (typeof o[k] === 'number') return o[k] as number
-  for (const k of ['metadata', 'result', 'output', 'llmContent', 'returnDisplay']) { const c = exitCodeIn(o[k], depth + 1); if (c !== undefined) return c }
+  const own = flagsOf(o), meta = flagsOf(o.metadata)
+  const here = {interrupted: own.interrupted || meta.interrupted, isError: own.isError || meta.isError}
+  for (const k of ['exitCode', 'exit_code', 'returnCode', 'code', 'status_code']) if (typeof o[k] === 'number') return {code: o[k] as number, ...here}
+  for (const k of ['metadata', 'result', 'output', 'llmContent', 'returnDisplay']) {
+    const c = exitInfoIn(o[k], depth + 1)
+    if (c !== undefined) return {code: c.code, interrupted: c.interrupted || here.interrupted, isError: c.isError || here.isError}
+  }
   return undefined
 }
+/** Exit code inside a tool result: a number field, or text such as "Exit code: 1" / "exited with code 1" / "Exit Code: 1". */
+export const exitCodeIn = (r: unknown): number | undefined => exitInfoIn(r)?.code
+
+/** The run id of a tool call as the client sends it (a non-empty string), for the adapters of clients whose events carry
+ *  one. Nothing else stands in for it: the event text, its hash, the output or the exit code do not tell runs apart. */
+export const runIdOf = (x: unknown): {tool_use_id?: string} => (typeof x === 'string' && x.length > 0 ? {tool_use_id: x} : {})
+/** A tool result replaced by its exit code keeps the flags the hook reads beside it (interrupted, is_error), from the
+ *  place the code was found (exitInfoIn); an is_error of the event itself is kept too (errorFlagOf): exit code 0 with
+ *  such a flag is no pass. */
+export function withExitCode(x: ExitInfo): Record<string, unknown> {
+  return {...(x.interrupted ? {interrupted: true} : {}), ...(x.isError ? {is_error: true} : {}), exitCode: x.code}
+}
+export const errorFlagOf = (i: Record<string, unknown>): {is_error?: true} => (i.is_error === true ? {is_error: true} : {})
 
 export const json = (o: unknown) => JSON.stringify(o)
 

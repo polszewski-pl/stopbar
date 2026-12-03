@@ -2,7 +2,9 @@
 // (pre-tool-use / post-tool-use / stop .command.input and .command.output): every input carries turn_id and model.
 // There is no failure event: PostToolUse also follows a failed command, so a gate passes only with an exit code 0
 // found in tool_response. Output: JSON on stdout with exit 0 (permissionDecision deny / decision block).
-import {type Adapter, str, type Kind, byName, commandText, edit, exitCodeIn, json, make, patchPaths, shell, type ToolClass} from './types.ts'
+// Run id: tool_use_id of PreToolUse and PostToolUse (as in the payloads of tests/unit/adapters.test.ts and tests/e2e.ts;
+// not yet confirmed from a live session), passed on so that a gate result is bound to its own run.
+import {type Adapter, str, type Kind, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, patchPaths, runIdOf, shell, type ToolClass, withExitCode} from './types.ts'
 
 const SHELL = new Set(['Bash', 'shell', 'exec_command', 'local_shell', 'unified_exec', 'shell_command', 'container.exec'])
 
@@ -21,15 +23,15 @@ export const codex: Adapter = {
     const ev = i.hook_event_name, ti = (i.tool_input && typeof i.tool_input === 'object' ? i.tool_input : {}) as Record<string, unknown>
     if (ev === 'PreToolUse') {
       const t = tool(String(i.tool_name ?? ''), ti)
-      return {kind: 'pre-tool', event: make('codex', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...t}, {tool: str(i.tool_name)})}
+      return {kind: 'pre-tool', event: make('codex', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...t, ...runIdOf(i.tool_use_id)}, {tool: str(i.tool_name)})}
     }
     if (ev === 'PostToolUse') {
       const t = tool(String(i.tool_name ?? ''), ti)
-      const code = exitCodeIn(i.tool_response)
-      const failed = code !== undefined && code !== 0
+      const x = exitInfoIn(i.tool_response)
+      const failed = x !== undefined && x.code !== 0
       return {kind: failed ? 'post-tool-failure' : 'post-tool',
-        event: make('codex', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse', cwd: str(i.cwd), ...t,
-          tool_response: code === undefined ? i.tool_response : {exitCode: code}}, {requireExitCode: true, tool: str(i.tool_name)})}
+        event: make('codex', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse', cwd: str(i.cwd), ...t, ...runIdOf(i.tool_use_id), ...errorFlagOf(i),
+          tool_response: x === undefined ? i.tool_response : withExitCode(x)}, {requireExitCode: true, tool: str(i.tool_name)})}
     }
     if (ev === 'Stop') return {kind: 'stop', event: make('codex', i, ev, {hook_event_name: 'Stop', cwd: str(i.cwd), stop_hook_active: i.stop_hook_active === true})}
     return {kind: 'other', event: null}

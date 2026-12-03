@@ -3,7 +3,9 @@
 // beforeReadFile, afterFileEdit, afterShellExecution. Permission events: exit 2 denies, and the JSON on stdout carries
 // permission "deny" with user_message and agent_message. Other non-zero exits are fail-open unless the entry sets
 // failClosed: true, so `stopbar init --hooks cursor` writes failClosed: true.
-import {type Adapter, str, byName, commandText, edit, exitCodeIn, json, make, outbound, pathsOf, read, shell, type ToolClass} from './types.ts'
+// Run id: tool_use_id of preToolUse, postToolUse and postToolUseFailure (as in the payloads of tests/unit/adapters.test.ts
+// and tests/e2e.ts; not yet confirmed from a live session). The older shell events carry none and pass none.
+import {type Adapter, str, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, outbound, pathsOf, read, runIdOf, shell, type ToolClass, withExitCode} from './types.ts'
 
 function tool(name: string, ti: Record<string, unknown>): ToolClass {
   if (name === 'Shell') return shell(commandText(ti.command), ti.is_background === true || ti.run_in_background === true)
@@ -28,19 +30,21 @@ export const cursor: Adapter = {
     const cwd = typeof i.cwd === 'string' && i.cwd ? i.cwd : Array.isArray(i.workspace_roots) ? i.workspace_roots[0] : undefined
     const base = (t: ToolClass) => ({cwd, ...t})
     switch (ev) {
-      case 'preToolUse': return {kind: 'pre-tool', event: make('cursor', i, ev, {hook_event_name: 'PreToolUse', ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input)))}, {tool: str(i.tool_name)})}
+      case 'preToolUse': return {kind: 'pre-tool', event: make('cursor', i, ev, {hook_event_name: 'PreToolUse', ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), ...runIdOf(i.tool_use_id)}, {tool: str(i.tool_name)})}
       case 'beforeShellExecution': return {kind: 'pre-tool', event: make('cursor', i, ev, {hook_event_name: 'PreToolUse', ...base(shell(commandText(i.command)))})}
       case 'beforeMCPExecution': return {kind: 'pre-tool', event: make('cursor', i, ev, {hook_event_name: 'PreToolUse', ...base(outbound(`mcp__${i.mcp_server_name ?? 'server'}__${i.tool_name ?? 'tool'}`))})}
       case 'beforeReadFile': return {kind: 'pre-tool', event: make('cursor', i, ev, {hook_event_name: 'PreToolUse', ...base(read(pathsOf(i)))})}
       case 'postToolUse': {
         const out = toolInput(i.tool_output)
-        const code = exitCodeIn(out)
-        const failed = code !== undefined && code !== 0
+        const x = exitInfoIn(out)
+        const failed = x !== undefined && x.code !== 0
+        // since 1.3.0 (stage 3A2): a gate passes only with an exit code 0 found in tool_output; without one the result
+        // is unknown (a failed command has its own postToolUseFailure)
         return {kind: failed ? 'post-tool-failure' : 'post-tool', event: make('cursor', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse',
-          ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), tool_response: code === undefined ? out : {exitCode: code}}, {tool: str(i.tool_name)})}
+          ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), ...runIdOf(i.tool_use_id), ...errorFlagOf(i), tool_response: x === undefined ? out : withExitCode(x)}, {requireExitCode: true, tool: str(i.tool_name)})}
       }
       case 'postToolUseFailure': return {kind: 'post-tool-failure', event: make('cursor', i, ev, {hook_event_name: 'PostToolUseFailure',
-        ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), is_interrupt: i.is_interrupt === true || i.failure_type === 'permission_denied'}, {tool: str(i.tool_name)})}
+        ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), ...runIdOf(i.tool_use_id), is_interrupt: i.is_interrupt === true || i.failure_type === 'permission_denied'}, {tool: str(i.tool_name)})}
       case 'afterFileEdit': return {kind: 'post-tool', event: make('cursor', i, ev, {hook_event_name: 'PostToolUse', ...base(edit(pathsOf(i)))})}
       // no exit code in afterShellExecution: a gate command seen only here never passes (use postToolUse)
       case 'afterShellExecution': return {kind: 'post-tool', event: make('cursor', i, ev, {hook_event_name: 'PostToolUse', ...base(shell(commandText(i.command)))}, {requireExitCode: true})}

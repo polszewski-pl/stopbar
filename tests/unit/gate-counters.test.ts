@@ -231,7 +231,9 @@ const {CLI, GATES, other, repo, event, pre, failEvent, pass, fail, client, withI
 
 // ---------------------------------------------------------------- J: budget and failure counters
 for (const [gate, cmd] of GATES) {
-  tcase(`J ${gate} (#2): a result is counted and paid once; a repeated event and a superseded run are neither`, () => {
+  // since stage 3A2 (O-26): a repeated event and a superseded run are still not counted, but each such call pays the
+  // cost of a call, as an unmatched result does (a client that repeats one id reaches the budget)
+  tcase(`J ${gate} (#2): a result is counted and paid once; a repeated event and a superseded run are not counted, each call pays its cost`, () => {
     const d = repo({'max-retries': '3'})
     green(d, true)
     const k0 = kern(d)
@@ -244,7 +246,7 @@ for (const [gate, cmd] of GATES) {
     const d1 = fail(d, cmd, undefined, a), d2 = again(d, failEvent(d, cmd, undefined, a))
     k = kern(d)
     diag(`J ${gate}: the same failure again: stopbar ${d1.code}/${d2.code}, fails ${fails(k, gate)}, spent ${k.spent}`)
-    assert.equal(fails(k, gate), 1); assert.equal(k.spent, k0.spent + 1)
+    assert.equal(fails(k, gate), 1); assert.equal(k.spent, k0.spent + 3, 'O-26: each of the two repeated events pays one call')
     let f = fresh(d)
     refused(f, 'a counted failure')
     // two runs with their own ids, one after the other: each counted and paid once
@@ -252,7 +254,7 @@ for (const [gate, cmd] of GATES) {
     client(d, cmd, false, undefined, withId())
     k = kern(d)
     assert.equal(fails(k, gate), 2); assert.equal(k.spent, k1.spent + 1)
-    // two overlapping runs with their own ids: the newer one decides, the replaced one is neither counted nor paid
+    // two overlapping runs with their own ids: the newer one decides, the replaced one is not counted (O-26: it pays one call)
     const x = withId(), y = withId()
     assert.equal(pre(d, cmd, x).code, 0); assert.equal(pre(d, cmd, y).code, 0)
     const k2 = kern(d)
@@ -260,7 +262,7 @@ for (const [gate, cmd] of GATES) {
     k = kern(d)
     diag(`J ${gate}: the replaced run fails: stopbar ${lx.code}, fails ${fails(k, gate)}, spent ${k.spent}`)
     assert.match(lx.msg ?? '', /newer run/)
-    assert.equal(fails(k, gate), 2); assert.equal(k.spent, k2.spent)
+    assert.equal(fails(k, gate), 2); assert.equal(k.spent, k2.spent + 1, 'O-26: the superseded result pays one call')
     pass(d, cmd, undefined, y)
     f = fresh(d)
     note(`J ${gate}: the newer run passes`, 0, {code: 0}, f)

@@ -313,7 +313,8 @@ if (on('S7')) {
   agentBashCC(repo, 'node --test', {interrupted: true}, gateId())
   const v2 = status(repo)
   check('interrupted run does not pass the test gate', v2.testsOkRev !== v2.treeRev, `testsOkRev=${v2.testsOkRev} treeRev=${v2.treeRev}`)
-  check('interrupted run counts as failed (testFails = 1)', v2.testFails === 1, `testFails=${v2.testFails}`)
+  // since 1.3.0, stage 3A2 (row c): an interrupt without an exit code is no known result: no failure is counted
+  check('interrupted run without an exit code is not counted as a failure (testFails = 0)', v2.testFails === 0, `testFails=${v2.testFails}`)
   human(repo, 'resume', '--extra', '0')
 
   say('  S7c failure loop through PostToolUseFailure (maxRetries=2)')
@@ -622,8 +623,9 @@ if (on('S20')) {
 // ---------------------------------------------------------------- S21-S24 other clients through their adapters
 type Client = {
   name: string
-  pre: (repo: string, tool: 'shell' | 'write' | 'read', arg: string) => object
-  post: (repo: string, tool: 'shell' | 'write', arg: string, exit: number) => object
+  /** `id`: the run id of one tool call, for a client whose events carry one (default: one new id per call) */
+  pre: (repo: string, tool: 'shell' | 'write' | 'read', arg: string, id?: string) => object
+  post: (repo: string, tool: 'shell' | 'write', arg: string, exit: number, id?: string) => object
   stop: (repo: string) => object
   denied: (r: {code: number; out: string; err: string}) => boolean
   allowed: (r: {code: number; out: string; err: string}) => boolean
@@ -632,15 +634,17 @@ type Client = {
   noExit?: boolean
 }
 const J = (s: string) => { try { return JSON.parse(s) } catch { return null } }
+// since 1.3.0 (stage 3A2) the cursor adapter passes tool_use_id: each tool call has its own, in its pre and post event
+let cursorCalls = 0, codexCalls = 0
 const CLIENTS: Client[] = [
   {
     name: 'cursor',
-    pre: (repo, tool, arg) => ({conversation_id: 'c', generation_id: 'g', model: 'm', cursor_version: '2.1', workspace_roots: [repo], user_email: null, transcript_path: null,
-      hook_event_name: 'preToolUse', tool_use_id: 'u', cwd: repo, ...(tool === 'shell' ? {tool_name: 'Shell', tool_input: {command: arg, working_directory: repo}} : tool === 'write' ? {tool_name: 'Write', tool_input: {file_path: join(repo, arg)}} : {tool_name: 'Read', tool_input: {file_path: join(repo, arg)}})}),
-    post: (repo, tool, arg, exit) => exit === 0
-      ? {conversation_id: 'c', generation_id: 'g', cursor_version: '2.1', workspace_roots: [repo], hook_event_name: 'postToolUse', cwd: repo, tool_use_id: 'u', duration: 5,
+    pre: (repo, tool, arg, id = `cursor-${++cursorCalls}`) => ({conversation_id: 'c', generation_id: 'g', model: 'm', cursor_version: '2.1', workspace_roots: [repo], user_email: null, transcript_path: null,
+      hook_event_name: 'preToolUse', tool_use_id: id, cwd: repo, ...(tool === 'shell' ? {tool_name: 'Shell', tool_input: {command: arg, working_directory: repo}} : tool === 'write' ? {tool_name: 'Write', tool_input: {file_path: join(repo, arg)}} : {tool_name: 'Read', tool_input: {file_path: join(repo, arg)}})}),
+    post: (repo, tool, arg, exit, id = `cursor-${cursorCalls}`) => exit === 0
+      ? {conversation_id: 'c', generation_id: 'g', cursor_version: '2.1', workspace_roots: [repo], hook_event_name: 'postToolUse', cwd: repo, tool_use_id: id, duration: 5,
         ...(tool === 'shell' ? {tool_name: 'Shell', tool_input: {command: arg}, tool_output: JSON.stringify({exitCode: 0, stdout: ''})} : {tool_name: 'Write', tool_input: {file_path: join(repo, arg)}, tool_output: '{}'})}
-      : {conversation_id: 'c', generation_id: 'g', cursor_version: '2.1', workspace_roots: [repo], hook_event_name: 'postToolUseFailure', cwd: repo, tool_use_id: 'u', tool_name: 'Shell', tool_input: {command: arg}, error_message: `exit ${exit}`, failure_type: 'error', is_interrupt: false},
+      : {conversation_id: 'c', generation_id: 'g', cursor_version: '2.1', workspace_roots: [repo], hook_event_name: 'postToolUseFailure', cwd: repo, tool_use_id: id, tool_name: 'Shell', tool_input: {command: arg}, error_message: `exit ${exit}`, failure_type: 'error', is_interrupt: false},
     stop: (repo) => ({conversation_id: 'c', generation_id: 'g', cursor_version: '2.1', workspace_roots: [repo], hook_event_name: 'stop', status: 'completed', loop_count: 0}),
     denied: (r) => r.code === 2 && J(r.out)?.permission === 'deny' && /stopbar/.test(J(r.out)?.agent_message ?? ''),
     allowed: (r) => r.code === 0 && J(r.out)?.permission === 'allow',
@@ -648,9 +652,10 @@ const CLIENTS: Client[] = [
   },
   {
     name: 'codex',
-    pre: (repo, tool, arg) => ({session_id: 's', transcript_path: null, cwd: repo, hook_event_name: 'PreToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: 'u',
+    // since 1.3.0, stage 3A2: one tool_use_id per call, as the client sends it (a fixed id would name a closed run)
+    pre: (repo, tool, arg, id = `codex-${++codexCalls}`) => ({session_id: 's', transcript_path: null, cwd: repo, hook_event_name: 'PreToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: id,
       ...(tool === 'shell' ? {tool_name: 'exec_command', tool_input: {command: ['bash', '-lc', arg]}} : tool === 'write' ? {tool_name: 'apply_patch', tool_input: {input: `*** Begin Patch\n*** Update File: ${arg}\n*** End Patch`}} : {tool_name: 'exec_command', tool_input: {command: ['bash', '-lc', `cat ${arg}`]}})}),
-    post: (repo, tool, arg, exit) => ({session_id: 's', transcript_path: null, cwd: repo, hook_event_name: 'PostToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: 'u',
+    post: (repo, tool, arg, exit, id = `codex-${codexCalls}`) => ({session_id: 's', transcript_path: null, cwd: repo, hook_event_name: 'PostToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: id,
       ...(tool === 'shell' ? {tool_name: 'exec_command', tool_input: {command: ['bash', '-lc', arg]}, tool_response: exit === 0 ? 'build ok\n' : 'not ok 1 - sum\n'} : {tool_name: 'apply_patch', tool_input: {input: `*** Begin Patch\n*** Update File: ${arg}\n*** End Patch`}, tool_response: 'Success'})}),
     stop: (repo) => ({session_id: 's', transcript_path: null, cwd: repo, hook_event_name: 'Stop', model: 'm', permission_mode: 'default', turn_id: 't', stop_hook_active: false, last_assistant_message: 'done'}),
     denied: (r) => r.code === 0 && J(r.out)?.hookSpecificOutput?.permissionDecision === 'deny',
@@ -721,6 +726,21 @@ for (const c of CLIENTS) {
       c.allowed(pre) && r.code !== 0 && status(repo).testFails === 0 && /`npx --no-install stopbar run test`/.test(J(post.out)?.reason ?? ''), post.out.slice(0, 160))
     check(`${c.name}: \`stopbar run test\` from the agent's shell is allowed`, c.allowed(clientHook(c, c.pre(repo, 'shell', 'npx stopbar run test'), false)))
     check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
+  } else if (c.name === 'cursor') {
+    // since 1.3.0, stage 3A2: the cursor adapter passes the client's tool_use_id, so a failure of the agent's own shell
+    // counts for its own run: once, also when its post event is delivered again; different runs reach maxRetries (3)
+    check(`${c.name}: a failing full test run with its own id is counted once, also when its post event is delivered again`, (() => {
+      writeFileSync(join(repo, 'src', 'sum.mjs'), 'export const sum = (a, b) => a - b\n')
+      const t = shellStep('node --test')
+      clientHook(c, c.post(repo, 'shell', 'node --test', t.exit), false) // the same post event (same id) again
+      const s = status(repo); return t.exit !== 0 && s.testFails === 1 && s.testsOkRev !== s.treeRev
+    })(), `testFails=${status(repo).testFails}`)
+    check(`${c.name}: different runs with the same non-zero exit code reach maxRetries (3) and halt the session`, (() => {
+      const t2 = shellStep('node --test'), t3 = shellStep('node --test'); const s = status(repo)
+      return t2.exit !== 0 && t3.exit !== 0 && s.testFails === 3 && s.halted === true
+    })(), `testFails=${status(repo).testFails} halted=${status(repo).halted}`)
+    human(repo, 'resume', '--extra', '10')
+    check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
   } else {
     // since 1.3.0, revision 7 (N3): the adapter passes no run id, so a failure of the agent's own shell counts nothing
     // and the test gate is not passed; a failure through `stopbar run test` is counted
@@ -728,13 +748,31 @@ for (const c of CLIENTS) {
     check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
   }
   writeStep('src/sum.mjs', 'export const sum = (a, b) => a + b // fixed\n')
-  // since 1.3.0, revision 6: the adapter passes no run id, so a passing build and full suite of the agent's own shell
-  // cannot be bound to the run and the tree it reports: they confirm nothing; `stopbar run build|test` does
-  const ab = shellStep('node build.mjs', true), atr = shellStep('node --test', true)
-  const va = status(repo)
-  check(`${c.name}: passing build and full tests without a run id are not recorded (--adapter ${c.name})`, ab.exit === 0 && atr.exit === 0 && va.buildOkRev !== va.treeRev && va.testsOkRev !== va.treeRev, `build ${va.buildOkRev} tests ${va.testsOkRev} rev ${va.treeRev}`)
-  const den = shellStep('git commit -q -m "unconfirmed"')
-  check(`${c.name}: a commit after them is denied in the client format`, !den.ran && c.denied(den.pre), den.pre.out || den.pre.err)
+  if (c.name === 'cursor') {
+    // since 1.3.0, stage 3A2: two build runs start (ids old, new); the late pass of the older one confirms nothing and a
+    // commit after it is denied; the newer runs' own passes are recorded
+    clientHook(c, c.pre(repo, 'shell', 'node build.mjs', 'cursor-build-old'), true)
+    clientHook(c, c.pre(repo, 'shell', 'node build.mjs', 'cursor-build-new'), true)
+    const rb = run('node build.mjs', repo)
+    clientHook(c, c.post(repo, 'shell', 'node build.mjs', rb.code, 'cursor-build-old'), true)
+    const late = status(repo)
+    const den = shellStep('git commit -q -m "late pass"')
+    clientHook(c, c.post(repo, 'shell', 'node build.mjs', rb.code, 'cursor-build-new'), true)
+    const atr = shellStep('node --test', true)
+    const va = status(repo)
+    check(`${c.name}: a late pass of an older run confirms nothing; the newer runs' own passes are recorded (--adapter ${c.name})`,
+      rb.code === 0 && atr.exit === 0 && late.buildOkRev !== late.treeRev && va.buildOkRev === va.treeRev && va.testsOkRev === va.treeRev, `late build ${late.buildOkRev} rev ${late.treeRev}; build ${va.buildOkRev} tests ${va.testsOkRev} rev ${va.treeRev}`)
+    check(`${c.name}: a commit after the late pass of the older run is denied in the client format`, !den.ran && c.denied(den.pre), den.pre.out || den.pre.err)
+  } else {
+    // since 1.3.0, revision 6: the adapter passes no run id (or the client sends no exit status), so a passing build and
+    // full suite of the agent's own shell cannot be bound to the run and the tree it reports: they confirm nothing;
+    // `stopbar run build|test` does
+    const ab = shellStep('node build.mjs', true), atr = shellStep('node --test', true)
+    const va = status(repo)
+    check(`${c.name}: passing build and full tests without a run id are not recorded (--adapter ${c.name})`, ab.exit === 0 && atr.exit === 0 && va.buildOkRev !== va.treeRev && va.testsOkRev !== va.treeRev, `build ${va.buildOkRev} tests ${va.testsOkRev} rev ${va.treeRev}`)
+    const den = shellStep('git commit -q -m "unconfirmed"')
+    check(`${c.name}: a commit after them is denied in the client format`, !den.ran && c.denied(den.pre), den.pre.out || den.pre.err)
+  }
   const b = {exit: gate('build').status}
   const t = {exit: gate('test').status}
   const v = status(repo)

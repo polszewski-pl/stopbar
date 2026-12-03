@@ -16,6 +16,7 @@ after the split). The case code moved section by section without a change; the h
 | Directories | every gate file | one `mkdtemp` in `os.tmpdir()` per file (`tempDir`), removed after the file (`removeDir`), instead of `.e2e-tmp/unit-gate-persist*`. |
 | E2E S37 `probe init --name ../evil` | `tests/e2e.ts` | `!existsSync(join(TMP, 'evil.probe.ts'))` → `!existsSync(join(dirname(idir), 'evil.probe.ts'))`: the same directory (the parent of `--out`), which is now a mkdtemp under `.test-out/` (P3) instead of `TMP`. |
 | E2E S40 repository `s40-default-git-hooks` | `tests/e2e.ts` (was line 1536, now 1595–1596) | `setupRepo('s40-default-git-hooks')` in `TMP` → `setupRepo(..., PKG_TMP)` in a mkdtemp under `.test-out/` (P3), removed in `finally`. The check "doctor from the pinned runtime has no false [WARN] kernel link while gdp-wired resolves" needs gdp-wired to resolve from the repository, as it did under `.e2e-tmp` inside the package; in `os.tmpdir()` the WARN would be true, not false. The checks are unchanged. |
+| J build / J test (#2), stage 3A2 (O-26) | `gate-counters.test.ts` | renamed from "… a repeated event and a superseded run are neither" to "… are not counted, each call pays its cost": a repeated event of a counted result and the result of a superseded run pay the cost of a call (`spent` +1 each), as an unmatched result does; the failure counters are unchanged. |
 
 ## New cases
 
@@ -110,9 +111,9 @@ after the split). The case code moved section by section without a change; the h
 | gate-persist-rev4.test.ts | I test (#10): stopbar reset during an id-less run on a changed tree: its late pass confirms nothing | gate-attribution-runs.test.ts |
 | gate-persist-rev4.test.ts | I test (#9): the late id-less failure of a run that stopbar run replaced leaves the gate unconfirmed (revision 7, F2), also with a new event text | gate-attribution-runs.test.ts |
 | gate-persist-rev4.test.ts | I test (#7): a late failure of an older tree only makes the gate red | gate-attribution-runs.test.ts |
-| gate-persist-rev4.test.ts | J build (#2): a result is counted and paid once; a repeated event and a superseded run are neither | gate-counters.test.ts |
+| gate-persist-rev4.test.ts | J build (#2): a result is counted and paid once; a repeated event and a superseded run are not counted, each call pays its cost | gate-counters.test.ts |
 | gate-persist-rev4.test.ts | J build (#2): id-less failures, repeated or not, are not counted (revision 7, N3), the gate unconfirmed | gate-counters.test.ts |
-| gate-persist-rev4.test.ts | J test (#2): a result is counted and paid once; a repeated event and a superseded run are neither | gate-counters.test.ts |
+| gate-persist-rev4.test.ts | J test (#2): a result is counted and paid once; a repeated event and a superseded run are not counted, each call pays its cost | gate-counters.test.ts |
 | gate-persist-rev4.test.ts | J test (#2): id-less failures, repeated or not, are not counted (revision 7, N3), the gate unconfirmed | gate-counters.test.ts |
 | gate-persist-rev5.test.ts | K build, halted, id retry (#1): interrupted retries keep the gate unconfirmed; a result of a retry decides | gate-interrupt.test.ts |
 | gate-persist-rev5.test.ts | K build, halted, id-less retry (#1): interrupted retries keep the gate unconfirmed; a result of a retry decides | gate-interrupt.test.ts |

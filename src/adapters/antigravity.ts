@@ -2,6 +2,8 @@
 // hookEventName, toolCall {id, name, args}, cwd, workspacePaths; PostToolUse carries `error` when the tool failed;
 // Stop carries continuationActive. Output is JSON on stdout: PreToolUse {"decision": "deny", "reason"}; Stop
 // {"decision": "continue", "reason"} keeps the agent working. Tool names are the lower-cased step types.
+// Run id: none is passed (1.3.0). toolCall.id is not known to be unique across turns, and an id that repeats would let a
+// late result pass a newer run; gate results of the agent's shell stay unconfirmed and `stopbar run build|test` records them.
 import {type Adapter, str, byName, commandText, edit, json, make, outbound, pathsOf, read, shell, type ToolClass} from './types.ts'
 
 // names seen in a live Antigravity CLI 1.5.18 session (write_file with Path) plus the step types of its hooks spec

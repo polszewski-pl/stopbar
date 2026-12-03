@@ -1,7 +1,9 @@
 // Gemini CLI (.gemini/settings.json "hooks"). Events BeforeTool, AfterTool and AfterAgent (the end of a turn). Exit 2 is
 // a system block with the reason on stderr; any other non-zero exit is only a warning and the call proceeds, and
 // invalid JSON on stdout counts as "allow". Stopbar exits 2 for every block and fail-closed error.
-import {type Adapter, str, byName, commandText, edit, exitCodeIn, json, make, outbound, pathsOf, read, shell, type ToolClass} from './types.ts'
+// Run id: none known in BeforeTool and AfterTool, so none is passed: gate results of the agent's shell stay unconfirmed and
+// `stopbar run build|test` records them.
+import {type Adapter, str, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, outbound, pathsOf, read, shell, type ToolClass, withExitCode} from './types.ts'
 
 const UNIQUE = new Set(['BeforeTool', 'AfterTool', 'BeforeAgent', 'AfterAgent', 'BeforeModel', 'AfterModel', 'BeforeToolSelection', 'PreCompress', 'Notification'])
 
@@ -27,10 +29,10 @@ export const gemini: Adapter = {
     if (ev === 'BeforeTool') return {kind: 'pre-tool', event: make('gemini', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...tool(String(i.tool_name ?? ''), ti)}, {tool: str(i.tool_name)})}
     if (ev === 'AfterTool') {
       const r = (i.tool_response ?? {}) as Record<string, unknown>
-      const code = exitCodeIn(r)
+      const x = exitInfoIn(r), code = x?.code
       const failed = !!r.error || (code !== undefined && code !== 0)
       return {kind: failed ? 'post-tool-failure' : 'post-tool', event: make('gemini', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse', cwd: str(i.cwd),
-        ...tool(String(i.tool_name ?? ''), ti), tool_response: code === undefined ? r : {exitCode: code}}, {tool: str(i.tool_name)})}
+        ...tool(String(i.tool_name ?? ''), ti), ...errorFlagOf(i), tool_response: x === undefined ? r : withExitCode(x)}, {tool: str(i.tool_name)})}
     }
     if (ev === 'AfterAgent') return {kind: 'stop', event: make('gemini', i, ev, {hook_event_name: 'Stop', cwd: str(i.cwd), stop_hook_active: i.stop_hook_active === true})}
     return {kind: 'other', event: null}

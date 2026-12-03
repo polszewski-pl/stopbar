@@ -402,7 +402,38 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       }
       // a counted run starts: saved as open before the command runs (a failed write refuses it); the result is recorded
       // in PostToolUse. With config.requireRun the agent's own run is not counted, so it opens nothing.
-      if (cfg.requireRun !== true) { const id = toolUseId(input); startRun(ctx, k.kind === 'build' ? 'build' : 'test', id ?? randomUUID(), id ? 'client' : 'anon') }
+      if (cfg.requireRun !== true) {
+        // the command runs on the tree on disk: a change nobody reported (a human edit, a background job) is counted
+        // first, so the run's revision and snapshot are those of that tree, and a tool edit that puts the counted content
+        // back before the result arrives makes the run stale instead of passing (or failing) the other tree
+        const r = syncTree(ctx, 0, 'pre:gate-sync')
+        if (ctx.now!.id !== ctx.s.snapshot) {
+          // the kernel did not take the sync (the budget: spent has reached capNow, e.g. after `resume --extra 0`, and
+          // the step halts the session): the run would be saved for a tree it does not run on. No run is started and no
+          // id-less report is counted as waiting (runs.anon unchanged)
+          const v1 = decode(ctx.s.kernel)
+          appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `gate start on an uncounted tree (${k.kind})`, treeRev: v1.treeRev})
+          return {code: 2, msg: v1.halted ? `PAUSE (stopbar): budget reached; a human must run \`stopbar resume --extra <n>\``
+            : block('the working-tree change before this gate command could not be counted, so its run cannot be bound to the tree it runs on. Ask the human.').msg}
+        }
+        const id = toolUseId(input), gate: Gate = k.kind === 'build' ? 'build' : 'test'
+        if (id !== undefined && ctx.s.runs?.done?.includes(id) && ctx.s.runs[gate]?.id !== id) {
+          // the run id of a run that reported or was replaced already (since stage 3A2): this start opens no run, so its
+          // result is superseded and counts nothing (a delivered-again failure stays counted once, and a late result of
+          // that id passes no newer run). Whether this is the same call delivered again or a new run that reuses the id
+          // cannot be told apart, and a new run's result would not be known: the gate is left unconfirmed at this
+          // revision (an open run that no process belongs to), saved before the log entry. The call pays its cost as an
+          // unmatched result does (O-26), by a step that changes no gate counter: a client that repeats one id reaches
+          // the budget although its failure counts once
+          markUnconfirmed(ctx, gate)
+          const {after} = step(ctx, {op: 'SHELL', risky: false, cost: cfg.costPerCall}, `pre:reused-run-id:${gate}`,
+            {wrapper: 'ALLOW', reason: `run id of a closed run (${gate}): no new run`, toolUseId: id, unconfirmed: gate}, true)
+          if (after.halted) return {code: 2, msg: 'PAUSE (stopbar): budget reached; a human must run `stopbar resume --extra <n>`'}
+          return {code: 0, msg: `NOTE (stopbar): this call reuses the run id of a ${gate} run that already reported, so its result will not be recorded and the ${gate} gate stays unconfirmed. Re-run \`${runHint(cfg, gate)}\`.`}
+        }
+        startRun(ctx, gate, id ?? randomUUID(), id ? 'client' : 'anon')
+        if (r?.cls.suspicious) return {code: 0, msg: `PAUSE (stopbar): existing tests or test config changed (${r.cls.why.join(', ')}). Commit is blocked until a human reviews the change and runs \`stopbar approve-tests\`.`}
+      }
       return {code: 0}
     }
     if (k.kind === 'commit') {
@@ -442,7 +473,8 @@ function pre(ctx: Ctx, input: HookEvent): Out {
 
 // ---------------------------------------------------------------- PostToolUse / PostToolUseFailure
 // Claude Code sends PostToolUse after success and PostToolUseFailure after an error (non-zero exit of Bash).
-// PostToolUse carries no exit code: success unless is_error / interrupted. Failure is the event type itself.
+// PostToolUse carries no exit code: success unless is_error / interrupted. Failure is the event type itself. For a run
+// with its own id, signals that disagree or say nothing leave the result unknown (unknownEnd in post).
 function exitCodeOf(tr: unknown): number | undefined {
   const r = obj(tr)
   for (const k of ['exitCode', 'exit_code', 'returnCode', 'code']) { const v = r[k]; if (typeof v === 'number') return v }
@@ -466,7 +498,13 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const staleRun = typeof meta.expectedSnapshot === 'string' &&
       (meta.expectedSnapshot !== ctx.s.snapshot || (typeof meta.expectedRev === 'number' && meta.expectedRev !== decode(ctx.s.kernel).treeRev))
     const code = exitCodeOf(tr)
-    const flagged = input.is_error === true || r.is_error === true || r.interrupted === true
+    const errorFlag = input.is_error === true || r.is_error === true
+    const flagged = errorFlag || r.interrupted === true
+    // the result of a run with its own id whose signals disagree or say nothing (since 1.3.0): exit code 0 with an
+    // interrupt or an error flag, PostToolUseFailure with exit code 0, or an interrupt with no exit code and no error
+    // flag. Neither a pass nor a failure: the gate is left unconfirmed and no failure is counted. A user interrupt
+    // (is_interrupt) is handled before; a non-zero exit code is a failure whatever flags come with it.
+    const unknownEnd = failure ? code === 0 : code === 0 ? flagged : code === undefined && r.interrupted === true && !errorFlag
     // some clients send the same post event for success and failure: then only an explicit exit code 0 is a pass
     const unknown = meta.requireExitCode === true && code === undefined
     const passed = failure ? false : code !== undefined ? code === 0 : !flagged && !unknown
@@ -514,6 +552,9 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       // a newer run of this gate started after this one (or this run was closed already): only the newer run decides
       log({source: 'post:superseded-gate-run', tool, kind: k.kind, ...(meta.attempt ? {attempt: meta.attempt} : {}), currentRev: curRev})
       ctx.facts.skipped = 'a newer run of the gate was started after this one, or this run was closed already'
+      // since stage 3A2 (O-26): the call pays its cost as an unmatched result does, by a step that changes no gate
+      // counter (state.json is written before its log entry), so a client that repeats one id reaches the budget
+      step(ctx, {op: 'SHELL', risky: false, cost: cfg.costPerCall}, `post:superseded-gate-run:${gate}`, {}, true)
       msgs.push(`NOTE (stopbar): a newer run of \`${gateCmd}\` was started after this one (or this run was already closed), so this result was not recorded. The newer run decides; if it does not finish, re-run \`${runHint(cfg, gate)}\`.`)
     } else if (gate && older === 'uncertain' && !(idless && own && !failure && unknown)) {
       // the result cannot be matched to one run (no run id, overlapping runs, a run of another process open, an id
@@ -552,6 +593,18 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       log({source: 'post:gate-without-exit-code', tool, kind: k.kind})
       const still = keepOwn('no exit status')
       if (gate) msgs.push(`NOTE (stopbar): this client does not report the exit status of \`${gateCmd}\`, so the run is not recorded. Run \`${runHint(cfg, gate)}\` instead: it runs the same command and records its real exit status.${still}`)
+    } else if (gate && own && unknownEnd) {
+      // the run it names ends here without a known result: closed (a later report of the same id is superseded) and the
+      // gate left unconfirmed at this revision, so an earlier pass allows no commit, also after a restart. The call pays
+      // its cost as a gate call does, by a step that changes no gate counter (state.json is written before its log entry)
+      closeRun(ctx, gate)
+      markUnconfirmed(ctx, gate)
+      log({source: 'post:unknown-gate-result', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), exitCode: code ?? null,
+        interrupted: r.interrupted === true, isError: errorFlag, currentRev: curRev, unconfirmed: gate})
+      ctx.facts.skipped = 'the exit status and the error flags of the result give no known result'
+      step(ctx, {op: 'SHELL', risky: false, cost: cfg.costPerCall}, `post:unknown-gate-result:${gate}`, {}, true)
+      const why = failure ? 'a failure event with exit code 0' : code === 0 ? `exit code 0 with ${r.interrupted === true ? 'an interrupt' : 'an error flag'}` : 'an interrupt without an exit code'
+      msgs.push(`NOTE (stopbar): the result of \`${gateCmd}\` is not known (${why}), so it was not recorded, no failure was counted, and the ${gate} gate stays unconfirmed and allows no commit. Re-run \`${runHint(cfg, gate)}\`.`)
     } else if (gate && own) {
       // the result of the run it names (own), its failure counter and the closing of the run go to disk in one write,
       // before the tree sync and the log entry: an error after this point cannot bring back an earlier pass. Since
