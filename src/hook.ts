@@ -276,7 +276,7 @@ export function classifyChanges(repo: Repo, cfg: Config, changes: {status: strin
 /** Counts a working-tree change the kernel has not seen yet. */
 function syncTree(ctx: Ctx, cost: number, source: string) {
   const {repo, s, cfg} = ctx
-  const snap = snapshot(repo)
+  const snap = snapshot(repo, {fresh: source === 'pre:commit-sync'}) // the commit decision never trusts the watch file
   ctx.now = snap
   if (snap.id === s.snapshot) return null
   const base = countedEntries(repo, s.snapshot)

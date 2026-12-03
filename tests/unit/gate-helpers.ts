@@ -147,15 +147,18 @@ const io = (what: string) => Object.assign(new Error(`injected fault: ${what}`),
 /** Runs f with one kind of fault. `armed` decides per call (so a fault can start after the gate command finished). */
 // the CommonJS objects behind the builtin modules, as writable records (the ESM bindings follow after a sync)
 type Fn = (...a: unknown[]) => unknown
-const FS = fs as unknown as Record<'renameSync' | 'writeSync', Fn>
+const FS = fs as unknown as Record<'renameSync' | 'writeSync' | 'readFileSync', Fn>
 const CP = cp as unknown as Record<'execFileSync' | 'spawnSync', Fn>
 function withFault<T>(kind: Fault, f: () => T, armed: () => boolean = () => true): T {
-  const orig = {renameSync: FS.renameSync, writeSync: FS.writeSync, execFileSync: CP.execFileSync}
+  const orig = {renameSync: FS.renameSync, writeSync: FS.writeSync, readFileSync: FS.readFileSync, execFileSync: CP.execFileSync}
   if (kind === 'state-write') {
     FS.renameSync = (...a) => { if (basename(String(a[1])) === 'state.json' && armed()) throw io('rename state.json'); return orig.renameSync(...a) }
   } else if (kind === 'timing') {
     FS.writeSync = (...a) => { if (typeof a[1] === 'string' && a[1].includes('"source":"hook-timing"') && armed()) throw io('append hook-timing'); return orig.writeSync(...a) }
   } else {
+    // since 1.3.0 an unchanged tree is read without git (snapshot.watch.json): without the watch every sync runs
+    // `git add -A` as before, so the fault and the call count of `armed` stay as they were
+    FS.readFileSync = (...a) => { if (basename(String(a[0])) === 'snapshot.watch.json') throw Object.assign(new Error('injected fault: no snapshot watch'), {code: 'ENOENT'}); return orig.readFileSync(...a) }
     CP.execFileSync = (...a) => {
       const args = Array.isArray(a[1]) ? a[1] as unknown[] : []
       if (a[0] === 'git' && args.includes('add') && args.includes('-A') && armed()) throw io('git add -A on the private index')
@@ -163,7 +166,7 @@ function withFault<T>(kind: Fault, f: () => T, armed: () => boolean = () => true
     }
   }
   syncBuiltinESMExports()
-  try { return f() } finally { FS.renameSync = orig.renameSync; FS.writeSync = orig.writeSync; CP.execFileSync = orig.execFileSync; syncBuiltinESMExports() }
+  try { return f() } finally { FS.renameSync = orig.renameSync; FS.writeSync = orig.writeSync; FS.readFileSync = orig.readFileSync; CP.execFileSync = orig.execFileSync; syncBuiltinESMExports() }
 }
 /** A fault that starts once the gate command of `stopbar run` has finished (its spawnSync returned). */
 function afterGate<T>(kind: Fault, f: () => T): T {
@@ -274,7 +277,7 @@ function refused(f: ReturnType<typeof fresh>, why: string) {
 
 // ---------------------------------------------------------------- injected faults (this process only)
 type Fn = (...a: unknown[]) => unknown
-const FS = fs as unknown as Record<'writeSync', Fn>
+const FS = fs as unknown as Record<'writeSync' | 'readFileSync', Fn>
 const CP = cp as unknown as Record<'execFileSync', Fn>
 const io = (what: string) => Object.assign(new Error(`injected fault: ${what}`), {code: 'EIO'})
 /** The event entry of a gate result (written right after the state that holds the result) cannot be appended. */
@@ -286,15 +289,17 @@ function withResultEntryFault<T>(f: () => T): T {
 }
 /** `git add -A` on the private index (the tree sync) fails from its k-th call on. */
 function withSyncFaultFrom<T>(k: number, f: () => T): T {
-  const orig = CP.execFileSync
+  const orig = CP.execFileSync, origRead = FS.readFileSync
   let i = 0
+  // without the snapshot watch every sync runs `git add -A` as before 1.3.0, so the k-th call is the same one
+  FS.readFileSync = (...a) => { if (basename(String(a[0])) === 'snapshot.watch.json') throw Object.assign(new Error('injected fault: no snapshot watch'), {code: 'ENOENT'}); return origRead(...a) }
   CP.execFileSync = (...a) => {
     const args = Array.isArray(a[1]) ? a[1] as unknown[] : []
     if (a[0] === 'git' && args.includes('add') && args.includes('-A') && ++i >= k) throw io('git add -A on the private index')
     return orig(...a)
   }
   syncBuiltinESMExports()
-  try { return f() } finally { CP.execFileSync = orig; syncBuiltinESMExports() }
+  try { return f() } finally { CP.execFileSync = orig; FS.readFileSync = origRead; syncBuiltinESMExports() }
 }
 const repoCount = () => n
 /** A diagnostic line of the running case (the spec and tap reporters show it). */
@@ -538,17 +543,19 @@ function allowed(f: Fresh, why: string) {
 
 // ---------------------------------------------------------------- injected faults (this process only, one call)
 type Fn = (...a: unknown[]) => unknown
-const FS = fs as unknown as Record<'renameSync' | 'writeSync', Fn>
+const FS = fs as unknown as Record<'renameSync' | 'writeSync' | 'readFileSync', Fn>
 const CP = cp as unknown as Record<'execFileSync', Fn>
 const io = (what: string) => Object.assign(new Error(`injected fault: ${what}`), {code: 'EIO'})
 /** `state-write`: the rename of state.json; `sync`: `git add -A` of the tree sync; `log:<source>`: the event log entry
  *  whose source starts with <source>. */
 type Fault = 'state-write' | 'sync' | `log:${string}`
 function withFault<R>(kind: Fault, f: () => R): R {
-  const orig = {renameSync: FS.renameSync, writeSync: FS.writeSync, execFileSync: CP.execFileSync}
+  const orig = {renameSync: FS.renameSync, writeSync: FS.writeSync, readFileSync: FS.readFileSync, execFileSync: CP.execFileSync}
   if (kind === 'state-write') {
     FS.renameSync = (...a) => { if (basename(String(a[1])) === 'state.json') throw io('rename state.json'); return orig.renameSync(...a) }
   } else if (kind === 'sync') {
+    // without the snapshot watch every sync runs `git add -A` as before 1.3.0
+    FS.readFileSync = (...a) => { if (basename(String(a[0])) === 'snapshot.watch.json') throw Object.assign(new Error('injected fault: no snapshot watch'), {code: 'ENOENT'}); return orig.readFileSync(...a) }
     CP.execFileSync = (...a) => {
       const args = Array.isArray(a[1]) ? a[1] as unknown[] : []
       if (a[0] === 'git' && args.includes('add') && args.includes('-A')) throw io('git add -A on the private index')
@@ -559,7 +566,7 @@ function withFault<R>(kind: Fault, f: () => R): R {
     FS.writeSync = (...a) => { if (typeof a[1] === 'string' && a[1].includes(src)) throw io(`append ${kind.slice(4)}`); return orig.writeSync(...a) }
   }
   syncBuiltinESMExports()
-  try { return f() } finally { FS.renameSync = orig.renameSync; FS.writeSync = orig.writeSync; CP.execFileSync = orig.execFileSync; syncBuiltinESMExports() }
+  try { return f() } finally { FS.renameSync = orig.renameSync; FS.writeSync = orig.writeSync; FS.readFileSync = orig.readFileSync; CP.execFileSync = orig.execFileSync; syncBuiltinESMExports() }
 }
 
 /** Spends the budget up to one call below the cap with cheap local shell calls (the session stays running). */
