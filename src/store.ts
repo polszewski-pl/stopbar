@@ -6,7 +6,7 @@ import {type Config, ConfigError, validateConfig} from './config.ts'
 import {CODEC} from './kernel.gen.js'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.2.3'
+export const VERSION = '1.3.0'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3

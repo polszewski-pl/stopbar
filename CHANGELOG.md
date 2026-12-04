@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] (1.3.0)
+## [1.3.0] (2026-12-04)
 
 The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c...`): a human `CLEAR_SECRET` step, and
 `approve-tests` approves the current suspicious revision (the count of suspicious edits) instead of a tree revision.
