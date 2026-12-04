@@ -735,6 +735,28 @@ for (const c of CLIENTS) {
     check(`${c.name}: a gate run without an exit status is neither a pass nor a failure, and the agent is told to use stopbar run`,
       c.allowed(pre) && r.code !== 0 && status(repo).testFails === 0 && /`npx --no-install stopbar run test`/.test(J(post.out)?.reason ?? ''), post.out.slice(0, 160))
     check(`${c.name}: \`stopbar run test\` from the agent's shell is allowed`, c.allowed(clientHook(c, c.pre(repo, 'shell', 'npx stopbar run test'), false)))
+    // since 1.3.0: the command writes the text of its result itself, so a phrase or a JSON text in it is no exit code.
+    // A failing full test run whose output says "exited with code 0" or is {"exitCode":0} passes no gate, with a run id,
+    // and the commit is refused through the agent's PreToolUse and through the git pre-commit hook
+    check(`${c.name}: an exit code 0 in the result text passes no gate; git commit is refused by PreToolUse and by pre-commit`, (() => {
+      const textExitRepo = setupRepo(`s${sn - 1}-${c.name}-text-exit`, 3, false, ['--hooks', 'git'])
+      writeFileSync(join(textExitRepo, 'src', 'sum.mjs'), 'export const sum = (a, b) => a - b\n')
+      const gateRun = (cmd: string, text: (out: string) => string) => {
+        const id = `codex-text-${++codexCalls}`
+        clientHook(c, c.pre(textExitRepo, 'shell', cmd, id), false)
+        const r = run(cmd, textExitRepo)
+        const post = clientHook(c, {...c.post(textExitRepo, 'shell', cmd, r.code, id), tool_response: text(r.stdout.slice(0, 400))}, false)
+        return {exit: r.code, told: /does not report the exit status/.test(J(post.out)?.reason ?? '')}
+      }
+      const texts = [(out: string) => `worker 3 exited with code 0\n${out}`, () => '{"exitCode":0}']
+      const runs = texts.flatMap((t) => [gateRun('node build.mjs', t), gateRun('node --test', t)])
+      const s = status(textExitRepo)
+      const noGate = runs.every((x) => x.told) && runs[1].exit !== 0 && s.buildOkRev !== s.treeRev && s.testsOkRev !== s.treeRev && s.testFails === 0
+      const pre = clientHook(c, c.pre(textExitRepo, 'shell', 'git commit -q -m "text exit code"', `codex-text-${++codexCalls}`), false)
+      run('git add -A', textExitRepo)
+      const n = commits(textExitRepo), g = run('git commit -q -m "text exit code"', textExitRepo)
+      return noGate && c.denied(pre) && g.code !== 0 && commits(textExitRepo) === n && /stopbar pre-commit/.test(g.stderr)
+    })())
     check(`${c.name}: failing full tests through stopbar run are counted as a failure`, gate('test').status !== 0 && status(repo).testFails === 1, `testFails=${status(repo).testFails}`)
   } else if (c.name === 'cursor') {
     // since 1.3.0, stage 3A2: the cursor adapter passes the client's tool_use_id, so a failure of the agent's own shell

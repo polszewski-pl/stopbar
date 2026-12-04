@@ -124,8 +124,10 @@ Cuts: a halted state expands the human events, `PRE_ID` of each gate, `RES ok|fa
 `PRE_ID`); `RESET_BROKEN` and `INIT_FORCE` only up to depth 4.
 
 Limits of the alphabet (r1d, item D):
-- `nox` with an id: the Codex CLI adapter keeps no `tool_use_id` (`src/adapters/codex.ts`, `normalize`), so a Codex
-  result with an id is the same input as `RES nox anon`.
+- `nox` with an id: since 1.3.0 the Codex CLI adapter passes the client's `tool_use_id` (`src/adapters/codex.ts`,
+  `normalize`), but the alphabet has only `RES nox anon`. A Codex result with an id and without an exit code (a text
+  result, also one that names an exit code) is not in the alphabet; the unit tests of `tests/unit/adapter-ids.test.ts`
+  and the Codex scenario of `tests/e2e.ts` cover it.
 - The two-gate alphabet has no `RUN int|lost`, `CRASH`, `EDIT_BACK`, `sup` or `foreign`: these act on one gate and are
   in the one-gate alphabet.
 - A crash while halted, and a second crash of one run, are not in the alphabet.

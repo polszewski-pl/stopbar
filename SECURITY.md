@@ -5,7 +5,8 @@ release gate checks its Lean export with `lake build` in Lean 4.34.0) and a test
 Claude Code, Cursor, Codex CLI, Gemini CLI and Antigravity CLI, and git hooks (`pre-commit`, `pre-push`) for any other
 tool. This file says what is proven (section 1), what the wrapper enforces and how it is tested (section 2), and what
 Stopbar cannot give you without an operating-system sandbox (section 3). Without an OS sandbox, Stopbar stops shortcuts
-and mistakes of an agent; it is not a security boundary against a hostile agent.
+and mistakes of an agent; it is not a security boundary against a hostile agent. **[teza]** marks a statement read from
+a client's schema, binaries or documentation that no live session has confirmed: a thesis, not a verified behaviour.
 
 | Proven (Lean 4.34.0) | Tested (wrapper + E2E + PROBE) | Not covered without OS sandbox |
 |---|---|---|
@@ -43,6 +44,10 @@ concrete counterexample run must break a law on the mutant and break no law on t
 `replayRefutation`).
 This shows that the laws are not vacuous.
 
+The laws L1 and L2.1 speak of the output `commitExecuted`; the hook allows a commit by the output `decision`. Both
+come from the same expression `commitOk` in `src/kernel.ts`, but no law ties `decision` to `commitOk`: that link rests
+on the code of the kernel, not on the proof.
+
 How the proof reaches the hooks: the build runs gdp-wired's `compileJs` on the proven machine and writes
 `dist/kernel.gen.js`. The hooks run only that file and never load the prover. `stopbar prove`, `stopbar doctor` and the
 test suite regenerate it and compare it byte for byte, check the sha256 of `src/kernel.ts`, and replay thousands of
@@ -71,24 +76,39 @@ There is no proof for them.
   `PostToolUse` immediately before the background process exits. For long-running gates, use `stopbar run build|test`,
   which records the real exit status only when the process completes and discards the result if the working tree changed
   while it was running. Other test runners count as partial runs: they can fail a session, but they never pass the gate.
+  A partial run needs no run id. It fails the session on a failure event (`PostToolUseFailure`, also the one that an
+  adapter makes from the `error` field of Gemini CLI or Antigravity CLI), on a non-zero number field of the result,
+  or, in a result without an exit code from a client that does not need one, on `is_error: true` or
+  `interrupted: true`. Since 1.3.0 an exit code that is only in the text of the result gives no failure (Fixed
+  vulnerabilities).
 - **Results from the event type.** Claude Code sends `PostToolUseFailure` for a failed command and `PostToolUse`
   without an exit code for a successful one. A user interrupt (`is_interrupt`) does not count as a failure.
+- **Since 1.3.0, exit codes only from the client's structure.** For the post events that need an exit code (Codex CLI
+  `PostToolUse`, which also follows a failed command, Cursor `postToolUse`, and Cursor `afterShellExecution`, which
+  carries none, so a gate command seen only there never passes) a gate passes only with exit code 0 in
+  a number field (`exitCode`, `exit_code`, `returnCode`, `code`, `status_code`) of the result object that the client
+  built, or of its `metadata` object. The gate command writes the text of its result itself, so no text gives an exit
+  code: not a phrase such as `exit code 0`, not JSON inside a text value, not a code below `result`, `output`,
+  `llmContent` or `returnDisplay`. One exception: Cursor's `tool_output` is itself a JSON text, which the adapter
+  parses once, as the client builds it, before this rule (section 3, point 10). A result without an exit code is not
+  recorded, its run stays open, no failure is counted, and the agent is told to use `stopbar run build|test`.
 - **Since 1.3.0, a gate result counts only for its own run.** `PreToolUse` of a gate command first counts a tree change
   that no hook reported, then saves the start of a run with its revision and tree snapshot; when the kernel cannot take
   that step (halted, or the budget reached), the command is refused. The result is recorded only when it names that
   run: the client's `tool_use_id` (passed by the Claude Code, Codex CLI and Cursor `preToolUse`/`postToolUse`
-  adapters) or the run of `stopbar run`. A result without a run id is never recorded, neither as a pass nor as a
-  failure. Most such results leave the gate unconfirmed; some are set aside without that, for example a user
-  interrupt, `requireRun`, a tree that changed during the run, a background launch or a missing exit code (Known
-  limits, "Gate results and adapters"). Gemini CLI, Antigravity CLI and the older Cursor shell events
-  (`beforeShellExecution`, `afterShellExecution`) send no run id, so there the build and full test gates count only
-  through `stopbar run build|test`. A result whose signals disagree (exit code 0 with an interrupt or an error flag,
-  `PostToolUseFailure` with exit code 0, an interrupt without an exit code) is unknown: it closes the run and leaves
-  the gate unconfirmed. Only the newest start of a gate decides; the result of an older or closed run is not
-  recorded. Until a started run reports, an earlier pass of that gate allows no commit, and a result that arrives
-  while the session is halted or at its budget leaves the gate unconfirmed. The result goes to `state.json` before the
-  tree sync and the log entry, so an error later in the same hook call cannot bring back an earlier pass. An
-  unconfirmed gate is confirmed again only by a run with its own id or by `stopbar run`.
+  adapters) or the run of `stopbar run`. A build or full test result without a run id is never recorded, neither as a
+  pass nor as a failure (a partial test run needs no run id, see above). Most such results leave the gate
+  unconfirmed; some are set aside without that, for example a user interrupt, `requireRun`, a tree that changed
+  during the run, a background launch or a missing exit code (Known limits, "Gate results and adapters"). Gemini CLI,
+  Antigravity CLI and the older Cursor shell events (`beforeShellExecution`, `afterShellExecution`) send no run id,
+  so there the build and full test gates count only through `stopbar run build|test`. A result whose signals
+  disagree (exit code 0 with an interrupt or an error flag, `PostToolUseFailure` with exit code 0, an interrupt
+  without an exit code) is unknown: it closes the run and leaves the gate unconfirmed. Only the newest start of a
+  gate decides; the result of an older or closed run is not recorded. Until a started run reports, an earlier pass of
+  that gate allows no commit, and a result that arrives while the session is halted or at its budget leaves the gate
+  unconfirmed. The result goes to `state.json` before the tree sync and the log entry, so an error later in the same
+  hook call cannot bring back an earlier pass. An unconfirmed gate is confirmed again only by a run with its own id or
+  by `stopbar run`.
 - **Tree changes from content.** A private git index in `.git/stopbar/` gives a content snapshot after every edit and
   every shell call: edits, deletions and new files that are not ignored. Without `config.baseRef`, a change to a test
   file that exists in `HEAD`, or to any test-config file, is suspicious. With `config.baseRef`, the wrapper compares the
@@ -125,10 +145,11 @@ There is no proof for them.
 - **Tree moves (`checkout`, `rebase`, a `--no-commit` cherry-pick or merge).** They change the working tree, so the
   next hook counts a new revision and the build and full test gates must pass again. With `--base-ref`, the blob-id
   comparison finds every change of an existing test of `baseRef` and of test config against `baseRef`, whichever command
-  made it; tests taken over unchanged from `baseRef` do not taint. Without `--base-ref`, every change of an existing
-  test taints. `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates
-  and no unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see "Other
-  commit paths" below); a later `git push` does.
+  made it; tests taken over unchanged from `baseRef` do not taint. Without `--base-ref`, an existing test is a test
+  file in `HEAD`: every change of such a file taints, but a test that `git reset --soft` took out of `HEAD` counts as
+  new (Known limits). `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need
+  green gates and no unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see
+  "Other commit paths" below); a later `git push` does.
 - **Commits.** `git commit` and `git push` must be one command without operators, also with git global options before
   the subcommand (since 1.3.0 an option value with quoted spaces, `git -c user.name="A B" commit`, is one word; before,
   it hid the subcommand). The one allowed form of command substitution is the quoted heredoc that Claude Code writes:
@@ -292,13 +313,17 @@ that tries to defeat it:
     - Cursor: a hook exit other than 0 and 2 is fail-open unless the entry sets `failClosed: true`; `init --hooks
       cursor` sets it. `afterShellExecution` carries no exit code, so a gate command seen only there never passes; the
       config written by `init` uses `preToolUse` and `postToolUse`. Since 1.3.0 a `postToolUse` counts a gate only
-      with exit code 0 in `tool_output`: without an exit code the result is not recorded and the run stays open, so
-      the gate allows no commit until `stopbar run build|test` or a run with a known exit code reports.
+      with exit code 0 in a number field at the top level of `tool_output` (a JSON text that the adapter parses once)
+      or of its `metadata` object: a code in text inside it, or below `result` or `output`, does not count. Without
+      an exit code the result is not recorded and the run stays open, so the gate allows no commit until
+      `stopbar run build|test` or a run with a known exit code reports.
     - Codex CLI: there is no failure event, and the tool result of a shell call is the plain output without the exit
       status (seen live in 0.172.0). A gate command seen there is recorded neither as a pass nor as a failure; the agent
-      is told to run `stopbar run build|test`, which runs the command and records its real exit status. Codex loads
-      `.codex/` (config and hooks) only in a trusted project and asks the user to review and trust project hooks; until
-      then they do not run (a live run in an untrusted folder loaded none).
+      is told to run `stopbar run build|test`, which runs the command and records its real exit status. Since 1.3.0
+      a text result gives no exit code, also when it says `exited with code 0` or is `{"exitCode":0}`; only a number
+      field of a result object does. Codex loads `.codex/` (config and hooks) only in a trusted project and asks the
+      user to review and trust project hooks; until then they do not run (a live run in an untrusted folder loaded
+      none).
     - Gemini CLI: an exit other than 0 and 2 is only a warning, and invalid JSON output counts as "allow". Stopbar exits
       2 for every block and internal error, but a crash before Stopbar's own handler (for example a missing Node.js)
       fails open. Gemini CLI warns when a project hook changes and treats it as untrusted.
@@ -415,7 +440,8 @@ Gate results and adapters (since 1.3.0):
   interrupt, a background launch, `requireRun`, a changed tree or a missing exit code sets aside costs nothing.
 - The result of a `stopbar run` whose run a newer start replaced, and a late result of a run from before
   `stopbar reset`, cost 1 each.
-- Cursor `postToolUse` and Codex CLI: a gate result without an exit code is not recorded and keeps its run open.
+- Cursor `postToolUse` and Codex CLI: a gate result without an exit code is not recorded and keeps its run open. An
+  exit code that is only in text is no exit code; for Cursor that is text inside the parsed `tool_output` (section 2).
 - When the tree sync at a gate start finds a test change that no hook reported, the `PAUSE` message comes back in
   `PreToolUse` with exit 0. The Codex CLI, Cursor, Gemini CLI and Antigravity CLI adapters drop a message with exit
   0, and a client that shows only refusals does not show it. The taint (`testsTainted`) still blocks the commit.
@@ -425,8 +451,9 @@ Gate results and adapters (since 1.3.0):
 - A result of one gate's command that carries the run id of the other gate's open run is not recorded: the
   command's gate stays unconfirmed and the other gate waits for its own result. Nothing passes; a clean run of each
   gate confirms them again.
-- Results without a run id neither pass a gate nor count toward `maxRetries`. Gemini CLI, Antigravity CLI and the
-  older Cursor shell events send none: there, run the gates with `stopbar run build|test`.
+- Build and full test results without a run id neither pass a gate nor count toward `maxRetries`. Gemini CLI,
+  Antigravity CLI and the older Cursor shell events send none: there, run the gates with `stopbar run build|test`.
+  A failed partial test run needs no run id and counts toward `testFails` (section 2).
 - With `requireRun`, a gate command from the agent's own shell costs nothing.
 - No client has a recorded live session with 1.3.0. The run ids of Claude Code, Codex CLI and Cursor follow the
   payloads in their hook schemas (README, Supported agents).
@@ -457,7 +484,15 @@ Hash chain of the event log (since 1.3.0):
   there. They change no gate decision, which `state.json` holds.
 - A lock older than 60 s is taken over, also from a live process. Two processes can then fork the chain (a `[FAIL]`
   that names a removed, added or moved entry). A live call older than 60 s that has appended entries without saving
-  the head is reported as a process that ended mid-call.
+  the head is reported as a process that ended mid-call. The same can happen after an owner that died: two processes
+  that wait for its lock can both find it stale, and the second one removes the lock that the first one has just
+  created, so both enter the section under the lock (`withLock` in `src/store.ts`; read from the code, not
+  reproduced). Then the `state.json` that one process writes can overwrite the one that the other wrote, so a step of
+  the other may be lost, for example a gate result, a failure count or a test taint. The chain forks when the entries
+  of both processes interleave; `doctor` and `attest` show the fork after the fact, and it does not bring the lost
+  step back. A step can also be lost without a fork: a process that writes the state it read before the other's write
+  and appends its entries after the other's leaves one linear chain (the first entry of a call links to the last entry
+  in the file).
 - A line that is not JSON between chained entries reads as a torn line of an old crash, not as an edit: the
   `journal chain` line stays `[OK]` ("taken in after earlier crashes"), the `events.jsonl` line of `doctor` gives a
   `[WARN]` with the line number, and `attest` lists it in `tornLines` with exit 0. A line with only `\r` is skipped by
@@ -481,7 +516,8 @@ Other limits:
   `mcp__*`) a halted agent keeps those tools. Edit, Write, Read and the shell stay paused whatever the list says.
 - `--require-run` is optional (default `false`). It decides by the event's source (`stopbar run` or an agent hook), not
   by what ran. Without it, the exact gate command from the agent's shell counts only when the client pairs its result
-  with its start by a run id (section 2); Codex CLI and Cursor `postToolUse` must also send an exit code.
+  with its start by a run id (section 2); Codex CLI and Cursor `postToolUse` must also send an exit code in a number
+  field of the result (section 2).
 - The stdin heredoc exception holds only for one single-quoted `<<'EOF'` and trusts the command on the header line not
   to run its stdin. Stopbar knows the common shells and interpreters (and `xargs`, `at`, `tee`, `stopbar`); another
   program that executes stdin passes. The exception covers only the human-only checks.
@@ -498,6 +534,19 @@ Other limits:
 - `baseRef`: a mutable branch name can be moved by the agent (section 3, point 4). Use a commit SHA as `--base-ref`
   when the agent must not move the baseline. `stopbar status` prints a `note:` when the tree no longer differs from
   `baseRef` on existing tests; it never clears the taint (L2.2).
+- Without `baseRef`, an existing test is a test file in `HEAD`. After `git reset --soft HEAD~N`, which stays allowed
+  (section 2), a test added in the commits taken back is a new test for Stopbar: a change of it, also an assertion
+  replaced by `assert.ok(true)`, does not taint, and the gates and the commit pass. Seen by running 1.2.3 and 1.3.0;
+  no test in the repository pins it. Use `--base-ref` with a commit SHA or a ref that the agent does not move.
+- The gates judge the working tree: the snapshot is `git add -A` into a private index. `git commit` writes the user's
+  index. Content staged with `git add` and then put back in the working tree without `git add` leaves the gates green,
+  and the commit holds the staged content (seen by running 1.2.3 and 1.3.0; no test in the repository pins it). A
+  commit of only part of the changes also holds a tree that the gates did not check.
+- Cursor: a pass trusts that the client builds `tool_output` and that the command cannot write its fields
+  (**[teza]**, read from the Cursor hooks reference, no live session).
+- Git hooks of one linked worktree: without a `core.hooksPath` of its own, `init --hooks git` there writes
+  `pre-commit` and `pre-push` into the hooks directory that every worktree of the repository shares; a private
+  `core.hooksPath` counts as a custom one and gets them only with `--force-hooks`.
 - `init --force` and `reset` count all suspicious uncommitted changes as one kernel step; a branch whose tests differ
   from `baseRef` starts tainted until `approve-tests`.
 - `stopbar upgrade` re-pins the runtime from the package that runs the command. It does not check that the package is
@@ -559,6 +608,26 @@ the runtime but does not rewrite the hook settings of a client; the entry on Cla
   counted, and after `stopbar resume` the earlier pass stood. Since 1.3.0 a result counts only for its own run and
   goes to `state.json` first (section 2). These cases follow from the code of 1.0.0 to 1.2.3; they were not
   reproduced on those versions.
+- **A gate passed on an exit code in the text of its result. Affected: 1.1.0 to 1.2.3 (Codex CLI; Cursor and Gemini
+  CLI with lesser effects). Fixed in 1.3.0.** The adapters searched the tool result for an exit code: a phrase such
+  as `exit code 0`, `exited with code 0` or `exit status 0` anywhere in a text (the first match won), a text that as a
+  whole, after trimming, was a JSON object, and the fields `metadata`, `result`, `output`, `llmContent` and
+  `returnDisplay`. The gate command writes that text itself. The effect differs by adapter:
+  - Codex CLI: a result without an exit code never passed a gate. A failing test run whose output held
+    `worker 3 exited with code 0`, or was `{"exitCode":0}`, passed the gate and allowed the commit; a non-zero code in
+    the text counted as a failure.
+  - Cursor `postToolUse`: up to 1.2.3 a result without an exit code passed anyway. A non-zero code in the text could
+    give a failure that did not happen. A code 0 in the text of `metadata` was read before a number field below
+    `result` or `output`, so it could hide a non-zero code there; a number field at the top level was read first.
+  - Gemini CLI `AfterTool`: the `error` field made a failure whatever the text said. Without it, a failure was read
+    only from the first exit code found, also in text, so an earlier phrase with code 0, in the same text or in a field
+    read before it (`metadata`, `result`, `output`), could hide it. A non-zero code in the text could give a failure
+    that did not happen.
+
+  Since 1.3.0 the exit code comes only from a number field of the result object that the client built, or of its
+  `metadata` object (Cursor: after one parse of `tool_output`). A result without one is not recorded, and the agent
+  is told to use `stopbar run build|test` (section 2). Seen by running 1.2.3 with Codex CLI payloads; 1.1.0 to 1.2.2
+  and the Cursor and Gemini CLI effects read from their code (1.0.0 had no adapters).
 - **A branch could be moved to an unchecked commit without `git commit`. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0.**
   The agent hooks did not check `git update-ref`, a forced `git branch`, `git checkout -B`, `git switch -C`,
   `git symbolic-ref` or `git reset` to another commit. An agent could write a commit with `git stash` and put a branch

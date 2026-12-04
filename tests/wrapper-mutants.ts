@@ -87,6 +87,13 @@ export const MUTANTS: Mutant[] = [
   {id: 'W20', bug: '`reset` overwrites events.jsonl instead of appending a boundary entry',
     edits: [{file: 'src/commands.ts', find: '      writeState(repo, s)\n      // the log is append-only', replace: '      writeState(repo, s); rmSync(paths(repo).events, {force: true})\n      // the log is append-only'}],
     test: {file: 'tests/unit/kernel-v3.test.ts', name: 'K3 reset: with testsTainted the event log is only appended to (human:reset, kernelVersion 3, prevTestsTainted true)'}},
+  {id: 'W21', bug: 'path of 1.1.0-1.2.3: the adapters read the exit code from the text of the result (a phrase such as "exited with code 0", a JSON text)',
+    edits: [{file: 'src/adapters/types.ts', find: 'export function exitInfoIn(r: unknown): ExitInfo | undefined {\n  if (!isObject(r)) return undefined\n',
+      replace: 'export function exitInfoIn(r: unknown): ExitInfo | undefined {\n  if (typeof r === \'string\') {\n    const t = r.trim()\n' +
+        '    if (t.startsWith(\'{\')) { try { return exitInfoIn(JSON.parse(t)) } catch { /* plain text */ } }\n' +
+        '    const m = /(?:exit(?:ed with)?[ _]?code|exit status)\\s*[:=]?\\s*(-?\\d+)/i.exec(t)\n' +
+        '    return m ? {code: Number(m[1]), interrupted: false, isError: false} : undefined\n  }\n  if (!isObject(r)) return undefined\n'}],
+    test: {file: 'tests/unit/adapter-ids.test.ts', name: 'codex: a result with the exit code only in text, in a JSON text or below result or output gives no exit code'}},
 ]
 
 /** Applies the edits of one mutant to the tree in `dir`; each `find` must occur exactly once. */

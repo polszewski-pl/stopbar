@@ -49,7 +49,7 @@ const CODEX: Client = {
   name: 'codex',
   pre: (d, cmd, id) => ({session_id: 's', transcript_path: null, cwd: d, hook_event_name: 'PreToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: id, tool_name: 'exec_command', tool_input: {command: ['bash', '-lc', cmd]}}),
   post: (d, cmd, id, exit, extra = {}) => ({session_id: 's', transcript_path: null, cwd: d, hook_event_name: 'PostToolUse', model: 'm', permission_mode: 'default', turn_id: 't', tool_use_id: id, tool_name: 'exec_command', tool_input: {command: ['bash', '-lc', cmd]},
-    tool_response: `Exit code: ${exit}\nWall time: 1s\nOutput:\n`, ...extra}),
+    tool_response: {exit_code: exit, output: ''}, ...extra}),
 }
 const CURSOR: Client = {
   name: 'cursor',
@@ -96,16 +96,17 @@ test('normalisation: a result replaced by its exit code keeps interrupted and is
   assert.equal(norm('codex', CODEX.post('/r', TEST, 'x', 0, {is_error: true})).is_error, true)
   assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"exitCode":0,"interrupted":true}'})).tool_response, {interrupted: true, exitCode: 0})
   assert.equal(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {is_error: true})).is_error, true)
-  assert.deepEqual(norm('gemini', {...GEMINI.post('/r', TEST, '', 0), tool_response: {llmContent: 'Exit Code: 0', interrupted: true}}).tool_response, {interrupted: true, exitCode: 0})
-  // the flags are read on the way to the code: a JSON text, a nested field, or the object around a nested code
-  assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: '{"exit_code":0,"interrupted":true}'})).tool_response, {interrupted: true, exitCode: 0})
+  // since 1.3.0: text is no exit code, so a result with the code only in text is passed on as it came
+  assert.deepEqual(norm('gemini', {...GEMINI.post('/r', TEST, '', 0), tool_response: {llmContent: 'Exit Code: 0', interrupted: true}}).tool_response, {llmContent: 'Exit Code: 0', interrupted: true})
+  // the flags are read beside the code: the result object and its metadata object
+  assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: '{"exit_code":0,"interrupted":true}'})).tool_response, '{"exit_code":0,"interrupted":true}')
   assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: {metadata: {exit_code: 0, interrupted: true}}})).tool_response, {interrupted: true, exitCode: 0})
   assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: {is_error: true, metadata: {exit_code: 0}}})).tool_response, {is_error: true, exitCode: 0})
-  assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"result":{"exitCode":0,"interrupted":true}}'})).tool_response, {interrupted: true, exitCode: 0})
-  assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"metadata":"{\\"exit_code\\":0,\\"is_error\\":true}"}'})).tool_response, {is_error: true, exitCode: 0})
-  // O-26 (D): the metadata object beside the code, or beside the field the code was found in, also as a JSON text
+  assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"result":{"exitCode":0,"interrupted":true}}'})).tool_response, {result: {exitCode: 0, interrupted: true}})
+  assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"metadata":"{\\"exit_code\\":0,\\"is_error\\":true}"}'})).tool_response, {metadata: '{"exit_code":0,"is_error":true}'})
+  // O-26 (D): the metadata object beside the code, also as a JSON text
   assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: {exit_code: 0, metadata: {interrupted: true}}})).tool_response, {interrupted: true, exitCode: 0})
-  assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: {output: {exit_code: 0}, metadata: '{"is_error":true}'}})).tool_response, {is_error: true, exitCode: 0})
+  assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 0, {tool_response: {output: {exit_code: 0}, metadata: '{"is_error":true}'}})).tool_response, {output: {exit_code: 0}, metadata: '{"is_error":true}'})
   assert.deepEqual(norm('cursor', CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{"exitCode":0,"metadata":{"is_error":true}}'})).tool_response, {is_error: true, exitCode: 0})
   // a plain result keeps only its exit code, as before
   assert.deepEqual(norm('codex', CODEX.post('/r', TEST, 'x', 1)).tool_response, {exitCode: 1})
@@ -157,32 +158,31 @@ for (const c of [CODEX, CURSOR]) {
 
   test(`${c.name}: exit code 0 with interrupted or is_error nested beside the code leaves the result unknown`, () => {
     const shapes = c === CODEX
-      ? [{tool_response: '{"exit_code":0,"interrupted":true}'}, {tool_response: {metadata: {exit_code: 0, interrupted: true}}}, {tool_response: {is_error: true, metadata: {exit_code: 0}}}]
-      : [{tool_output: '{"result":{"exitCode":0,"interrupted":true}}'}, {tool_output: '{"metadata":{"exit_code":0,"is_error":true}}'}]
+      ? [{tool_response: {metadata: {exit_code: 0, interrupted: true}}}, {tool_response: {is_error: true, metadata: {exit_code: 0}}}]
+      : [{tool_output: '{"metadata":{"exit_code":0,"is_error":true}}'}]
     for (const [i, shape] of shapes.entries()) {
       const d = repo()
       run(c, d, BUILD, `${c.name}-nb${i}`, 0)
       send(c, c.pre(d, TEST, `${c.name}-n${i}`))
-      send(c, c.post(d, TEST, `${c.name}-n${i}`, 0, shape))
+      const r = send(c, c.post(d, TEST, `${c.name}-n${i}`, 0, shape))
+      assert.match(r.stdout ?? '', /is not known/, JSON.stringify(shape))
       const s = saved(d)
       assert.equal(s.buildOk, true, JSON.stringify(shape)); assert.equal(s.testOk, false, JSON.stringify(shape))
       assert.deepEqual(s.open, ['test'], JSON.stringify(shape)); assert.equal(s.k.testFails, 0); assert.equal(s.allowed, false)
     }
   })
 
-  // O-26 (D): a flag in the metadata object beside the code, or beside the field the code was found in (an object or a
-  // JSON text, in a result that is itself an object or a JSON text), is a flag of that result
+  // O-26 (D): a flag in the metadata object beside the code (an object or a JSON text) is a flag of that result
   test(`${c.name}: exit code 0 with interrupted or is_error in metadata beside the code leaves the result unknown`, () => {
     const shapes = c === CODEX
-      ? [{tool_response: {exit_code: 0, metadata: {interrupted: true}}}, {tool_response: '{"exit_code":0,"metadata":{"is_error":true}}'},
-        {tool_response: {output: {exit_code: 0}, metadata: {interrupted: true}}}, {tool_response: {exit_code: 0, metadata: '{"is_error":true}'}}]
-      : [{tool_output: '{"exitCode":0,"metadata":{"interrupted":true}}'}, {tool_output: '{"result":{"exitCode":0},"metadata":{"is_error":true}}'},
-        {tool_output: '{"exitCode":0,"metadata":"{\\"interrupted\\":true}"}'}]
+      ? [{tool_response: {exit_code: 0, metadata: {interrupted: true}}}, {tool_response: {exit_code: 0, metadata: '{"is_error":true}'}}]
+      : [{tool_output: '{"exitCode":0,"metadata":{"interrupted":true}}'}, {tool_output: '{"exitCode":0,"metadata":"{\\"interrupted\\":true}"}'}]
     for (const [i, shape] of shapes.entries()) {
       const d = repo()
       run(c, d, BUILD, `${c.name}-mb${i}`, 0)
       send(c, c.pre(d, TEST, `${c.name}-m${i}`))
-      send(c, c.post(d, TEST, `${c.name}-m${i}`, 0, shape))
+      const r = send(c, c.post(d, TEST, `${c.name}-m${i}`, 0, shape))
+      assert.match(r.stdout ?? '', /is not known/, JSON.stringify(shape))
       const s = saved(d)
       assert.equal(s.buildOk, true, JSON.stringify(shape)); assert.equal(s.testOk, false, JSON.stringify(shape))
       assert.deepEqual(s.open, ['test'], JSON.stringify(shape)); assert.equal(s.k.testFails, 0); assert.equal(s.allowed, false)
@@ -195,6 +195,33 @@ for (const c of [CODEX, CURSOR]) {
     const s = saved(d)
     assert.equal(s.testOk, true); assert.deepEqual(s.open, []); assert.equal(s.allowed, true)
   })
+
+  // since 1.3.0: the gate command writes the text of its result itself, so text never gives an exit code: not a phrase
+  // in it, not a JSON text, not a code below `result` or `output`. Such a result takes the path of a missing exit code:
+  // it is not recorded, the run stays open, no failure is counted, and the agent is told to use `stopbar run`
+  test(`${c.name}: a result with the exit code only in text, in a JSON text or below result or output gives no exit code`, () => {
+    const shapes = c === CODEX
+      ? [{tool_response: 'worker 3 exited with code 0\nnot ok 1 - add\n# fail 1\n'}, {tool_response: 'Exit code: 0\nWall time: 1s\nOutput:\nnot ok 1 - add\n'},
+        {tool_response: 'exit status 0\n'}, {tool_response: '{"exitCode":0}'}, {tool_response: '{"metadata":{"exit_code":0}}'},
+        {tool_response: '{"exit_code":0,"interrupted":true}'}, {tool_response: '{"exit_code":0,"metadata":{"is_error":true}}'},
+        {tool_response: {output: {exit_code: 0}, metadata: {interrupted: true}}}, {tool_response: {result: {exitCode: 0}}}, {tool_response: {output: 'exited with code 0'}},
+        {tool_response: 'Exit code: 1\nWall time: 1s\nOutput:\nnot ok 1 - add\n'}]
+      : [{tool_output: '{"result":{"exitCode":0,"interrupted":true}}'}, {tool_output: '{"result":{"exitCode":0},"metadata":{"is_error":true}}'},
+        {tool_output: '{"metadata":"{\\"exit_code\\":0}"}'}, {tool_output: '{"output":"worker 3 exited with code 0"}'}, {tool_output: '{"stdout":"{\\"exitCode\\":0}"}'},
+        {tool_output: 'worker 3 exited with code 0'}, {tool_output: '{"output":"Exit code: 1"}'}]
+    for (const [cmd, other, gate, ok, otherOk, fails] of [[TEST, BUILD, 'test', 'testOk', 'buildOk', 'testFails'], [BUILD, TEST, 'build', 'buildOk', 'testOk', 'buildFails']] as const) {
+      for (const [i, shape] of shapes.entries()) {
+        const d = repo(), what = `${gate} ${JSON.stringify(shape)}`
+        run(c, d, other, `${c.name}-xo-${gate}${i}`, 0)
+        send(c, c.pre(d, cmd, `${c.name}-x-${gate}${i}`))
+        const r = send(c, c.post(d, cmd, `${c.name}-x-${gate}${i}`, 0, shape))
+        assert.match(r.stdout ?? '', /does not report the exit status/, what)
+        const s = saved(d)
+        assert.equal(s[otherOk], true, what); assert.equal(s[ok], false, what)
+        assert.deepEqual(s.open, [gate], what); assert.equal(s.k[fails], 0, what); assert.equal(s.allowed, false, what)
+      }
+    }
+  })
 }
 
 test('cursor: postToolUse with a run id and no exit code passes no gate (the result is unknown, the gate unconfirmed)', () => {
@@ -205,6 +232,22 @@ test('cursor: postToolUse with a run id and no exit code passes no gate (the res
   const s = saved(d)
   assert.equal(s.testOk, false); assert.deepEqual(s.open, ['test']); assert.equal(s.k.testFails, 0); assert.equal(s.allowed, false)
   assert.equal(adapterByName('cursor')!.normalize(CURSOR.post('/r', TEST, 'x', 0, {tool_output: '{}'}) as Record<string, unknown>).event?.stopbar.requireExitCode, true)
+})
+
+// since 1.3.0: a partial test run (a test command other than fullTestCmd) fails the session on a failure event (also
+// the one an adapter makes from Gemini's `error` field), on a non-zero number field of the result, or, in a result without
+// an exit code from a client that does not need one, on is_error or interrupted (SECURITY.md section 2). An exit code
+// that is only in text gives no failure. This test checks the number field, the error field and the text.
+test('partial tests: a non-zero exit code in text is no failure (codex, gemini); a number field or the error field is one', () => {
+  const PART = 'node --test'
+  const d = repo(5)
+  send(CODEX, CODEX.pre(d, PART, 'p1')); send(CODEX, CODEX.post(d, PART, 'p1', 1, {tool_response: 'Exit code: 1\nWall time: 1s\nOutput:\nnot ok 1 - add\n'}))
+  send(GEMINI, GEMINI.pre(d, PART, '')); send(GEMINI, {...GEMINI.post(d, PART, '', 0), tool_response: {llmContent: `Command: ${PART}\nExit Code: 1`, returnDisplay: ''}})
+  assert.equal(saved(d).k.testFails, 0, 'a code in text is no failure')
+  send(CODEX, CODEX.pre(d, PART, 'p2')); send(CODEX, CODEX.post(d, PART, 'p2', 1))
+  assert.equal(saved(d).k.testFails, 1, 'codex: a number field is a failure')
+  run(GEMINI, d, PART, '', 1)
+  assert.equal(saved(d).k.testFails, 2, 'gemini: the error field is a failure')
 })
 
 // ---------------------------------------------------------------- clients without a run id

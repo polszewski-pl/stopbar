@@ -16,19 +16,36 @@ GIT_CONFIG_SYSTEM`) can take more git calls.
 ### Security
 
 The hooks run the runtime pinned in `.git/stopbar/runtime`. The fixes below reach a repository whose hooks run a
-pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x").
+pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x"). **[teza]** marks a statement read from a
+client's schema, binaries or documentation that no live session has confirmed: a thesis, not a verified behaviour.
 
 - **Security fix: a gate result counts only for its own run (affected: 1.0.0–1.2.3).** In the code of 1.0.0–1.2.3 a
   pass from the event alone set the gate, also when it belonged to a run of an older tree (read from the code, not
   reproduced on those versions). Since 1.3.0 `PreToolUse` saves the start
   of each build or full test run with its revision and snapshot, after it synced the tree; the result counts only when
-  it pairs with that start by the client's run id or the `stopbar run` attempt. A result without a run id is never
-  recorded, neither as a pass nor as a failure. A result Stopbar cannot place keeps the gate unconfirmed, and an open
+  it pairs with that start by the client's run id or the `stopbar run` attempt. A build or full test result without a
+  run id is never recorded, neither as a pass nor as a failure; a failed partial test run needs no run id and counts
+  toward `testFails`. A result Stopbar cannot place keeps the gate unconfirmed, and an open
   run blocks the commit. The state is written before the log and the tree sync. Details in SECURITY.md.
+- **Security fix: an exit code in the text of a result is no exit code (affected: 1.1.0–1.2.3).** The Codex CLI,
+  Cursor and Gemini CLI adapters searched a tool result for an exit code: a phrase such as `exited with code 0` or
+  `exit status 0` anywhere in a text, a text that as a whole was a JSON object, and the fields `metadata`, `result`,
+  `output`, `llmContent` and `returnDisplay`. The gate command writes that text itself. Codex CLI: a failing test run
+  whose output held `worker 3 exited with code 0`, or was `{"exitCode":0}`, passed the gate and allowed the commit.
+  Cursor `postToolUse`: a result without an exit code passed anyway up to 1.2.3; a code 0 in the text of `metadata`
+  could hide a non-zero code below `result` or `output`. Gemini CLI: without the `error` field a failure was read only
+  from the first exit code found, also in text, so an earlier phrase with code 0 could hide it. In both, a non-zero
+  code in text could give a failure that did not happen. Now the exit code comes only from a number field of the result
+  object that the client built, or of its `metadata` object (Cursor: after one parse of `tool_output`). A result
+  without one is not recorded, and the agent is told to use `stopbar run build|test`. Seen with Codex CLI payloads on
+  1.2.3; 1.1.0–1.2.2 and the Cursor and Gemini CLI effects read from the code (1.0.0 had no adapters). SECURITY.md,
+  Fixed vulnerabilities.
 - **Security fix: branch moves without a commit are blocked (affected: 1.0.0–1.2.3).** `git update-ref` (also `-d`
   and `--stdin`), `git branch -f|--force|-C|-M`, `git checkout -B`, `git switch -C`, `git symbolic-ref` and a
   `git reset` to another commit could point a branch at a commit that never passed the commit gate. `git reset
-  --soft HEAD~N|HEAD^`, a reset to `HEAD`, index and path resets and `-p` stay allowed.
+  --soft HEAD~N|HEAD^`, a reset to `HEAD`, index and path resets and `-p` stay allowed. Without `--base-ref`, a test
+  file added in the commits that a `git reset --soft` takes back is a new test for Stopbar (SECURITY.md, Known
+  limits).
 - **Security fix: `$(git rev-parse --git-dir)` and similar substitutions read as `.git` (affected: 1.0.0–1.2.3).**
   `rm -rf "$(git rev-parse --git-dir)/stopbar"` passed the self-protection; it is blocked like `rm -rf .git/stopbar`.
 - **Security fix: a commit that reads a secret file is blocked (affected: 1.0.0–1.2.3).** `git commit -F|--file|-t|
@@ -144,7 +161,7 @@ pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x").
 
 ### Tests
 
-- The suite is rebuilt by behaviour. 20 wrapper mutants (W01–W20) each re-create a bug found in an earlier review,
+- The suite is rebuilt by behaviour. 21 wrapper mutants (W01–W21) each re-create a bug found in an earlier review,
   and the test each one names must fail on it (`tests/wrapper-mutants.ts`).
 - GuardFall regression suite (`tests/unit/guardfall.test.ts`): quote splicing, global options, one-off aliases,
   dynamic subcommands, chains and substitutions, the no-commit flags, and git commands that only name `merge` or

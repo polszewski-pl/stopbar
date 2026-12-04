@@ -28,6 +28,8 @@ export const gemini: Adapter = {
     const ev = String(i.hook_event_name), ti = (i.tool_input && typeof i.tool_input === 'object' ? i.tool_input : {}) as Record<string, unknown>
     if (ev === 'BeforeTool') return {kind: 'pre-tool', event: make('gemini', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...tool(String(i.tool_name ?? ''), ti)}, {tool: str(i.tool_name)})}
     if (ev === 'AfterTool') {
+      // a failure: the error field, or a non-zero number field of the result (exitInfoIn); since 1.3.0 the "Exit Code:"
+      // line in llmContent or returnDisplay is text the command can write, so it is neither a failure nor a pass
       const r = (i.tool_response ?? {}) as Record<string, unknown>
       const x = exitInfoIn(r), code = x?.code
       const failed = !!r.error || (code !== undefined && code !== 0)

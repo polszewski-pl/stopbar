@@ -86,9 +86,13 @@ export function make(adapter: AdapterName, raw: Record<string, unknown>, event: 
   return {...base, stopbar: {adapter, rawKeys: Object.keys(raw), event, ...extra}} as Internal
 }
 
-/** The exit code inside a tool result, and the flags the hook reads beside it (interrupted, is_error === true) of every
- *  object on the way to that code: the result itself, a JSON text it holds, and the nested fields searched for the code.
- *  The metadata object of each of them (an object or a JSON text) counts as part of it (since stage 3A2, O-26). */
+/** The exit code of a tool result, and the flags the hook reads beside it (interrupted, is_error === true) of the result
+ *  object and of its metadata object (also a JSON text: a flag can only turn a pass into an unknown result; since stage
+ *  3A2, O-26). Since 1.3.0 the code comes only from a number field of the result object that the client built (the
+ *  hook payload after its one JSON.parse; Cursor's tool_output after the one parse in its adapter), or of its metadata
+ *  object. The gate command writes the text of its result itself, so no text gives a code: no phrase such as "exit code
+ *  0", no JSON in a string value, no code below result, output, llmContent or returnDisplay. Without a code the gate
+ *  result is not recorded (requireExitCode) and no failure is counted. */
 export type ExitInfo = {code: number; interrupted: boolean; isError: boolean}
 const flagsOf = (x: unknown): {interrupted: boolean; isError: boolean} => {
   let v = x
@@ -96,26 +100,19 @@ const flagsOf = (x: unknown): {interrupted: boolean; isError: boolean} => {
   const o = v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {}
   return {interrupted: o.interrupted === true, isError: o.is_error === true}
 }
-export function exitInfoIn(r: unknown, depth = 0): ExitInfo | undefined {
-  if (r === null || r === undefined || depth > 3) return undefined
-  if (typeof r === 'string') {
-    const t = r.trim()
-    if (t.startsWith('{')) { try { return exitInfoIn(JSON.parse(t), depth + 1) } catch { /* plain text */ } }
-    const m = /(?:exit(?:ed with)?[ _]?code|exit status)\s*[:=]?\s*(-?\d+)/i.exec(t)
-    return m ? {code: Number(m[1]), interrupted: false, isError: false} : undefined
-  }
-  if (typeof r !== 'object') return undefined
-  const o = r as Record<string, unknown>
-  const own = flagsOf(o), meta = flagsOf(o.metadata)
-  const here = {interrupted: own.interrupted || meta.interrupted, isError: own.isError || meta.isError}
-  for (const k of ['exitCode', 'exit_code', 'returnCode', 'code', 'status_code']) if (typeof o[k] === 'number') return {code: o[k] as number, ...here}
-  for (const k of ['metadata', 'result', 'output', 'llmContent', 'returnDisplay']) {
-    const c = exitInfoIn(o[k], depth + 1)
-    if (c !== undefined) return {code: c.code, interrupted: c.interrupted || here.interrupted, isError: c.isError || here.isError}
-  }
+const isObject = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x)
+const CODE_FIELDS = ['exitCode', 'exit_code', 'returnCode', 'code', 'status_code']
+const codeField = (o: Record<string, unknown>): number | undefined => {
+  for (const k of CODE_FIELDS) if (typeof o[k] === 'number') return o[k] as number
   return undefined
 }
-/** Exit code inside a tool result: a number field, or text such as "Exit code: 1" / "exited with code 1" / "Exit Code: 1". */
+export function exitInfoIn(r: unknown): ExitInfo | undefined {
+  if (!isObject(r)) return undefined
+  const own = flagsOf(r), meta = flagsOf(r.metadata)
+  const code = codeField(r) ?? (isObject(r.metadata) ? codeField(r.metadata) : undefined)
+  return code === undefined ? undefined : {code, interrupted: own.interrupted || meta.interrupted, isError: own.isError || meta.isError}
+}
+/** Exit code of a tool result: a number field of the result object or of its metadata object, never text. */
 export const exitCodeIn = (r: unknown): number | undefined => exitInfoIn(r)?.code
 
 /** The run id of a tool call as the client sends it (a non-empty string), for the adapters of clients whose events carry

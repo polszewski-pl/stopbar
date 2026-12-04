@@ -1,7 +1,8 @@
 // Codex CLI (hooks.json, Claude Code compatible events). Schemas from the CLI's own command-hook JSON schemas
 // (pre-tool-use / post-tool-use / stop .command.input and .command.output): every input carries turn_id and model.
-// There is no failure event: PostToolUse also follows a failed command, so a gate passes only with an exit code 0
-// found in tool_response. Output: JSON on stdout with exit 0 (permissionDecision deny / decision block).
+// There is no failure event: PostToolUse also follows a failed command, so a gate passes only with exit code 0 in a
+// number field of tool_response as an object (exitInfoIn). A text result, the plain output of the command, has no exit
+// code, whatever it says (since 1.3.0). Output: JSON on stdout with exit 0 (permissionDecision deny / decision block).
 // Run id: tool_use_id of PreToolUse and PostToolUse (as in the payloads of tests/unit/adapters.test.ts and tests/e2e.ts;
 // not yet confirmed from a live session), passed on so that a gate result is bound to its own run.
 import {type Adapter, str, type Kind, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, patchPaths, runIdOf, shell, type ToolClass, withExitCode} from './types.ts'

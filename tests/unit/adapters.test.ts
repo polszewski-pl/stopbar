@@ -29,9 +29,15 @@ test('normalisation: every client becomes the internal event with Claude Code to
   assert.deepEqual(n('codex', CODEX).event?.tool_input, {command: 'git status'})
   assert.deepEqual(n('codex', {...CODEX, tool_name: 'apply_patch', tool_input: {input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** Add File: tests/b.test.ts\n+z\n*** End Patch'}}).event?.tool_input,
     {file_path: 'src/a.ts', file_paths: ['src/a.ts', 'tests/b.test.ts']})
-  const cp = n('codex', {...CODEX, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: {command: 'npm test'}, tool_response: 'Exit code: 1\nWall time: 2s\nOutput:\nfail'})
+  const cp = n('codex', {...CODEX, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: {command: 'npm test'}, tool_response: {exit_code: 1}})
   assert.equal(cp.kind, 'post-tool-failure')
   assert.equal(cp.event?.hook_event_name, 'PostToolUseFailure')
+  // since 1.3.0: a text result has no exit code, whatever it says: neither a failure nor a pass, and passed on as it came
+  for (const t of ['Exit code: 1\nWall time: 2s\nOutput:\nfail', 'worker 3 exited with code 0\nnot ok 1 - add\n', 'exit status 0', '{"exitCode":0}', '{"metadata":{"exit_code":0}}']) {
+    const ct = n('codex', {...CODEX, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: {command: 'npm test'}, tool_response: t})
+    assert.equal(ct.kind, 'post-tool', t); assert.equal(ct.event?.hook_event_name, 'PostToolUse', t)
+    assert.equal(ct.event?.tool_response, t, t); assert.equal(ct.event?.stopbar.requireExitCode, true, t)
+  }
   const cs = n('codex', {...CODEX, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: {command: 'npm test'}, tool_response: {output: 'ok'}})
   assert.equal(cs.kind, 'post-tool')
   assert.equal(cs.event?.stopbar.requireExitCode, true) // no exit code found: the gate will not count as passed
@@ -42,7 +48,10 @@ test('normalisation: every client becomes the internal event with Claude Code to
   assert.equal(n('cursor', {...CURSOR, hook_event_name: 'stop', status: 'completed', loop_count: 1}).event?.stop_hook_active, true)
   assert.equal(n('cursor', {...CURSOR, hook_event_name: 'afterShellExecution', command: 'npm test', output: ''}).event?.stopbar.requireExitCode, true)
   assert.deepEqual(n('gemini', {...GEMINI, tool_name: 'replace', tool_input: {file_path: '/r/a.ts'}}).event?.tool_input, {file_path: '/r/a.ts', file_paths: ['/r/a.ts']})
-  assert.equal(n('gemini', {...GEMINI, hook_event_name: 'AfterTool', tool_response: {llmContent: 'Exit Code: 1', returnDisplay: ''}}).kind, 'post-tool-failure')
+  // since 1.3.0: the exit code in llmContent or returnDisplay is text, so it is neither a failure nor a pass
+  assert.equal(n('gemini', {...GEMINI, hook_event_name: 'AfterTool', tool_response: {llmContent: 'Exit Code: 1', returnDisplay: ''}}).kind, 'post-tool')
+  assert.deepEqual(n('gemini', {...GEMINI, hook_event_name: 'AfterTool', tool_response: {llmContent: 'x', returnDisplay: 'Exit Code: 0'}}).event?.tool_response, {llmContent: 'x', returnDisplay: 'Exit Code: 0'})
+  assert.equal(n('gemini', {...GEMINI, hook_event_name: 'AfterTool', tool_response: {exit_code: 1}}).kind, 'post-tool-failure')
   assert.equal(n('gemini', {...GEMINI, hook_event_name: 'AfterTool', tool_response: {llmContent: 'x', error: 'boom'}}).kind, 'post-tool-failure')
   assert.equal(n('gemini', {...GEMINI, tool_name: 'mcp_db_query'}).event?.tool_name, 'mcp__db_query')
   assert.equal(n('antigravity', AGY).event?.tool_input?.command, 'ls')
@@ -111,10 +120,17 @@ test('helpers: command text, patch paths, exit codes', () => {
   assert.equal(commandText(['npm', 'run', 'my build']), 'npm run "my build"')
   assert.deepEqual(patchPaths('*** Begin Patch\n*** Delete File: a.txt\n*** Update File: b.txt\n*** Move to: c.txt\n*** End Patch'), ['a.txt', 'b.txt', 'c.txt'])
   assert.equal(exitCodeIn({exit_code: 3}), 3)
-  assert.equal(exitCodeIn('{"exitCode":0}'), 0)
-  assert.equal(exitCodeIn({llmContent: 'Command: x\nExit Code: 7'}), 7)
+  // since 1.3.0: only a number field of the result object or of its metadata object; never text
+  assert.equal(exitCodeIn('{"exitCode":0}'), undefined)
+  assert.equal(exitCodeIn({llmContent: 'Command: x\nExit Code: 7'}), undefined)
   assert.equal(exitCodeIn({metadata: {exit_code: 1}}), 1)
   assert.equal(exitCodeIn('all good'), undefined)
+  assert.equal(exitCodeIn('worker 3 exited with code 0'), undefined)
+  assert.equal(exitCodeIn({metadata: '{"exit_code":0}'}), undefined)
+  assert.equal(exitCodeIn({result: {exitCode: 0}}), undefined)
+  assert.equal(exitCodeIn({output: {exit_code: 0}}), undefined)
+  assert.equal(exitCodeIn({returnDisplay: 'exit status 0'}), undefined)
+  assert.equal(exitCodeIn({exitCode: '0'}), undefined)
 })
 
 test('init --hooks targets: aliases, lists, unknown names', () => {

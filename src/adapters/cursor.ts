@@ -38,8 +38,9 @@ export const cursor: Adapter = {
         const out = toolInput(i.tool_output)
         const x = exitInfoIn(out)
         const failed = x !== undefined && x.code !== 0
-        // since 1.3.0 (stage 3A2): a gate passes only with an exit code 0 found in tool_output; without one the result
-        // is unknown (a failed command has its own postToolUseFailure)
+        // since 1.3.0 (stage 3A2): a gate passes only with exit code 0 in tool_output; without one the result is unknown
+        // (a failed command has its own postToolUseFailure). Since 1.3.0: tool_output is parsed once, as the client
+        // builds it, and the code comes only from a number field at its top level or in its metadata object (exitInfoIn)
         return {kind: failed ? 'post-tool-failure' : 'post-tool', event: make('cursor', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse',
           ...base(tool(String(i.tool_name ?? ''), toolInput(i.tool_input))), ...runIdOf(i.tool_use_id), ...errorFlagOf(i), tool_response: x === undefined ? out : withExitCode(x)}, {requireExitCode: true, tool: str(i.tool_name)})}
       }
