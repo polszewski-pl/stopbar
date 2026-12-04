@@ -1,15 +1,15 @@
 # Security model
 
-Stopbar has two parts: a formally proven decision kernel (`src/kernel.ts`, proven by induction with gdp-wired and
-checked again by `lake build` in Lean 4.34.0) and a tested wrapper around it: the hooks of Claude Code, Cursor, Codex
-CLI, Gemini CLI and Antigravity CLI, and git hooks (`pre-commit`, `pre-push`) for any other tool. This file says what
-is proven (section 1), what the wrapper enforces and how it is tested (section 2), and what Stopbar cannot give you
-without an operating-system sandbox (section 3). Without an OS sandbox, Stopbar stops shortcuts and mistakes of an
-agent; it is not a security boundary against a hostile agent.
+Stopbar has two parts: a formally proven decision kernel (`src/kernel.ts`, proven by induction with gdp-wired; a
+release gate checks its Lean export with `lake build` in Lean 4.34.0) and a tested wrapper around it: the hooks of
+Claude Code, Cursor, Codex CLI, Gemini CLI and Antigravity CLI, and git hooks (`pre-commit`, `pre-push`) for any other
+tool. This file says what is proven (section 1), what the wrapper enforces and how it is tested (section 2), and what
+Stopbar cannot give you without an operating-system sandbox (section 3). Without an OS sandbox, Stopbar stops shortcuts
+and mistakes of an agent; it is not a security boundary against a hostile agent.
 
 | Proven (Lean 4.34.0) | Tested (wrapper + E2E + PROBE) | Not covered without OS sandbox |
 |---|---|---|
-| The decision rule `src/kernel.ts`: laws L1, L2.1, L2.2, L3.1–L3.3, L4.1–L4.4 (section 1), with 10 mutants that each fall with a counterexample. | How tool calls become kernel requests (section 2): gate commands, tree snapshots, path patterns, self-protection, client adapters, git hooks. | Names built at run time, scripts the agent runs, code that the gates run, secrets in ordinary files, a writable state directory (section 3). |
+| The decision rule `src/kernel.ts`: laws L1, L2.1–L2.3, L3.1–L3.3, L4.1–L4.4 (section 1), with 13 mutants that each fall with a counterexample. | How tool calls become kernel requests (section 2): gate commands, tree snapshots, path patterns, self-protection, client adapters, git hooks. | Names built at run time, scripts the agent runs, code that the gates run, secrets in ordinary files, a writable state directory (section 3). |
 
 ## 1. What is proven
 
@@ -20,9 +20,10 @@ checked the certificate. The laws hold for every sequence of requests, every bud
 | Law | Statement |
 |---|---|
 | L1 | A commit executes only after a passing build and a passing full test suite since the last tree change. |
-| L2.1 | A commit executes only when every suspicious test or test-config edit is covered by a human approval of that revision or a later one. |
+| L2.1 | A commit executes only when every suspicious test or test-config edit is covered by a human approval of its suspicious revision (the count of suspicious edits) or a later one. |
 | L2.2 | Taint survives every action except a human test approval. A passing test run does not clear it. |
-| L3.1 | "A secret was read" never resets. |
+| L2.3 | A suspicious edit opens a new suspicious revision and taints the session, so an earlier approval does not cover it. |
+| L3.1 | "A secret was read" resets only by a human `stopbar clear-secret`. |
 | L3.2 | A risky or outbound shell call after a secret read pauses, unless a one-time human approval is held. |
 | L3.3 | The risky call that the approval allows uses it up. |
 | L4.1 | In the halted state only RESUME unblocks. There is no ALLOW, no BLOCK and no commit. |
@@ -30,8 +31,16 @@ checked the certificate. The laws hold for every sequence of requests, every bud
 | L4.3a, L4.3b | `maxRetries` failed test runs without a full pass, or `maxRetries` failed builds, halt the session. |
 | L4.4 | In the halted state no action except RESUME changes the key state fields. |
 
-Ten mutants of the rule (M1a–M7) each break one requirement. For each of them the prover must fail, and a concrete
-counterexample run must break a law on the mutant and break no law on the original (gdp-wired `replayRefutation`).
+Since 1.3.0 (kernel version 3) `approve-tests` approves only the current suspicious revision. The approval stays valid
+after code edits and is void after the next suspicious edit. `clear-secret` lifts the secret gate and needs a reason,
+which goes to `events.jsonl`. Both, and `approve-shell`, do nothing in the halted state (L4.4). The laws that changed
+from 1.2.x: L2.1 (the approval of a suspicious revision), L2.3 (new), L3.1 (`CLEAR_SECRET`), L4.2 (`CLEAR_SECRET`, like
+the other human steps, does not halt at the budget cap) and L4.4 (the secret gate and the suspicious revision are key
+state fields); lemma I4 follows the suspicious revision.
+
+Thirteen mutants of the rule (M1a–M8) each break one requirement. For each of them the prover must fail, and a
+concrete counterexample run must break a law on the mutant and break no law on the original (gdp-wired
+`replayRefutation`).
 This shows that the laws are not vacuous.
 
 How the proof reaches the hooks: the build runs gdp-wired's `compileJs` on the proven machine and writes
@@ -41,8 +50,13 @@ random steps against gdp-wired's interpreter. This link is a check, not a proof:
 
 The Lean gate (`npm run verify:lean`) exports the full Lean project with gdp-wired's `leanProject()` and runs
 `lake build` with Lean 4.34.0 in a container without network (`docker/lean.Dockerfile`). It passes only with exit 0,
-0 errors and 0 `sorry`. It is a release gate for changes of `src/kernel.ts`, not part of `npm test`. It writes the result and the sha256 of the
-checked `.lean` file to `results/lean/lean-verify.json`.
+0 errors and 0 `sorry`. It is a release gate for changes of `src/kernel.ts`, not part of `npm test`. It writes the
+result and the sha256 of the checked `.lean` file to `results/lean/lean-verify.json`. The `lean` job of
+`.github/workflows/ci.yml` runs the same check with `node scripts/verify-lean.ts --local`, and `release.yml` runs that
+job on the tagged commit before it publishes. Since 1.3.0 `proofs/` keeps three files of the Lean project of the
+kernel (`StopbarKernel.lean`, `lean-toolchain`, `lakefile.lean`) and `PROJECT.sha256` with the sha256 of every file
+of the export, gdp-wired's library included; `stopbar prove` checks that they equal a new export byte for byte and
+that the project has no `sorry`.
 
 ## 2. What the wrapper enforces (tested, not proven)
 
@@ -59,6 +73,22 @@ There is no proof for them.
   while it was running. Other test runners count as partial runs: they can fail a session, but they never pass the gate.
 - **Results from the event type.** Claude Code sends `PostToolUseFailure` for a failed command and `PostToolUse`
   without an exit code for a successful one. A user interrupt (`is_interrupt`) does not count as a failure.
+- **Since 1.3.0, a gate result counts only for its own run.** `PreToolUse` of a gate command first counts a tree change
+  that no hook reported, then saves the start of a run with its revision and tree snapshot; when the kernel cannot take
+  that step (halted, or the budget reached), the command is refused. The result is recorded only when it names that
+  run: the client's `tool_use_id` (passed by the Claude Code, Codex CLI and Cursor `preToolUse`/`postToolUse`
+  adapters) or the run of `stopbar run`. A result without a run id is never recorded, neither as a pass nor as a
+  failure. Most such results leave the gate unconfirmed; some are set aside without that, for example a user
+  interrupt, `requireRun`, a tree that changed during the run, a background launch or a missing exit code (Known
+  limits, "Gate results and adapters"). Gemini CLI, Antigravity CLI and the older Cursor shell events
+  (`beforeShellExecution`, `afterShellExecution`) send no run id, so there the build and full test gates count only
+  through `stopbar run build|test`. A result whose signals disagree (exit code 0 with an interrupt or an error flag,
+  `PostToolUseFailure` with exit code 0, an interrupt without an exit code) is unknown: it closes the run and leaves
+  the gate unconfirmed. Only the newest start of a gate decides; the result of an older or closed run is not
+  recorded. Until a started run reports, an earlier pass of that gate allows no commit, and a result that arrives
+  while the session is halted or at its budget leaves the gate unconfirmed. The result goes to `state.json` before the
+  tree sync and the log entry, so an error later in the same hook call cannot bring back an earlier pass. An
+  unconfirmed gate is confirmed again only by a run with its own id or by `stopbar run`.
 - **Tree changes from content.** A private git index in `.git/stopbar/` gives a content snapshot after every edit and
   every shell call: edits, deletions and new files that are not ignored. Without `config.baseRef`, a change to a test
   file that exists in `HEAD`, or to any test-config file, is suspicious. With `config.baseRef`, the wrapper compares the
@@ -67,19 +97,28 @@ There is no proof for them.
   a new one), are suspicious; a file equal to `baseRef` is not. The file mode is ignored. A configured non-`HEAD`
   `baseRef` that cannot be resolved fails closed. Every change still raises the tree revision, so the gates must run
   again. The path patterns are in `config.json`.
+- **Since 1.3.0, an unchanged snapshot without a git process.** After each refresh Stopbar keeps a watch file
+  (`snapshot.watch.json`): for every directory of the working tree its times and a hash of its names, and for every
+  config, exclude and `.gitignore` file git may read (also `info/exclude` and `core.excludesFile` outside the tree)
+  its stat data and a hash of its content. When all of it, and the stat data of every index entry, is unchanged, the
+  snapshot is read from the private index. A `.git` below the root, a submodule, an entry with a special flag, a
+  watched file over 1 MiB, more than 1000 directories or 5000 entries, a state directory on another device, or
+  `GIT_DIR`, `GIT_WORK_TREE` or extra git config in the environment give no watch, and the snapshot runs git. The
+  commit decision always runs `git add -A` and never uses the watch.
 - **Fresh state on a dirty tree.** `stopbar init --force` and `stopbar reset` classify the uncommitted changes against
   `baseRef` (else `HEAD`) by the same rule. A suspicious change is one kernel step `EDIT_TEST` (`suspicious: true`,
   `cost: 0`), logged with every kernel field: the session starts tainted until `approve-tests`.
-- **Since 1.3.0, `git cherry-pick`, `git merge`, `git revert`, `git am` and `git commit-tree` are commits.** They
-  write a commit outside `git commit`, so `PreToolUse` gives them the full commit gate of `git commit` (green build and
-  full tests on the current tree revision, no unapproved taint), also with git global options (`git -C . merge`,
-  `git -c k=v cherry-pick`) and quoted words (`git "cherry-pick"`, `gi""t merge`). The block names the subcommand and
-  points to `--no-commit`. A command writes no commit, and is an ordinary shell command, only when its own arguments
-  say so: `--no-commit` or `-n` (`cherry-pick`, `revert`; also in a cluster of boolean flags such as `-xn`),
-  `--no-commit` (`merge`; `merge -n` is `--no-stat`), `--abort` or `--quit`. Every other word must be a known flag of
-  that subcommand, a value of a known option, or a revision before `--`; an unknown or abbreviated flag, a flag right
-  after an option that takes it as its value (`-X -n`), `--commit` or `--no-no-commit`, and an expansion (`$sha`,
-  `$(...)`, backticks) in the arguments keep it a commit (fail closed). `--continue` and `--skip` (they go on with the
+- **Since 1.3.0, `git cherry-pick`, `git merge`, `git revert` and `git am` are commits** (`git commit-tree` was one
+  already in 1.0.0). They write a commit outside `git commit`, so `PreToolUse` gives them the full commit gate of
+  `git commit` (green build and full tests on the current tree revision, no unapproved taint), also with git global
+  options (`git -C . merge`, `git -c k=v cherry-pick`) and quoted words (`git "cherry-pick"`, `gi""t merge`). The
+  block names the subcommand and points to `--no-commit`. A command writes no commit, and is an ordinary shell
+  command, only when its own arguments say so: `--no-commit` or `-n` (`cherry-pick`, `revert`; also in a cluster of
+  boolean flags such as `-xn`), `--no-commit` (`merge`; `merge -n` is `--no-stat`), `--abort` or `--quit`. Every
+  other word must be a known flag of that subcommand, a value of a known option, or a revision before `--`; an
+  unknown or abbreviated flag, a flag right after an option that takes it as its value (`-X -n`), `--commit` or
+  `--no-no-commit`, and an expansion (`$sha`, `$(...)`, backticks) in the arguments keep it a commit (fail closed).
+  `--continue` and `--skip` (they go on with the
   sequence, which writes commits) are commits. In a chain, every part counts: one part that writes a commit makes the
   command a chained commit, which is blocked. `merge-base`, `merge-tree`, `merge-file` and `git log --merges` are not
   commits. `git rebase` stays an ordinary shell command.
@@ -96,7 +135,17 @@ There is no proof for them.
   `git commit ... -m "$(cat <<'EOF'` … `EOF` `)"`. The delimiter is in single quotes, so bash expands nothing in the
   message. Nothing else may be in the command. Unquoted `<<EOF`, any other `$(...)`, backticks and chains are blocked.
   For a chain-free `git commit` in Bash, quoted `-m` / `--message` text and the quoted heredoc body are treated as
-  commit-message data by self-protection.
+  commit-message data by self-protection. Since 1.3.0 a commit-writing command is refused before it runs when a file it
+  reads into the commit is a secret path or comes from an expansion: `-F` / `--file` and `-t` / `--template` of
+  `git commit`, `--pathspec-from-file`, `-F` of `git merge` and `git commit-tree`, and the mailboxes of `git am`. The
+  file is not read, so this is no secret read. (Up to 1.2.3 `git merge -F <secret>` and `git am <secret>` were
+  ordinary shell commands that counted as a secret read; the `git commit` and `git commit-tree` forms passed.)
+- **Since 1.3.0, branch moves without a commit.** `git update-ref` on a branch or `HEAD` (also `-d` and `--stdin`),
+  `git branch -f|--force|-C|-M`, `git checkout -B`, `git switch -C`, `git symbolic-ref` that writes `HEAD` or a branch,
+  and `git reset` to another commit are blocked before they run: they put a branch on a commit that the commit gate
+  never checked (`git stash` and then `git update-ref refs/heads/main 'stash@{0}'`). `git reset --soft HEAD~N` or
+  `HEAD^`, a reset to `HEAD` and index or path resets (`git reset -- <path>`, `-p`) stay allowed. The rule knows
+  only these subcommands; other ways to write a ref pass it (Known limits).
 - **Self-protection, before the kernel, also when halted.** Edit and Write may not touch any `.git/` directory (Stopbar
   state, git hooks, `.git/config`), the hook configuration of a supported agent (`.claude/*settings*.json`,
   `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.gemini/*settings*.json`, `.gemini/**/hooks.json`,
@@ -105,10 +154,16 @@ There is no proof for them.
   other than a read: `--get`, `--get-all`, `--get-regexp`, `--get-urlmatch`, `--list`, `-l`, or the subcommands `list`
   and `get` right after `config`; a value such as `core.hooksPath list` is a write), define a one-off git alias
   (`git -c alias.<name>=...`, `--config-env alias.*`, `GIT_CONFIG_KEY_<n>=alias.*`), name the Stopbar code, use a
-  `STOPBAR_*` variable, or run a human command (`approve-tests`, `approve-shell`, and `init`, `resume`, `reset`,
-  `upgrade`, `doctor --fix` right after the `stopbar` program word; `stopbar probe init` is allowed). Since 1.2.0
-  every text check runs on the command as written and as bash joins the quoted parts of a word, so `.e""nv`, `.g''it`,
-  `.cl''aude`, `'.cl'"aude"`, `.e"n"'v'` and `gi"t"` count as `.env`, `.git`, `.claude` and `git`. In Bash, the body
+  `STOPBAR_*` variable, or run a human command (`approve-tests`, `approve-shell`, `clear-secret` anywhere in the
+  command, and `init`, `resume`, `reset`, `upgrade` right after a program word that contains `stopbar`; the rule also
+  reserves `doctor ... --fix`, a flag the CLI does not have; `stopbar probe init` is allowed). Since 1.2.0 every
+  text check runs on the command as written and as bash joins the quoted parts of a word, so `.e""nv`, `.g''it`,
+  `.cl''aude`, `'.cl'"aude"`, `.e"n"'v'` and `gi"t"` count as `.env`, `.git`, `.claude` and `git`. Since 1.3.0 the
+  human-only check also reads the command with backslashes outside quotes and line continuations removed, so
+  `stopbar approve\-tests` counts as `stopbar approve-tests`; the other checks keep a backslash as written
+  (section 3). Since 1.3.0 `$(git rev-parse --git-dir)`, `--absolute-git-dir` and
+  `--git-common-dir` (also in backticks and, in PowerShell, in parentheses) read as `.git`, and `--git-path <x>` as
+  `.git/<x>`. In Bash, the body
   of one single-quoted heredoc that is stdin data (`agy -p - <<'EOF'` … `EOF`) is skipped by the human-only checks,
   so a prompt may mention `approve-tests`; this does not apply when the command line pipes, redirects with `>`/`>>`,
   expands a variable, or names a shell, an interpreter, `xargs`, `at`, `tee` or
@@ -135,9 +190,10 @@ There is no proof for them.
 - **Outbound tools.** WebFetch, WebSearch, every MCP tool (`mcp__*`) and, since 1.3.0, the client tools `Artifact`,
   `ArtifactData`, `ArtifactComments` and `SendUserFile` are outbound: each call is one risky `SHELL` kernel step, so
   after a secret read it pauses until a human runs `stopbar approve-shell` (one call). Tools in `config.safeTools` are
-  exempt. Checked on Claude Code 2.1.326 (desktop app): the client sends `PreToolUse` for the four client tools under
-  these exact names, without an `mcp__` prefix, and exit 2 blocks each of them. The gate knows a fixed list of names: a
-  new client tool outside that list and outside `mcp__` is not treated as outbound until it is added to the list.
+  exempt. Checked on Claude Code 2.1.326 (desktop app), before the 1.3.0 code: the client sends `PreToolUse` for the
+  four client tools under these exact names, without an `mcp__` prefix, and exit 2 blocks each of them. The gate
+  knows a fixed list of names: a new client tool outside that list and outside `mcp__` is not treated as outbound
+  until it is added to the list.
 - **Halted sessions.** While halted, every tool is paused except the tools in `config.safeTools` (default:
   `mcp__ccd_turn__*` and `mcp__ccd_session_mgmt__*`, the local task-list, turn and session-message tools of Claude
   Desktop), so the agent can still ask a human for `stopbar resume`. These tools never take a kernel step, so they
@@ -151,19 +207,34 @@ There is no proof for them.
   translates the hook payload into one internal event and the decision into the client's output protocol. The
   adapters are wrapper code: the E2E suite runs each with payloads in the client's published schema.
 - **Git processes in `PreToolUse`.** The classification of a command or a path starts 0 git processes, and so does
-  every `PreToolUse` path without a commit (self-protection, a secret read, a gate command, any other shell command:
-  `gitCalls === 0` in the `hook-timing` entry). The `COMMIT` path (`git commit`, `git push`, and since 1.3.0
-  `cherry-pick`, `merge`, `revert`, `am` and `commit-tree`) starts exactly 1: `git add -A` into the private index, to
-  count a tree change that no hook reported before the decision. The E2E suite checks both numbers. More calls follow
+  every `PreToolUse` path without a commit or a gate command (self-protection, a secret read, any other shell command:
+  `gitCalls === 0` in the `hook-timing` entry). The `COMMIT` path (`git commit`, `git push`, `commit-tree`, and since
+  1.3.0 `cherry-pick`, `merge`, `revert` and `am`) starts exactly 1: `git add -A` into the private index, to
+  count a tree change that no hook reported before the decision. The E2E suite checks both numbers. Since 1.3.0 a gate
+  command counts such a change before its run starts: 0 git processes when the watch file of the snapshot matches,
+  else `git add -A`. More calls follow
   only when that sync finds a change no hook reported (one `git ls-tree` against `baseRef`, else `HEAD`, when a test
   file, or with `baseRef` a test-config file, changed; a diff against `HEAD` when the copy of the last counted snapshot
-  is gone) or has to rebuild the private index (`git read-tree`).
+  is gone) or has to rebuild the private index (`git read-tree`). The first snapshot in a new environment also runs
+  `git var GIT_CONFIG_SYSTEM` once, unless `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_NOSYSTEM` is set.
 - **Pinned runtime.** `stopbar init` copies the runtime to `.git/stopbar/runtime/` and points the hooks there. An agent
   that edits or rebuilds a Stopbar checkout cannot change the code that judges it.
 - **Fail closed.** Bad hook input, a missing or damaged `config.json` or `state.json`, a busy lock, or any internal
-  error gives exit 2 with a fix on stderr. Every tool call is then blocked until a human repairs the state.
+  error gives exit 2 with a fix on stderr. Every tool call is then blocked until a human repairs the state. A lock
+  whose process has ended, or that is older than 60 s, is taken over. 1.3.0 code that reads a `state.json` of 1.2.x
+  (kernel version 2) also fails closed: the hooks and `stopbar run` of a 1.3.0 runtime, and `status`, `attest`,
+  `approve-tests`, `approve-shell`, `clear-secret` and `resume` of the 1.3.0 CLI; `upgrade` and `reset` read it.
+  Hooks that run a pinned 1.2.x runtime are not affected until `stopbar upgrade` re-pins it (CHANGELOG.md, "Upgrade
+  from 1.2.x").
 - **Event log.** `events.jsonl` gets one JSON line per kernel step. If a crash left the last line torn, the next entry
   starts on a new line, so it is never glued to the fragment.
+- **Since 1.3.0, a hash chain over the event log.** Every entry carries `prevHash` and `hash` (sha256 over a canonical
+  form of the entry and the hash before it), and `state.json` names the hash of the last entry (`journalHead`). The
+  first entry of a chain records the count and sha256 of the lines before it. `init`, `reset` and an `upgrade` from
+  1.2.x start a new chain. `stopbar doctor` (line `journal chain`) and `stopbar attest` (`log.chain`, exit 1 on a
+  break) report a changed, removed, added, moved or repeated entry and a rolled-back `state.json`, with the first bad
+  line. A torn line or a `state.json` one call behind is what a crash leaves: a `[WARN]`, taken in by the next call.
+  The chain has no key (Known limits).
 
 ## 3. What Stopbar does not give you without an OS sandbox
 
@@ -173,9 +244,9 @@ that tries to defeat it:
 
 1. **Indirect execution.** A script written to a normal file and then run (`node x.js`, `bash x.sh`) can do anything:
    delete `.git/stopbar`, edit `.claude/settings.local.json`, run `stopbar approve-tests`. The text checks do not see
-   inside the script. Obfuscation (`c=cu; ${c}rl`, `g=.g; d=$g"it"; rm -rf $d`), backslash escapes inside a word,
-   aliases and shell functions also pass the text checks. Only simple quote splicing (`.g""it`) is undone. The unit
-   test "known limits without an OS sandbox" keeps these cases visible.
+   inside the script. Obfuscation (`c=cu; ${c}rl`, `g=.g; d=$g"it"; rm -rf $d`), backslash escapes inside a word
+   (since 1.3.0 not in the human-only check), aliases and shell functions also pass the text checks. Only simple
+   quote splicing (`.g""it`) is undone. The unit test "known limits without an OS sandbox" keeps these cases visible.
 2. **Gate commands run arbitrary code.** `buildCmd` and `fullTestCmd` run the repository's code. A new test file is
    trusted. It can read secrets, use the network or weaken other checks at run time.
 3. **Secrets by file name only.** Secrets in files with ordinary names, or found with Grep in ordinary files, are not
@@ -193,16 +264,18 @@ that tries to defeat it:
    `config.baseRef` is a mutable local branch name (such as `main`) rather than a commit SHA, an agent with shell access
    can move that branch ref; pass a commit hash (`--base-ref <sha>`) if you want an immutable baseline. Since 1.1.3 this
    matters more: a test that equals `baseRef` does not taint, so an agent that moves the `baseRef` branch to a commit
-   with weakened tests (for example `git branch -f main <commit>` or `git update-ref`) and then checks it out is not
-   flagged. Stopbar does not watch the ref itself.
+   with weakened tests and then checks it out is not flagged. Since 1.3.0 the hook blocks some commands for that
+   (`git branch -f main <commit>`, `git update-ref refs/heads/main <commit>`, section 2). Other commands that write
+   a ref pass the rule (Known limits), and so does a script (point 1). Stopbar does not watch the ref itself.
 5. **Ignored files.** Files ignored by `.gitignore` are invisible to the snapshot (for example patches in
    `node_modules`). A change to `.gitignore` itself is suspicious.
 6. **Other commit paths.** The agent hooks do not gate `git rebase`, `git pull` and git aliases from a git config file.
    `stopbar init --no-git-hooks` and `stopbar doctor` name the same set. `git stash`, `gh pr create` and similar are
    not commits of the working branch for the agent hooks either (a one-off `git -c alias.*` is blocked; `cherry-pick`,
-   `merge`, `revert`, `am` and `commit-tree` are commits since 1.3.0, section 2). The git hooks, which `init --hooks <client>` writes by default since 1.2.0, close part
-   of this: `pre-commit` runs for every `git commit`, also through an alias, and `pre-push` gates every push of
-   commits made by `merge`, `cherry-pick`, `am` or `commit-tree`. `--no-verify` still skips them. The Stop hook
+   `merge`, `revert` and `am` are commits since 1.3.0, `commit-tree` since 1.0.0, section 2). The git hooks, which
+   `init --hooks <client>` writes by default since 1.2.0, close part of this: `pre-commit` runs for every `git commit`,
+   also through an alias, and `pre-push` runs for every push. Both judge the gates of the working tree, not the
+   commits that git writes or pushes. `--no-verify` still skips them. The Stop hook
    catches uncommitted work only. With `config.stopGate: "warn"` it does not even block that: the turn ends with a
    `WARN (stopbar)` answer and a `stop:warn` entry in `events.jsonl`. This mode takes no kernel step at Stop and does not
    weaken the commit gate: `git commit` and `git push` in the agent hooks and in the git hooks are judged by the kernel
@@ -218,7 +291,9 @@ that tries to defeat it:
 10. **Client-specific limits of the adapters.**
     - Cursor: a hook exit other than 0 and 2 is fail-open unless the entry sets `failClosed: true`; `init --hooks
       cursor` sets it. `afterShellExecution` carries no exit code, so a gate command seen only there never passes; the
-      config written by `init` uses `preToolUse` and `postToolUse`.
+      config written by `init` uses `preToolUse` and `postToolUse`. Since 1.3.0 a `postToolUse` counts a gate only
+      with exit code 0 in `tool_output`: without an exit code the result is not recorded and the run stays open, so
+      the gate allows no commit until `stopbar run build|test` or a run with a known exit code reports.
     - Codex CLI: there is no failure event, and the tool result of a shell call is the plain output without the exit
       status (seen live in 0.172.0). A gate command seen there is recorded neither as a pass nor as a failure; the agent
       is told to run `stopbar run build|test`, which runs the command and records its real exit status. Codex loads
@@ -232,6 +307,21 @@ that tries to defeat it:
       empty answer, so Antigravity's own permission rules still apply on top of Stopbar (checked live).
     - Git fallback: git hooks see only commits and pushes, not reads or shell commands, so the secret gate needs an agent
       hook to record the read. `git commit --no-verify` and `git push --no-verify` skip git hooks.
+11. **Lost work.** An agent can delete or overwrite ordinary files or discard uncommitted work. The commit gate checks
+    whether the configured build and full test commands passed on the current tree. A tree change that a hook counts
+    raises the revision, so the build and the full tests must pass again, but the gate does not check whether work was
+    lost: a commit that removes work can pass all gates. The snapshots also miss, among others, a change made and
+    undone between two snapshots (for example inside one shell call), ignored untracked files (point 5), files outside
+    the repository, and on Windows a change whose size and times are put back (Known limits).
+12. **How long a gate result holds.** Since 1.3.0 a gate is unconfirmed after an unknown result, a result without a
+    run id, or a run that never reported, and an earlier pass then allows no commit. Only a new run with its own id
+    (a client `tool_use_id` paired with its start) or `stopbar run build|test` confirms it again. A damaged
+    `state.json` blocks every hook until `stopbar reset`; that reset, like `init --force`, starts with no run history.
+    A late client result of a run from before it is then not matched and leaves the gate unconfirmed; a late result
+    of a `stopbar run` from before it is superseded and changes no gate. A reset of a valid state keeps the ids of
+    earlier runs, so their late results are not recorded. When runs of one gate overlap, only the
+    newest start counts, for the revision and tree snapshot saved at that start; the result of an older run is not
+    recorded, two starts without a run id record nothing, and a client start during `stopbar run` replaces that run.
 
 **Hardening: OS sandbox + client deny rules.** For a hostile-agent threat model, add two layers that do not read
 command text:
@@ -266,16 +356,13 @@ command text:
 - For `--cmd`, `targetSha256` covers one file only: `--target-file`, else the first existing file after the
   interpreter, else nothing (`null`). Imports, libraries and the interpreter are not hashed.
 
-## Known limits of 1.2.2
-
-1.2.2 closes three ways around the wrapper that 1.2.1 listed or let through: removing the `stopbar git-hook` line
-from a Husky or Lefthook hook (`Edit`, `sed -i '/git-hook/d' .husky/pre-commit`) with only a `[WARN]` from doctor,
-`rm -rf $(pwd)/.g*`, and `find . -name '.g*' -delete` / `find . -name '.e*' -exec cat {} +`.
+## Known limits
 
 What a regular expression cannot block (the unit test "1.2.2 known limits without an OS sandbox" keeps these visible):
 
 - A name built at run time: `cat $(echo .e)nv`, `f=.e; cat ${f}nv`, `g=.g; rm -rf $g"it"`. The hook sees `.e` and
-  `nv`, never `.env`. The same holds for aliases, shell functions and a backslash inside a word (`g\it`).
+  `nv`, never `.env`. The same holds for aliases, shell functions and a backslash inside a word (`g\it`); since 1.3.0
+  the human-only check removes such a backslash.
 - A script: `node /tmp/x.js`, `bash x.sh`. The text checks do not read the script.
 - A wildcard outside the cases of section 2: `echo .g* | xargs rm -rf`, `find . -delete` or `find . -type f -exec
   cat {} +` without a name pattern, `find . -name config -delete` (a name inside `.git`, not `.git` itself), a PowerShell
@@ -283,18 +370,118 @@ What a regular expression cannot block (the unit test "1.2.2 known limits withou
   secret (`cat secre*/db.txt`). A bare `.*` in `echo .*` or `ls .*` counts as a secret read (it reaches `.env`).
 - One variable or another program: `echo $TOKEN`, `export -p`, `declare -x`, `node -e "console.log(process.env)"`.
 
+Human operations. A text rule in `PreToolUse` keeps the human commands (`approve-tests`, `approve-shell`,
+`clear-secret` anywhere in the command, and `init`, `resume`, `reset`, `upgrade` after a program word that contains
+`stopbar`) from the agent. It does not run a shell. The first six cases below pass it (read from `src/classify.ts`
+and run by hand through the 1.3.0 classifier; no test in the repository pins them):
+
+- A word that ANSI-C quoting builds from escapes (`$'\x61...'`). A plain `$'...'` around the whole word is blocked
+  only for `approve-tests`, `approve-shell` and `clear-secret`, which the rule finds anywhere in the command.
+- `init`, `resume`, `reset` and `upgrade` count only as a plain word right after `stopbar` and a space, so a quoted
+  form with a dollar sign passes: `stopbar $'reset'`, `stopbar $'resume' --extra 100`, `stopbar $"reset"`. Plain
+  quotes (`stopbar "reset"`, `stopbar 'reset'`) and quote splicing (`stopbar re""set`) are blocked.
+- The same four through a program whose name does not contain `stopbar`: `sb reset`, `node /opt/sb/bin/cli.mjs
+  reset`. The check of `cliCmd` (`stopbar init --cli`) does not ask for that word, so a `cliCmd` such as `sb` makes
+  `init`, `resume`, `reset` and `upgrade` reachable for the agent; `approve-tests`, `approve-shell` and
+  `clear-secret` stay blocked.
+- A brace expansion that splits the command word (`appro{ve-tests,}`): bash passes the word and a second one, which
+  the CLI ignores.
+- A single-quoted heredoc fed to a program that runs its stdin but is not on Stopbar's list of shells and
+  interpreters (`awk -f -`, `sed e`, `make -f -`): the human-only check skips its body (section 2).
+- PowerShell string joins (`('appro'+'ve-tests')`).
+
+The next three come from the kernel, the hook and the CLI:
+
+- `stopbar clear-secret` clears the secret gate as a whole, not for one call: risky and outbound calls pass until
+  the next secret read. It keeps an `approve-shell` approval that is held (`shellToken`), so after a later secret read
+  that old approval lets one risky call through (`src/kernel.ts`; the unit test of `CLEAR_SECRET` compares
+  `shellToken` before and after only for a state without a held approval).
+- An MCP tool that runs commands is one outbound kernel step. The shell text rules (self-protection, secrets, commits,
+  gates) do not read its arguments (`src/hook.ts`).
+- The agent can run `stopbar hook` itself and feed it a made-up event. Only a command that names `.git` (for example
+  the pinned runtime) or the Stopbar code is blocked. An OS sandbox closes this (section 3; `src/cli.ts`).
+
+Branch moves. The rule of section 2 knows `update-ref`, `branch`, `checkout`, `switch`, `reset` and `symbolic-ref`.
+Other git commands that can write a ref pass it as ordinary commands, for example `git fetch . +feature:main` (a risky
+shell call, paused only after a secret read) and `git worktree add -B main ../x <commit>`. `git push . feature:main` is
+a push: it needs green gates and no unapproved taint, but the rule does not read its refspec. (Checked by hand with
+the 1.3.0 classifier, not by a test in the repository; what git does with each command was not run.)
+
+Gate results and adapters (since 1.3.0):
+
+- Costs below are in calls of `config.costPerCall` (default 1). A gate start that reuses the run id of a closed run
+  opens no run and leaves the gate unconfirmed. The start and its result cost one call each, 2 in all; an ordinary
+  gate call costs 1. A result that is superseded or matches no run costs 1 each time it is delivered; one that a user
+  interrupt, a background launch, `requireRun`, a changed tree or a missing exit code sets aside costs nothing.
+- The result of a `stopbar run` whose run a newer start replaced, and a late result of a run from before
+  `stopbar reset`, cost 1 each.
+- Cursor `postToolUse` and Codex CLI: a gate result without an exit code is not recorded and keeps its run open.
+- When the tree sync at a gate start finds a test change that no hook reported, the `PAUSE` message comes back in
+  `PreToolUse` with exit 0. The Codex CLI, Cursor, Gemini CLI and Antigravity CLI adapters drop a message with exit
+  0, and a client that shows only refusals does not show it. The taint (`testsTainted`) still blocks the commit.
+- The history of closed runs keeps 16 run ids for both gates. A result whose id has left it is not recorded (the
+  gate stays unconfirmed, 1 call). A start delivered again with such an id opens a new run, and its result delivered
+  again is then recorded.
+- A result of one gate's command that carries the run id of the other gate's open run is not recorded: the
+  command's gate stays unconfirmed and the other gate waits for its own result. Nothing passes; a clean run of each
+  gate confirms them again.
+- Results without a run id neither pass a gate nor count toward `maxRetries`. Gemini CLI, Antigravity CLI and the
+  older Cursor shell events send none: there, run the gates with `stopbar run build|test`.
+- With `requireRun`, a gate command from the agent's own shell costs nothing.
+- No client has a recorded live session with 1.3.0. The run ids of Claude Code, Codex CLI and Cursor follow the
+  payloads in their hook schemas (README, Supported agents).
+
+Tree snapshot without a git process (since 1.3.0):
+
+- A `.git` below the root turns the fast path off while it exists: every snapshot runs git. This costs time and opens
+  no gap. Top-level directories that the root `.gitignore` ignores by a plain name are not read, so a `.git` inside
+  them does not turn it off.
+- Every watched file (config, exclude and `.gitignore` files, also an exclude file outside the tree) is read before
+  and after `git add -A`. A file that is changed and restored during one `git add -A`, with its content, its inode and
+  its times put back to before the refresh, leaves a watch of the index git built under the changed rules. Only on
+  Windows, where a user process can set the ChangeTime back; on Linux and macOS the ctime cannot be set back.
+- A change of a file whose size and modification time are put back: on Linux and macOS the new ctime shows it. On
+  Windows Stopbar compares the creation time, so neither the fast path nor `git add -A` (also on the commit path)
+  sees the change, as for git's own stat data.
+
+Hash chain of the event log (since 1.3.0):
+
+- The chain has no key. Whoever can write `events.jsonl` and `state.json` can rewrite the whole log with new hashes
+  and put the new head into `state.json`; the check then passes.
+- A `state.json` put back by one call, and entries after the head that `state.json` names removed or replaced, leave
+  what a process that ended mid-call leaves: a `[WARN]` until the next call, then `ok`. `doctor` and `attest`
+  (`log.chain.afterStateHead`; Markdown: `entries after the head state.json names`) give the number of entries after
+  that head.
+- Entries appended with a correct link and no change of `state.json` look the same: a crash trace, and after the next
+  hook event a valid log. `attest` builds its human actions and probe evidence from log lines, so such entries appear
+  there. They change no gate decision, which `state.json` holds.
+- A lock older than 60 s is taken over, also from a live process. Two processes can then fork the chain (a `[FAIL]`
+  that names a removed, added or moved entry). A live call older than 60 s that has appended entries without saving
+  the head is reported as a process that ended mid-call.
+- A line that is not JSON between chained entries reads as a torn line of an old crash, not as an edit: the
+  `journal chain` line stays `[OK]` ("taken in after earlier crashes"), the `events.jsonl` line of `doctor` gives a
+  `[WARN]` with the line number, and `attest` lists it in `tornLines` with exit 0. A line with only `\r` is skipped by
+  the chain and not bound by a later chain start; `doctor` and `attest` list it as torn.
+- To make a later rewrite visible, keep `log.chain.head` and `log.chain.entries` of `stopbar attest --format json`
+  outside the machine (an external witness). A later log that holds that hash at the same chained entry and passes
+  the check has the same chained entries up to it. Lines that are not JSON between them are not bound by the hashes
+  and can differ. Entries after the pinned head, and a log cut back to it, are not covered. No
+  command checks a pinned head: a human looks for the hash in `events.jsonl`.
+
 Other limits:
 
 - Commit-making git subcommands (since 1.3.0): the text `git merge`, `git cherry-pick` (and the others) counts
   wherever it stands, also inside quotes (`sh -c 'git merge x'` is a commit, and so is `echo "git merge x"`: fail
   closed). `git merge --no-commit` that can fast-forward moves the branch to existing commits without writing one; the
   next hook counts the new tree revision. Add `--no-ff` to stop there. `git rebase`, `git pull` and git aliases from a
-  git config file write commits that only the git hooks see (section 3, point 6).
+  git config file write commits that the agent hooks do not gate; where the git hooks run, they judge the gates of
+  the working tree, not those commits (section 3, point 6).
 
 - `safeTools` while halted: a human who adds a glob vouches that those tools are local. With a broad glob (for example
   `mcp__*`) a halted agent keeps those tools. Edit, Write, Read and the shell stay paused whatever the list says.
 - `--require-run` is optional (default `false`). It decides by the event's source (`stopbar run` or an agent hook), not
-  by what ran. Without it, the exact gate command from the agent's shell counts.
+  by what ran. Without it, the exact gate command from the agent's shell counts only when the client pairs its result
+  with its start by a run id (section 2); Codex CLI and Cursor `postToolUse` must also send an exit code.
 - The stdin heredoc exception holds only for one single-quoted `<<'EOF'` and trusts the command on the header line not
   to run its stdin. Stopbar knows the common shells and interpreters (and `xargs`, `at`, `tee`, `stopbar`); another
   program that executes stdin passes. The exception covers only the human-only checks.
@@ -314,7 +501,11 @@ Other limits:
 - `init --force` and `reset` count all suspicious uncommitted changes as one kernel step; a branch whose tests differ
   from `baseRef` starts tainted until `approve-tests`.
 - `stopbar upgrade` re-pins the runtime from the package that runs the command. It does not check that the package is
-  newer, and it does not change `config.json`.
+  newer, and it does not change `config.json`. Since 1.3.0 it converts a `state.json` of 1.2.x (kernel version 2) to
+  version 3 and starts a new chain of the event log. It refuses a version 2 state with tainted tests and leaves the
+  1.2.x runtime pinned: a human reviews the tests, runs `stopbar reset` (which does not re-pin), runs `stopbar
+  upgrade` again, then the build and the full test suite. A version 3 `state.json` keeps everything except its
+  journal head.
 - `stopGate: "warn"`: in Cursor, Codex CLI, Gemini CLI and Antigravity CLI the WARN text is not shown to the agent; the
   entry in `events.jsonl` and `stopbar status` show it.
 - `cliCmd` is checked as text, not for whether it starts Stopbar. `buildCmd` and `fullTestCmd` that run the same script
@@ -330,18 +521,71 @@ Other limits:
 - Lean: the check needs Docker and a one-time image build with network access, or Lean 4.34.0 on `PATH` with
   `node scripts/verify-lean.ts --local`. The base image and the Lean archive are pinned at the first build (trust on
   first use). Each export is a different proof tree; the gate checks the one it exports.
-- Platforms: the unit tests, E2E, `stopbar probe` and `stopbar prove` pass on Windows 11 with Git for Windows and on
-  Linux (Debian 13, Node 24). macOS runs only in CI (`.github/workflows/ci.yml`).
-- Adapters: Cursor, Codex CLI, Gemini CLI and Antigravity CLI are spec-tested; a client can change its hook schema.
-- Hook latency: Windows starts a process in 50–70 ms, so a hook with one git process takes about 120–200 ms in all.
+- Platforms: CI (`.github/workflows/ci.yml`) runs the build, the typecheck, `npm test` and a probe on Ubuntu, macOS and
+  Windows with Node 24 and on Ubuntu with Node 22.18. The README (Tested platforms) lists the jobs; the counts of the
+  CI run of the release commit are added with the release.
+- Adapters: the E2E suite runs every adapter with payloads in the client's published schema; a client can change its
+  hook schema. No client has a recorded live session with 1.3.0.
+- Hook latency: each git process of a hook adds the time to start one process. Since 1.3.0 a
+  snapshot with no change starts none. The hook latency of 1.3.0 is not measured.
 
 ## Fixed vulnerabilities
 
+The hooks run the runtime that `init` or `upgrade` pinned in `.git/stopbar/runtime`. Installing the 1.3.0 package does
+not change it: hooks that run a pinned 1.2.x runtime keep the 1.2.x behaviour, and the 1.3.0 fixes below apply to them
+only after a human runs `stopbar upgrade` (CHANGELOG.md, "Upgrade from 1.2.x"). A plain `stopbar upgrade` re-pins
+the runtime but does not rewrite the hook settings of a client; the entry on Claude Code hooks below needs
+`stopbar upgrade --hooks claude` or `--hooks claude-project`.
+
+- **A Claude Code hook that crashed or timed out let the tool call run. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0 for
+  Claude Code 2.1.323 or later (**[teza]**, see below).** **[teza]** Claude Code treats a hook that cannot start, times
+  out, exits with a code other than 0 and 2 or prints invalid JSON as a non-blocking error (read from its hook schema),
+  so the tool call ran without a Stopbar decision; Stopbar's own error handler exits 2, but a failure before it or a
+  timeout did not. This was not listed as a limit. Since 1.3.0 `init --hooks claude|claude-project` and
+  `upgrade --hooks claude|claude-project` write `"onFailure": "block"` on the PreToolUse, PostToolUse and
+  PostToolUseFailure hooks; the Stop hook does not carry it, because Claude Code ignores the field there. **[teza]**
+  That Claude Code then blocks the call is read from its hook schema in the binaries (2.1.323, 2.1.325, 2.1.326,
+  2.1.332); no live session has confirmed it. **[teza]** An older Claude Code ignores the field without a warning.
 - **Client tools `Artifact`, `ArtifactData`, `ArtifactComments` and `SendUserFile` passed the outbound gate after a
   secret read. Affected: 1.0.0 to 1.2.3 (the outbound check is the same since the 1.0.0 commit). Fixed in 1.3.0.** The
   hook treated only WebFetch, WebSearch and `mcp__*` tools as outbound. These four tools of the Claude desktop app have
   no `mcp__` prefix, so they passed without a kernel step, also after a secret read: an `Artifact` call could publish a
   document to an external service while the secret gate was on. Since 1.3.0 they are outbound tools as above.
+- **A gate result was not bound to the run that produced it. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0.** Before
+  1.3.0 a `PostToolUse` of the build or full test command passed or failed the gate at the current revision by the
+  event alone, and the hook saved the state only at the end of the call. So an earlier pass could allow a commit after
+  a later run had not passed: a failure was lost when a later step of the same hook call failed; a result delivered
+  late or again passed a revision its run had not tested; a failure that arrived while the session was halted was not
+  counted, and after `stopbar resume` the earlier pass stood. Since 1.3.0 a result counts only for its own run and
+  goes to `state.json` first (section 2). These cases follow from the code of 1.0.0 to 1.2.3; they were not
+  reproduced on those versions.
+- **A branch could be moved to an unchecked commit without `git commit`. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0.**
+  The agent hooks did not check `git update-ref`, a forced `git branch`, `git checkout -B`, `git switch -C`,
+  `git symbolic-ref` or `git reset` to another commit. An agent could write a commit with `git stash` and put a branch
+  on it with `git update-ref refs/heads/main 'stash@{0}'`: the branch then held a commit the commit gate never
+  checked. The git `pre-push` hook does not close this: it judges the gates of the working tree, not the commit it
+  pushes. Since 1.3.0 these commands are blocked before they run (section 2); other ways to write a ref are a known
+  limit.
+- **`$(git rev-parse --git-dir)` hid the git directory from self-protection. Affected: 1.0.0 to 1.2.3. Fixed in
+  1.3.0.** A command that reached the git directory through `$(git rev-parse --git-dir)`, `--absolute-git-dir`,
+  `--git-common-dir` or `--git-path` (for example `rm -rf "$(git rev-parse --git-dir)/stopbar"`) did not name
+  `.git`, so self-protection let it run, and it could change or delete the Stopbar state, the git hooks or the git
+  config. Since 1.3.0 such a substitution reads as `.git`.
+- **`git commit` and `git commit-tree` could read a secret file into a commit. Affected: 1.0.0 to 1.2.3. Fixed in
+  1.3.0.** `git commit -F .env` (also `--file`, `-t`, `--template`, `--pathspec-from-file`) and `git commit-tree -F
+  .env` were ordinary commits for the hook and no secret read. The content of a secret file could go into a commit
+  and, with a later push that no secret read paused, out of the machine. `git merge -F <secret>` and `git am <secret>`
+  were not affected: up to 1.2.3 they counted as a secret read. Since 1.3.0 all these forms are refused before they
+  run (section 2). Checked by running the classifier of 1.0.0, 1.2.3 and 1.3.0 on these commands.
+- **A quoted git option value with a space hid `git commit`. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0.**
+  `git -c user.name="A B" commit -m x` was an ordinary shell command for the agent hooks, so it skipped the commit
+  gate in `PreToolUse`. The git `pre-commit` hook, which `init --hooks <client>` writes by default since 1.2.0, still
+  ran for it and judged the gates of the working tree. Since 1.3.0 such an option value is one word.
+- **A human command with a backslash or a line continuation passed the hook. Affected: 1.0.0 to 1.2.3. Fixed in
+  1.3.0.** Bash removes a backslash outside quotes and a backslash before a line break, so `stopbar approve\-tests`
+  runs `stopbar approve-tests`. The human-only check read the command as written and let it run. Before 1.3.0 this
+  file listed a backslash inside a word as a known limit of the text checks; for the human commands it was a way
+  around the human approval. Since 1.3.0 the human-only check reads the command with these backslashes removed.
 - **`stopbar doctor` with `GIT_DIR` wrote into the repository under check. Affected: 1.0.0 to 1.2.2 (every release
   with the doctor dry run). Fixed in 1.2.3.** When `GIT_DIR` (or another `GIT_*` variable that points git at a
   repository, such as `GIT_WORK_TREE` or `GIT_INDEX_FILE`) pointed at the repository under check, for example when
@@ -355,5 +599,12 @@ Other limits:
 
 ## Reporting a vulnerability
 
-Send a private report to the maintainers before you publish it. Include the Stopbar version, `stopbar doctor --json`
-and `stopbar attest` output and a minimal reproduction (the probe's JSON format in `tests/regressions/` is welcome).
+Send a private report to the maintainers before you publish it. Start with the Stopbar version and the circumstances:
+the agent and its version, the operating system, and whether the command ran inside a git hook or with `GIT_DIR` or
+another `GIT_*` variable set. Then add the output of `stopbar doctor --json` and `stopbar attest` and a minimal
+reproduction (the probe's JSON format in `tests/regressions/` is welcome).
+
+With 1.0.0 to 1.2.2, do not run `stopbar doctor` when git finds the repository through environment variables
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or another `GIT_*` variable) or when you work inside a git hook: its dry
+run can then write into the repository under check (see the 1.2.3 fix under Fixed vulnerabilities). Send the report
+without the doctor output.

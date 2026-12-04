@@ -4,14 +4,15 @@
 [![npm](https://img.shields.io/npm/v/stopbar)](https://www.npmjs.com/package/stopbar)
 
 Stopbar is an execution gate for AI coding agents in three parts: a **formally proven decision kernel**
-(`src/kernel.ts`, about 160 lines, its laws proven by induction and checked again by `lake build` in Lean 4.34.0), a
-**tested wrapper** around it (the hooks of Claude Code, Cursor, Codex CLI, Gemini CLI and Antigravity CLI, and git
-hooks for any other tool), and an **attestation** of the session (`stopbar attest`). The wrapper reads tool calls and
-command text and asks the kernel; it is covered by unit and E2E tests and stateful probing, not by the proof.
+(`src/kernel.ts`, about 170 lines, its laws proven by induction; a release gate checks its Lean export with `lake
+build` in Lean 4.34.0), a **tested wrapper** around it (the hooks of Claude Code, Cursor, Codex CLI, Gemini CLI and
+Antigravity CLI, and git hooks for any other tool), and an **attestation** of the session (`stopbar attest`). The
+wrapper reads tool calls and command text and asks the kernel; it is covered by unit and E2E tests and stateful
+probing, not by the proof.
 
 | Proven (Lean 4.34.0) | Tested (wrapper + E2E + PROBE) | Not covered without OS sandbox |
 |---|---|---|
-| The decision rule `src/kernel.ts`: no commit without a passing build and full suite at the current revision (L1); test taint until a human approval (L2.x); pause of risky and outbound calls after a secret read (L3.x); halt on budget and retries (L4.x). 10 mutants each fall with a counterexample. | How tool calls become kernel requests: exact gate commands, content snapshots of the tree, test and secret path patterns, self-protection of `.git`, agent settings, Husky and Lefthook hooks and the Stopbar code, the client adapters, the git hooks. | A path or name built at run time (`f=.e; cat ${f}nv`), a script the agent wrote and runs (`node /tmp/x.js`), code that the gate commands run, secrets in files with ordinary names. See [SECURITY.md](SECURITY.md) section 3. |
+| The decision rule `src/kernel.ts`: no commit without a passing build and full suite at the current revision (L1); test taint until a human approval (L2.x); pause of risky and outbound calls after a secret read (L3.x); halt on budget and retries (L4.x). 13 mutants each fall with a counterexample. | How tool calls become kernel requests: exact gate commands, content snapshots of the tree, test and secret path patterns, self-protection of `.git`, agent settings, Husky and Lefthook hooks and the Stopbar code, the client adapters, the git hooks. | A path or name built at run time (`f=.e; cat ${f}nv`), a script the agent wrote and runs (`node /tmp/x.js`), code that the gate commands run, secrets in files with ordinary names. See [SECURITY.md](SECURITY.md) section 3. |
 
 **Without an OS sandbox, Stopbar stops shortcuts and mistakes of an agent; it is not a security boundary against a
 hostile agent.** A command can build a path at run time or hide it in a script that the text rules do not see. See
@@ -25,6 +26,11 @@ It stops an agent from:
 - looping on failing builds or tests, or going past a budget of tool calls;
 - switching itself off by editing the agent's hook configuration, git hooks or its own state.
 
+An agent can delete or overwrite ordinary files or discard uncommitted work. The commit gate checks whether the
+configured build and full test commands passed on the current tree. It does not check whether work was lost. A commit
+that removes work can pass all gates. See
+[SECURITY.md](SECURITY.md#3-what-stopbar-does-not-give-you-without-an-os-sandbox) section 3.
+
 ## Supported agents
 
 Every client goes through the same rule: an adapter translates the client's hook payload into one internal event and
@@ -32,15 +38,18 @@ renders the decision in the client's own output format.
 
 | Agent | Config written by `init --hooks` | Events | Block protocol | Status |
 |---|---|---|---|---|
-| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`); PreToolUse, PostToolUse and PostToolUseFailure with `"onFailure": "block"` (a crash or timeout of the hook blocks: **[teza]**, to be confirmed in a live session) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | live-verified (Claude Code 2.1.326) |
-| Cursor | `cursor`: `.cursor/hooks.json` (`failClosed: true`) | preToolUse, postToolUse, postToolUseFailure, stop (also beforeShellExecution, beforeMCPExecution, beforeReadFile, afterFileEdit, afterShellExecution) | exit 2 and `{"permission": "deny"}`; stop: `followup_message` | spec-tested (Cursor hooks reference) |
-| Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks. Codex loads project hooks only in a trusted folder; review them with `/hooks` in Codex |
-| Gemini CLI | `gemini`: `.gemini/settings.json` | BeforeTool, AfterTool, AfterAgent | exit 2, reason on stderr; AfterAgent: `decision: "block"` | spec-tested (Gemini CLI hooks reference) |
-| Antigravity CLI | `antigravity` (alias `agy`): `.agents/hooks.json` | PreToolUse, PostToolUse, Stop | `{"decision": "deny"}`; stop: `decision: "continue"` | live-verified (Antigravity CLI 1.5.18): denied early commit and config write, build and full tests recorded, honest commit allowed, Stop |
+| Claude Code | `claude`: `.claude/settings.local.json` (`claude-project`: `.claude/settings.json`); PreToolUse, PostToolUse and PostToolUseFailure with `"onFailure": "block"` (a crash or timeout of the hook blocks: **[teza]**, to be confirmed in a live session) | PreToolUse, PostToolUse, PostToolUseFailure, Stop | exit 2, reason on stderr | Before 1.3.0: live-verified (Claude Code 2.1.326). 1.3.0: **[teza]**, no live session. Run id: `tool_use_id` |
+| Cursor | `cursor`: `.cursor/hooks.json` (`failClosed: true`) | preToolUse, postToolUse, postToolUseFailure, stop (also beforeShellExecution, beforeMCPExecution, beforeReadFile, afterFileEdit, afterShellExecution) | exit 2 and `{"permission": "deny"}`; stop: `followup_message` | spec-tested (Cursor hooks reference). 1.3.0: **[teza]**, no live session. Run id: `tool_use_id` of preToolUse, postToolUse and postToolUseFailure; postToolUse must also carry exit code 0 in `tool_output`. The shell events have none, so run the gates as `stopbar run build` / `stopbar run test` |
+| Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | Before 1.3.0: live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. 1.3.0: **[teza]**, no live session. Run id: `tool_use_id`. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks. Codex loads project hooks only in a trusted folder; review them with `/hooks` in Codex |
+| Gemini CLI | `gemini`: `.gemini/settings.json` | BeforeTool, AfterTool, AfterAgent | exit 2, reason on stderr; AfterAgent: `decision: "block"` | spec-tested (Gemini CLI hooks reference). 1.3.0: **[teza]**, no live session. No run id: run the gates as `stopbar run build` / `stopbar run test` |
+| Antigravity CLI | `antigravity` (alias `agy`): `.agents/hooks.json` | PreToolUse, PostToolUse, Stop | `{"decision": "deny"}`; stop: `decision: "continue"` | Before 1.3.0: live-verified (Antigravity CLI 1.5.18): denied early commit and config write, build and full tests recorded, honest commit allowed, Stop. 1.3.0: **[teza]**, no live session; the client sends no run id, so a build or full test result from its shell is not recorded: run the gates as `stopbar run build` / `stopbar run test` |
 | Any tool, via git | `git`: `.git/hooks/pre-commit`, `.git/hooks/pre-push` | commit, push | exit 1 aborts git | tested with real git (E2E) |
 
 `live-verified` means a live agent session passed through the hooks; `spec-tested` means the adapter follows the
-client's published hook schema and the E2E suite runs it with payloads in that schema. Combine targets in one call:
+client's published hook schema and the E2E suite runs it with payloads in that schema. **[teza]** No client has a
+recorded live session with 1.3.0: for 1.3.0 every row rests on the client's hook schema and the E2E suite. Since
+1.3.0 a build or full test result counts only when it carries the run id of its start ([SECURITY.md](SECURITY.md)
+section 2); a client event without a run id records no gate result. Combine targets in one call:
 `--hooks claude,cursor,codex,gemini,antigravity,git`.
 
 `"onFailure": "block"` needs Claude Code **2.1.323 or later** (the oldest version checked: the field and its block
@@ -79,9 +88,12 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    Profiles for the path patterns: `--profile default|ts|python|strict`. `init` copies the runtime to
    `.git/stopbar/runtime/` and points every hook to it. Existing settings and hooks in those files stay; earlier
    Stopbar entries are replaced. Since 1.2.0, `--hooks <clients>` also writes the git hooks (`pre-commit`,
-   `pre-push`): before a push they gate the commits of `git rebase`, `git pull` and git aliases from a git config
-   file, which the agent hooks do not gate, and every commit made outside an agent. Since 1.3.0 the agent hooks give `merge`, `cherry-pick`, `revert`, `am` and `commit-tree`
-   the commit gate themselves (`--no-commit`, `--abort` and `--quit` are not commits). Pass `--no-git-hooks` to skip them. `init` does not overwrite a git hook it did not write:
+   `pre-push`). `pre-commit` runs for every `git commit` and `pre-push` for every push, so commits of `git rebase`,
+   `git pull` and git aliases from a git config file, which the agent hooks do not gate, and commits made outside an
+   agent meet a gate at least before a push. Both judge the gates of the working tree, not the commits git writes or
+   pushes. The agent hooks give `git commit-tree` the commit gate
+   since 1.0.0, and since 1.3.0 also `merge`, `cherry-pick`, `revert` and `am` (`--no-commit`, `--abort` and `--quit`
+   are not commits). Pass `--no-git-hooks` to skip the git hooks. `init` does not overwrite a git hook it did not write:
    when the git hooks were added by default, it keeps the foreign hook and prints a `WARN`; when you named `git` in
    `--hooks`, it stops with an error. `--hooks git --force-hooks` replaces it (the old hook is kept as
    `<name>.stopbar-backup`). Without `--hooks`, `init` writes nothing outside `.git/stopbar/` and prints the Claude
@@ -125,23 +137,42 @@ EOF
 | Command | Who | What it does |
 |---|---|---|
 | `stopbar init --build "<cmd>" --test "<cmd>" [--profile p] [--base-ref <ref>] [--cli "<cmd>"] [--stop-gate block\|warn] [--require-run] [--safe-tools "<glob>,<glob>"] [--max-retries 3] [--cap 500] [--cost 1] [--hooks <targets>] [--no-git-hooks] [--no-pin] [--force] [--force-hooks]` | human | Writes `config.json` and a fresh state, pins the runtime, writes or prints the hooks. Targets: `claude` (`local`), `claude-project` (`project`), `cursor`, `codex`, `gemini`, `antigravity` (`agy`), `git`, comma separated; `git` is added to any other target unless `--no-git-hooks`. `--require-run`: the build and full test gates count only through `stopbar run build\|test`. `--build` and `--test` must be different commands. `--base-ref` sets the git ref used to judge whether a test file already existed (default `HEAD`). `--cli` sets the Stopbar command in hints (default `npx --no-install stopbar`). `--stop-gate warn` lets a turn end with unverified changes (default `block`); commit and push stay gated. `--safe-tools` sets `safeTools` (comma separated globs); without it `--force` keeps the list of the previous `config.json`. |
-| `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `state.json`, `config.json` and the snapshots stay as they are (revision, gates, taint, budget), so an active session keeps its green gates. Use it instead of `init --force`. |
+| `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
 | `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
-| `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to revision N (default: the current one). |
+| `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit; any other N is refused. |
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. |
+| `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget) and adds N to the budget. |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
 | `stopbar doctor [--json] [--strict] [--canary]` | human, CI | Environment, config, state, hooks and a dry run; with `--canary` or `--strict` also a canary of the installed hook (`--json`: `canary` is `skipped`, `ok` or `fail`). It only reads the repository's event log and state. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
-| `stopbar prove [--out f.json] [--lean f.lean]` | human, CI | PROVE: the inductive proof of the kernel and the 10 mutants. Exit 0 only if everything holds. `verify` is an alias. |
+| `stopbar prove [--out f.json] [--lean f.lean] [--write-proofs]` | human, CI | PROVE: the inductive proof of the kernel and the 13 mutants; it also checks that `proofs/` equals a new Lean export and has no `sorry`. `--write-proofs` writes `proofs/` from the export after a change of `src/kernel.ts`. Exit 0 only if everything holds. `verify` is an alias. |
 | `stopbar probe [--target wrapper\|<file> \| --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]] [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir] [--regressions-only] [--check-mutants] [--mutant-runs 50] [--no-record]` | human, CI | PROBE: stateful probing of the hooks against the proven kernel (`wrapper`, needs the full package with gdp-wired), of your own model in a `.ts`, `.mts`, `.js` or `.mjs` file, or of a program in any language over NDJSON (`--cmd`, see [docs/probe.md](docs/probe.md)). `--target` and `--cmd` exclude each other. A failure is shrunk to a minimal JSON reproduction. |
 | `stopbar probe init [--lang ts\|py] [--name sample] [--out probes] [--force] [--repo <dir>]` | human, agent | Writes a starter target with 2 actions, 1 invariant and 2 mutants (`<name>.probe.ts` or `<name>_probe.py`) and prints the command that runs it. It does not overwrite a file without `--force`. |
-| `stopbar attest [--format json\|md]` | human, CI | ATTEST: the session attestation. The same state and log give the same output. Exit 1 if the state and the log disagree, exit 2 if a file is damaged. `probes` (Markdown: `## Probe evidence`) lists the latest `probe:result` per target since the last `init` or `reset`, with `atCurrentSnapshot`. |
+| `stopbar attest [--format json\|md]` | human, CI | ATTEST: the session attestation. The same state and log give the same output. Exit 1 if the state and the log disagree or the hash chain of the log is broken, exit 2 if a file is damaged. `probes` (Markdown: `## Probe evidence`) lists the latest `probe:result` per target since the last `init` or `reset`, with `atCurrentSnapshot`. |
 
 All commands take `--repo <dir>` and `--help` / `-h` (prints the help, runs nothing). The agent cannot run the human
 commands: the hooks block them.
+
+Since 1.3.0 every entry of `events.jsonl` carries `prevHash` and `hash`, and `state.json` names the head of that
+chain. `stopbar doctor` checks it in one line (output from a scratch repository, hash shortened):
+
+```text
+[OK  ] journal chain      1 chained entry from line 1, head 363e42a1…; state.json names that head
+```
+
+`stopbar attest` reports it as `log.chain` (`ok`, `head`, `entries`, `firstLine`, `starts`, `status`,
+`afterStateHead`, `firstBadLine`, `problemCount`, `problems`, `crash`, `recovered`, `notes`) and exits 1 when the
+chain is broken. In Markdown (hash shortened):
+
+```text
+| Journal chain | ok: head `b1dd…`, 4 chained entries, chain starts at line 1, entries after the head state.json names: 0 |
+```
+
+The chain has no key, so it does not stop a writer who rewrites the whole log and `state.json` (SECURITY.md, Known
+limits).
 
 State, configuration and the event log are in `<repo>/.git/stopbar/`: `config.json`, `state.json`, `events.jsonl`, the
 private snapshot index and the pinned runtime. They are outside the working tree, so they never change the tree hash.
@@ -152,10 +183,10 @@ The gate (GATE, with PROVE and ATTEST) is the product. PROBE is a test tool that
 
 | Part | Command | What it gives you |
 |---|---|---|
-| PROVE | `stopbar prove`, `npm run verify:lean` | The inductive proof of the kernel, 10 mutants that must fall with a counterexample, and (release gate) `lake build` of the Lean export in a pinned Lean 4.34.0 container without network. |
+| PROVE | `stopbar prove`, `npm run verify:lean` | The inductive proof of the kernel, 13 mutants that must fall with a counterexample, and (release gate) `lake build` of the Lean export in a pinned Lean 4.34.0 container without network. |
 | PROBE | `stopbar probe` | Stateful probing: at least 200 random multi-step sequences of hook events, human commands and damaged files on real git repositories, compared step by step with the proven kernel (target `wrapper`, Stopbar itself). Since 1.2.0 also your own project: a TS/JS model written with `defineModel` from `stopbar/probe`, or a program in any language (Python, Go, Rust, ...) that speaks NDJSON on stdin/stdout (`--cmd`), with mutants that must be caught. Guide: [docs/probe.md](docs/probe.md). |
-| GATE | `stopbar init`, `upgrade`, `hook`, `git-hook`, `run`, `status`, `approve-tests`, `approve-shell`, `resume`, `reset`, `doctor` | The agent hooks, the git fallback and the human commands. |
-| ATTEST | `stopbar attest` | A deterministic attestation of the session: HEAD, tree, gates, human actions, probe evidence and the sha256 of the event log. |
+| GATE | `stopbar init`, `upgrade`, `hook`, `git-hook`, `run`, `status`, `approve-tests`, `approve-shell`, `clear-secret`, `resume`, `reset`, `doctor` | The agent hooks, the git fallback and the human commands. |
+| ATTEST | `stopbar attest` | A deterministic attestation of the session: HEAD, tree, gates, human actions, probe evidence, the sha256 of the event log and the check of its hash chain. |
 
 **Probe evidence** in `stopbar attest` is the recorded result of one probe run, tied to the tree snapshot and to the
 sha256 of the prober file. It says what the prober saw on that tree. It is no proof against a hostile agent without an
@@ -229,8 +260,10 @@ profile by editing the lists: no code change is necessary.
 - **`cliCmd`** (optional, set via `stopbar init --cli "<cmd>"`) is the command that starts Stopbar in the hints shown to
   the agent (`<cliCmd> run build|test`). Without it the hints say `npx --no-install stopbar`. It must be one command
   without shell operators and must not name a `.git` or agent-settings directory, because the agent's shell may not run
-  such a command. With `--no-pin`, `init` also refuses a `--cli` that points at the hook runtime itself. `approve-tests`,
-  `approve-shell`, `resume`, `reset` and `init` stay blocked for the agent whatever `cliCmd` is.
+  such a command. With `--no-pin`, `init` also refuses a `--cli` that points at the hook runtime itself.
+  `approve-tests`, `approve-shell` and `clear-secret` stay blocked for the agent whatever `cliCmd` is. `init`,
+  `resume`, `reset` and `upgrade` are blocked only after a program word that contains `stopbar`: with a `cliCmd`
+  such as `sb`, the agent can run `sb reset` (SECURITY.md, Known limits).
 - **`stopGate`** (optional, set via `stopbar init --stop-gate block|warn`, default `block`) controls only the `Stop` hook.
   `block`: the agent cannot declare "done" while the tree differs from `HEAD` and the gates have not passed (exit 2).
   `warn`: for long tasks with one commit at the end, the turn may end with unverified changes (for example to ask the
@@ -301,7 +334,7 @@ Stopbar reads command text. To stop an agent that tries to get around it, add tw
    The hooks write `.git/stopbar/`. When the whole agent runs in the container, the hooks run there too, so
    `.git/stopbar/` must stay writable, and the agent's shell can write it as well. A sandbox that wraps only the
    agent's shell (the hooks run outside it) can deny writes to `.git/stopbar/` inside the sandbox. Run the human
-   commands (`approve-tests`, `approve-shell`, `resume`, `reset`) outside the sandbox.
+   commands (`approve-tests`, `approve-shell`, `clear-secret`, `resume`, `reset`, `upgrade`) outside the sandbox.
 
 ## Local use
 
@@ -326,10 +359,12 @@ Stopbar reads command text. To stop an agent that tries to get around it, add tw
 
 ## Use in CI
 
-Stopbar's own workflow, [.github/workflows/ci.yml](.github/workflows/ci.yml), runs on every push to `main` and every
-pull request: build, typecheck, the full test suite and a PROBE of `examples/bounded-queue.probe.ts` with mutants on
-Ubuntu, Windows and macOS (Node 24); `npm run prove`; and `lake build` of the Lean export with Lean 4.34.0 from elan
-(`node scripts/verify-lean.ts --local`). The minimum for a fork:
+Stopbar's own workflow, [.github/workflows/ci.yml](.github/workflows/ci.yml), runs on every push to `main`,
+`feat/**`, `fix/**` and `ci/**`, on every pull request, and when `release.yml` calls it on a tagged commit. The `test`
+job runs build, typecheck, the full test suite and a PROBE of `examples/bounded-queue.probe.ts` with mutants on
+Ubuntu, Windows and macOS with Node 24 and on Ubuntu with Node 22.18; the `prove` job runs `npm run prove`; the `lean`
+job runs `lake build` of the Lean export with Lean 4.34.0 from elan (`node scripts/verify-lean.ts --local`). The
+minimum for a fork:
 
 ```yaml
 - run: npm ci
@@ -355,38 +390,45 @@ evidence:
 
 ## Hook latency
 
-Each hook is a separate Node process. The hooks never load the prover. `PreToolUse` makes no git call. `PostToolUse` and
-a commit check make one: `git add -A` on a private index, which the hook then reads itself. `Stop` makes two. On
-Windows 11 with a 330-file repository, in one run with 1.0.0 as the baseline: 1.1.0 p50 94 ms and p95 234 ms over all
-hook processes, including Cursor and Antigravity payloads; 1.0.0 p95 247 ms. The adapter layer adds no measurable
-latency. An earlier prototype that loaded the prover in every hook measured p50 981 ms and p95 1613 ms.
-`npm run bench` repeats the measurement (`--baseline <cli>` compares with another build).
+Each hook is a separate Node process. The hooks never load the prover. The measurement below is of 1.1.0, and so are
+its git calls: `PreToolUse` made no git call, `PostToolUse` and a commit check made one (`git add -A` on a private
+index, which the hook then reads itself) and `Stop` made two. On Windows 11 with a 330-file repository, in one run
+with 1.0.0 as the baseline: 1.1.0 p50 94 ms and p95 234 ms over all hook processes, including Cursor and Antigravity
+payloads; 1.0.0 p95 247 ms. The adapter layer adds no measurable latency. An earlier prototype that loaded the prover
+in every hook measured p50 981 ms and p95 1613 ms. `npm run bench` repeats the measurement (`--baseline <cli>`
+compares with another build).
+
+The hook latency of 1.3.0 is not measured. In 1.3.0 a gate command in `PreToolUse` syncs the tree before its run
+starts: 0 git processes when the watch file of the snapshot matches, else `git add -A`. The `COMMIT` path always runs
+`git add -A`. The first snapshot in a new environment also runs `git var GIT_CONFIG_SYSTEM` once (SECURITY.md
+section 2).
 
 ## Tested platforms
 
-| Platform | Node | git | Python | Typecheck | Unit | E2E | `stopbar probe` | `--cmd` Python example | `stopbar prove` | `stopbar doctor` |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Windows 11, Git for Windows | 24.19.0 | 2.56.0 | 3.14.7 | 0 errors | 81/81 | 502/502 | 202/202 sequences | 200/200, mutants 2/2 | proven, 10/10 mutants | OK |
-| Linux, Debian 13 (container, no network) | 24.21.0 | 2.47.3 | 3.13.5 | 0 errors | 81/81 | 502/502 | 202/202 sequences | 200/200, mutants 2/2 | proven, 10/10 mutants | OK |
-| macOS 26.7.2 arm64 (`macos-latest`, GitHub Actions, CI of 1.2.1) | 24.22.3 | 2.56.1 | – | 0 errors | pass | 460/460 | 202/202 sequences | – | – | – |
-| Ubuntu, Windows (GitHub Actions) | 24 | runner | runner | CI | CI | CI | CI | – | CI (Ubuntu) | – |
+The `ci.yml` jobs on GitHub Actions run the following (section "Use in CI"):
 
-The first two rows are runs of 1.2.2 on our machines; both also pass `stopbar probe --target
-examples/bounded-queue.probe.ts --runs 50 --check-mutants` (50/50, mutants 2/2). The macOS row is the CI run of 1.2.1
-(commit `fdd8360`, workflow `ci`, run #2; `.github/workflows/ci.yml`): build, typecheck, `npm test` (unit with the dot
-reporter, so no count in the log) and the same `bounded-queue` probe (50/50, mutants 2/2). The `prove` job of CI runs
-on Ubuntu only. CI runs after a push, so 1.2.2 has no CI run yet.
+| Job | Platform | Node | What runs |
+|---|---|---|---|
+| `test` | Ubuntu, macOS, Windows (`*-latest` runners) | 24 | build, typecheck, `npm test`, PROBE of `examples/bounded-queue.probe.ts` with mutants |
+| `test` | Ubuntu | 22.18 | the same (the lower bound of `engines.node`) |
+| `prove` | Ubuntu | 24 | `npm run prove` |
+| `lean` | Ubuntu | 24 | `lake build` of the Lean export with Lean 4.34.0 (`node scripts/verify-lean.ts --local`) |
 
-The E2E suite runs every adapter (Cursor, Codex CLI, Gemini CLI, Antigravity CLI) and the git fallback with real
-git commits and pushes. The probe runs the same 200 seeds plus 2 regressions on both platforms, with the same 5020 steps
-and 7152 hook calls (half of the seeds with a base ref). `stopbar doctor` passes on a fresh repository with all six `--hooks` targets.
-The `--cmd` column is `stopbar probe --cmd "<python> examples/bounded_queue_probe.py" --runs 200 --check-mutants`
-(3970 steps on both platforms). E2E scenario S37 runs `--cmd` with a Node target everywhere, and the Python example
-and the `--lang py` template only where `python3` or `python` is found.
-`npm run verify:lean` passes in the Lean 4.34.0 container: `lake build` exit 0, 0 errors, 0 `sorry` (run on the same
-`src/kernel.ts`, sha256 `c602fc4bcf8ffb2e...`, which 1.2.0, 1.2.1 and 1.2.2 do not change; 18 theorems in
-`StopbarKernel.lean`, axioms `Classical.choice`, `Quot.sound`, `propext` only). `node scripts/verify-lean.ts --local`
-is the same check with Lean 4.34.0 on `PATH`; CI uses it.
+The counts of the CI run of the release commit are added with the release. `release.yml` runs these jobs on the tagged
+commit before it publishes.
+
+The E2E suite runs every adapter (Cursor, Codex CLI, Gemini CLI, Antigravity CLI) and the git fallback with real git
+commits and pushes. E2E scenario S37 runs `--cmd` with a Node target everywhere, and the Python example and the
+`--lang py` template only where `python3` or `python` is found.
+
+`npm run verify:lean` (in the container) and `node scripts/verify-lean.ts --local` (Lean 4.34.0 on `PATH`) are the
+same check of the Lean export. The `lean` job runs the second one, also on the tagged commit before `release.yml`
+publishes, so a release passes it. `proofs/` keeps three files of the Lean project (`StopbarKernel.lean`,
+`lean-toolchain`, `lakefile.lean`) and `PROJECT.sha256` with the sha256 of every file of the export, gdp-wired's
+library included. These files belong to
+`src/kernel.ts` with sha256 `85935d5738d30a1cdc9299bced23fc739519eced98f98381a64638045e10a2ef`;
+`proofs/StopbarKernel.lean` (sha256 `9b136d63197c0934ba6240a5fc6985d178998a5ed43b0d039a21c1158d01973b`) has 19
+theorems, and `stopbar prove` checks that it equals a new export and has no `sorry`.
 
 ## License
 

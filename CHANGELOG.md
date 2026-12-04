@@ -2,56 +2,184 @@
 
 ## [Unreleased] (1.3.0)
 
-`src/kernel.ts` and `package.json` are unchanged; every kernel law holds as in 1.2.2. No new dependency. Git
-processes in `PreToolUse` (SECURITY.md): 0 in the classification and on every path without a commit (`gitCalls ===
-0`); 1 (`git add -A` into the private index) on the ordinary `COMMIT` path, for `git commit` as for the new
-subcommands. Finding a change that no hook reported, or rebuilding the private index, can take more git calls.
+The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c...`): a human `CLEAR_SECRET` step, and
+`approve-tests` approves the current suspicious revision (the count of suspicious edits) instead of a tree revision.
+Laws L2.1, L3.1, L4.2 and L4.4 and lemma I4 changed, and L2.3 is new (SECURITY.md section 1); `stopbar prove` kills
+13 mutants (10 in 1.2.x). `proofs/` keeps three files of the Lean project of the kernel (`StopbarKernel.lean`,
+`lean-toolchain`, `lakefile.lean`) and `PROJECT.sha256` with the sha256 of every file of the export, gdp-wired's
+library included. No new dependency. Git processes in `PreToolUse` (SECURITY.md section 2): 0 in the classification
+and on every path without a commit or a gate command; for a gate command 0 when the watch file of the snapshot
+matches, else `git add -A`; 1 (`git add -A` into the private index) on the `COMMIT` path. Finding a change that no
+hook reported, rebuilding the private index, or the first snapshot in a new environment (`git var
+GIT_CONFIG_SYSTEM`) can take more git calls.
 
+### Security
+
+The hooks run the runtime pinned in `.git/stopbar/runtime`. The fixes below reach a repository whose hooks run a
+pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x").
+
+- **Security fix: a gate result counts only for its own run (affected: 1.0.0–1.2.3).** In the code of 1.0.0–1.2.3 a
+  pass from the event alone set the gate, also when it belonged to a run of an older tree (read from the code, not
+  reproduced on those versions). Since 1.3.0 `PreToolUse` saves the start
+  of each build or full test run with its revision and snapshot, after it synced the tree; the result counts only when
+  it pairs with that start by the client's run id or the `stopbar run` attempt. A result without a run id is never
+  recorded, neither as a pass nor as a failure. A result Stopbar cannot place keeps the gate unconfirmed, and an open
+  run blocks the commit. The state is written before the log and the tree sync. Details in SECURITY.md.
+- **Security fix: branch moves without a commit are blocked (affected: 1.0.0–1.2.3).** `git update-ref` (also `-d`
+  and `--stdin`), `git branch -f|--force|-C|-M`, `git checkout -B`, `git switch -C`, `git symbolic-ref` and a
+  `git reset` to another commit could point a branch at a commit that never passed the commit gate. `git reset
+  --soft HEAD~N|HEAD^`, a reset to `HEAD`, index and path resets and `-p` stay allowed.
+- **Security fix: `$(git rev-parse --git-dir)` and similar substitutions read as `.git` (affected: 1.0.0–1.2.3).**
+  `rm -rf "$(git rev-parse --git-dir)/stopbar"` passed the self-protection; it is blocked like `rm -rf .git/stopbar`.
+- **Security fix: a commit that reads a secret file is blocked (affected: 1.0.0–1.2.3).** `git commit -F|--file|-t|
+  --template|--pathspec-from-file` and `git commit-tree -F` with a secret file passed as ordinary commits. They are
+  refused before the file is read, so no secret read is recorded. `git merge -F` and `git am` with a secret file, which
+  up to 1.2.3 counted as a secret read, are commits now and refused the same way.
+- **Security fix: a quoted git option value with a space no longer hides the subcommand (affected: 1.0.0–1.2.3).**
+  `git -c user.name="A B" commit -m x` was an ordinary shell command for the agent hooks; it is a commit now (also for
+  push, config and `-c alias.`).
+- **Security fix: a human command with a backslash or a line continuation is blocked (affected: 1.0.0–1.2.3).**
+  `stopbar approve\-tests` and a command split by a backslash-newline passed the self-protection. The human-only check
+  now removes such backslashes; up to 1.2.3 this was a documented limit. Other checks keep them (SECURITY.md section 3).
 - **Security fix: `Artifact`, `ArtifactData`, `ArtifactComments` and `SendUserFile` are outbound (affected:
   1.0.0–1.2.3).** The hook treated only WebFetch, WebSearch and `mcp__*` tools as outbound. These client tools of the
   Claude desktop app have no `mcp__` prefix, so they passed without a kernel step, also after a secret read: an
   `Artifact` call could publish a document to an external service while the secret gate was on. They now take a risky
   `SHELL` step like the other outbound tools: `PAUSE` after a secret read until `stopbar approve-shell` (one call);
-  `config.safeTools` can still exempt them. Checked on Claude Code 2.1.326 (desktop app).
+  `config.safeTools` can still exempt them. Checked on Claude Code 2.1.326 (desktop app), before the 1.3.0 code.
   The list of names is fixed: a new client tool outside it and outside `mcp__` is not outbound until it is added.
-- **Claude Code hooks fail closed.** `init --hooks claude|claude-project` and `upgrade --hooks ...` write
+- **Security fix: Claude Code hooks fail closed (affected: 1.0.0–1.2.3; [teza]).** Up to 1.2.3 a Claude Code hook
+  that could not start or timed out let the tool call run (read from the hook schema; SECURITY.md, Fixed
+  vulnerabilities). `init --hooks claude|claude-project` and `upgrade --hooks ...` write
   `"onFailure": "block"` on the Stopbar PreToolUse, PostToolUse and PostToolUseFailure hooks (Claude Code command hook
   schema; needs Claude Code 2.1.323 or later, checked in 2.1.323, 2.1.325, 2.1.326 and 2.1.332; **[teza]** an older
   version drops the field without a warning, to be confirmed in a live session): **[teza]** a hook that cannot start,
   times out, exits with a code other than 0 and 2 or prints invalid JSON counts as exit 2 (read from the hook schema in
-  the binaries, to be confirmed in a live session). Claude Code ignores the field on Stop, so the Stop hook does not carry it. Other entries of the settings file stay as
-  they are. `claude-hooks.example.json` carries the field too.
-- **`stopbar doctor`**: `[WARN] hook onFailure` (a `[FAIL]` result with `--strict`) for a Stopbar hook without
-  `"onFailure": "block"`, with the fix `stopbar upgrade --hooks claude|claude-project`; `[FAIL] hooks disabled` for
-  `disableAllHooks: true` in `.claude/settings.json` or `.claude/settings.local.json`.
-- **`stopbar doctor --canary` (also run by `--strict`).** The installed hook command (the script of the Claude Code
-  PreToolUse hook; without one, the pinned runtime, else the package) runs as a separate process on a scratch repository in the temp dir (removed
-  afterwards) with an unverified change: `git commit` and the removal of `.git/hooks/pre-commit` must get `BLOCK`
-  (exit 2). Exit 0 is reported as a silent ALLOW, any other answer as a crash. A plain `stopbar doctor` skips it
-  (`[SKIP] canary  skipped, run with --canary (or --strict)`); `--json` has `canary`: `skipped`, `ok` or `fail`.
-- **`stopbar doctor` and `$CLAUDE_PROJECT_DIR`.** A hook command that names its script through `$CLAUDE_PROJECT_DIR`
-  (as in `claude-hooks.example.json`) no longer gives a false `[FAIL] hook ... script not found`.
+  the binaries, to be confirmed in a live session). Claude Code ignores the field on Stop, so the Stop hook does not
+  carry it. Other entries of the settings file stay as they are. `claude-hooks.example.json` carries the field too.
 - **Redacted secret trigger in `events.jsonl`.** A `READ_SECRET` entry carries `taintTrigger` (`pattern` from
   `config.json` or `env:*`, `target`, `tool`, `via` file/command/env, the input `field`). The target, also in the
   `secret` field read by `status` and `attest`, is redacted: a path in the repository relative to it, any other path or
   URL by its last segment (`…/id_rsa`), token shapes (`sk-…`, `ghp_…`, `AKIA…`, JWT), `=values` and long runs of letters
   and digits as `[REDACTED]`, at most 120 characters. Entries of earlier versions are read as before.
-- **`git cherry-pick`, `git merge`, `git revert`, `git am` and `git commit-tree` are commits.** They write a commit
-  outside `git commit`, so `PreToolUse` gives them the commit gate of `git commit`, also with git global options and
-  quoted words. The block names the subcommand and points to `--no-commit`. Only the command's own arguments make it
-  a non-commit: `--no-commit` / `-n` (`cherry-pick`, `revert`, also `-xn`), `--no-commit` (`merge`), `--abort`,
-  `--quit`. An unknown or abbreviated flag, a flag that is the value of the option before it, `--commit`, an expansion
-  in the arguments, `--continue` and `--skip` keep it a commit. A chain with one commit-writing part is blocked.
-- **A quoted git option value with a space no longer hides the subcommand.** `git -c user.name="A B" commit -m x` was
-  an ordinary shell command for the agent hooks; it is a commit now (also for push, config and `-c alias.`).
-- **GuardFall regression suite** (`tests/unit/guardfall.test.ts`): quote splicing, global options, one-off aliases,
+- **`git cherry-pick`, `git merge`, `git revert` and `git am` are commits** (`git commit-tree` was one already). They
+  write a commit outside `git commit`, so `PreToolUse` gives them the commit gate of `git commit`, also with git global
+  options and quoted words. The block names the subcommand and points to `--no-commit`. Only the command's own
+  arguments make it a non-commit: `--no-commit` / `-n` (`cherry-pick`, `revert`, also `-xn`), `--no-commit`
+  (`merge`), `--abort`, `--quit`. An unknown or abbreviated flag, a flag that is the value of the option before it,
+  `--commit`, an expansion in the arguments, `--continue` and `--skip` keep it a commit. A chain with one
+  commit-writing part is blocked.
+- **`find` and the git hook files.** `find` with a `-name` or `-path` pattern that reaches `pre-commit`, `pre-push`
+  or `hooks/pre-commit|pre-push`, together with `-delete`, `-exec`, `-execdir`, `-ok` or `-okdir`, is blocked
+  (`find . -name pre-commit -delete`).
+- **Hash chain over the event log.** Every `events.jsonl` entry carries `prevHash` and `hash` (SHA-256 over the hash
+  before it and the other fields), and `state.json` names the head (`journalHead`). A chain starts at the first chained
+  write and again at `init`, `reset` and `upgrade` from kernel version 2; its first entry carries `chainStart`, which
+  binds the lines before it. `stopbar doctor` prints a `journal chain` line, and `stopbar attest` reports `log.chain`
+  and exits 1 when the chain is broken; a last line cut off by an ended process is a warning. The chain has no key
+  (SECURITY.md, Known limits).
+
+### Fixed
+
+- **`stopbar doctor` scratch repositories ignore the user's git config (affected: 1.0.0–1.2.3).** The global and
+  system git config could set `core.hooksPath`, hook templates and filters, so the scratch repository of the dry run
+  ran the user's `pre-commit` and such commands. The git of the dry run and of the new canary reads no global and no
+  system config and runs no hooks.
+- **`stopbar doctor` and `$CLAUDE_PROJECT_DIR`.** A hook command that names its script through `$CLAUDE_PROJECT_DIR`
+  (as in `claude-hooks.example.json`) no longer gives a false `[FAIL] hook ... script not found`.
+
+### Changed
+
+- **`stopbar clear-secret --reason "<why>"`** lifts the secret gate (kernel `CLEAR_SECRET`). Without `--reason` it
+  refuses; the reason goes to `events.jsonl` and `attest` (`humanActions`). In the halted state it exits 1
+  (`refused: the session is halted`), the kernel state stays as it was, and the attempt is logged in `events.jsonl`.
+- **`stopbar approve-tests --rev N` names the suspicious revision**, which `stopbar status` prints (default: the
+  current one). The approval stays valid after code edits and is void after the next suspicious edit. Any other N is
+  refused (`refused: revision N is not the current suspicious revision M`), so a tree revision from 1.2.x no longer
+  works.
+- **Gate results need a run id.** Claude Code (`tool_use_id`), Codex CLI and the Cursor `preToolUse`/`postToolUse`
+  events pass one. Gemini CLI, Antigravity CLI and older Cursor shell events pass none, so their build and full test
+  gates pass only through `stopbar run`. The `stopbar doctor` dry run says so: a pass without a start is not
+  recorded.
+- **Cursor `postToolUse` needs an exit code.** A gate passes only with exit code 0 in `tool_output`; a result without
+  one is not recorded and keeps the run open, as for Codex CLI.
+- **`stopbar run` after an interrupt.** Ctrl+C (SIGINT, on Windows `STATUS_CONTROL_C_EXIT`) records no result and no
+  failure, and the CLI exits 130: the gate is as it was before the run (unconfirmed if it was unconfirmed then). It
+  exits 2 when the hook call that should set the interrupt aside fails; the gate then stays unconfirmed. A command
+  that could not start or ended by another signal records nothing either and exits 2.
+- **New fields.** `stopbar status --json`: `kernelVersion`, `unconfirmed` (gate and revision of a run without a saved
+  result), `commitAllowedNow` and `commitBlockedBy`. `stopbar attest`: `kernel.version`,
+  `repository.suspiciousRevision`, `gates.unconfirmed`, `log.kernelVersions` and `log.chain`. Every `events.jsonl`
+  entry carries `kernelVersion: 3`.
+- **`stopbar prove --write-proofs`** writes `proofs/` from a new Lean export after a change of `src/kernel.ts`.
+- **A tree snapshot without a git process.** After each `git add -A` into the private index, `snapshot.watch.json`
+  records the times and names of the working-tree directories and the stat data and content of every config, exclude
+  and `.gitignore` file git may read. When all of it is unchanged, a gate start reads the private index without a git
+  process. A nested `.git`, a submodule, a watched file over 1 MiB, more than 1000 directories or 5000 entries, a
+  state directory on another device, `GIT_DIR` and similar variables, or a change while git ran give no watch, and the
+  next snapshot runs git. The commit decision always runs `git add -A`.
+- **`stopbar doctor`**: `[WARN] hook onFailure` (a `[FAIL]` result with `--strict`) for a Stopbar hook without
+  `"onFailure": "block"`, with the fix `stopbar upgrade --hooks claude|claude-project`; `[FAIL] hooks disabled` for
+  `disableAllHooks: true` in `.claude/settings.json` or `.claude/settings.local.json`. The `state.json` line shows the
+  kernel version and the suspicious revision.
+- **`stopbar doctor --canary` (also run by `--strict`).** The installed hook command (the script of the Claude Code
+  PreToolUse hook; without one, the pinned runtime, else the package) runs as a separate process on a scratch
+  repository in the temp dir (removed afterwards) with an unverified change: `git commit` and the removal of
+  `.git/hooks/pre-commit` must get `BLOCK` (exit 2). Exit 0 is reported as a silent ALLOW, any other answer as a
+  crash. A plain `stopbar doctor` skips it (`[SKIP] canary  skipped, run with --canary (or --strict)`); `--json` has
+  `canary`: `skipped`, `ok` or `fail`.
+- **`init --no-git-hooks` and `doctor` name what the agent hooks do not gate:** `git rebase`, `git pull` and git
+  aliases from a git config file (the git hooks run for them, but judge the gates of the working tree, not those
+  commits), the same set as SECURITY.md (one constant, `UNGATED_BY_AGENT_HOOKS`); they no longer list
+  `merge`, `cherry-pick`, `am` and `commit-tree`. A unit test runs both commands and compares them with SECURITY.md.
+
+### CI and release
+
+- `release.yml` publishes only when the tagged commit is on `main`, the tag matches the `package.json` version and
+  every job of `ci.yml` (test matrix, `prove`, `lean`) is green on that commit.
+- Every action is pinned by commit SHA; Dependabot keeps the pins current. The `lean` job installs elan from the
+  v4.4.0 release archive and checks its SHA-256 before it unpacks it.
+- `ci.yml` runs on pushes to `main`, `feat/**`, `fix/**` and `ci/**` and on pull requests: Node 24 on Ubuntu, macOS
+  and Windows, and Node 22.18 on Ubuntu.
+
+### Tests
+
+- The suite is rebuilt by behaviour. 20 wrapper mutants (W01–W20) each re-create a bug found in an earlier review,
+  and the test each one names must fail on it (`tests/wrapper-mutants.ts`).
+- GuardFall regression suite (`tests/unit/guardfall.test.ts`): quote splicing, global options, one-off aliases,
   dynamic subcommands, chains and substitutions, the no-commit flags, and git commands that only name `merge` or
   `cherry-pick` as data.
-- **`init --no-git-hooks` and `doctor` name what only the git hooks gate:** `git rebase`, `git pull` and git aliases
-  from a git config file, the same set as SECURITY.md (one constant, `UNGATED_BY_AGENT_HOOKS`); they no longer list
-  `merge`, `cherry-pick`, `am` and `commit-tree`. A unit test runs both commands and compares them with SECURITY.md.
+- `tests/model/` runs every sequence of gate events up to a depth through the built product and checks it against an
+  oracle taken from the gate contract, not from the wrapper's code.
 - E2E S35: `git cherry-pick` with stale gates is blocked in `PreToolUse` and not run; the tree moves of S35 now run
   after green gates.
+
+### Upgrade from 1.2.x
+
+The hooks run the runtime that `init` or `upgrade` pinned in `.git/stopbar/runtime`. Installing the 1.3.0 package does
+not change it: the pinned 1.2.x hooks keep running with the 1.2.x rules and the 1.2.x `state.json`, and none of the
+1.3.0 changes applies to them until a human runs `stopbar upgrade`. 1.3.0 code that meets a `state.json` of 1.2.x
+(kernel version 2) fails closed: `stopbar run`, `status`, `attest`, `approve-tests`, `approve-shell`, `clear-secret`
+and `resume` of the 1.3.0 CLI, and a hook that runs the package instead of the pinned runtime (for example a
+`npx --no-install stopbar git-hook` line). `upgrade` and `reset` read it.
+
+`stopbar upgrade` re-pins the runtime, converts the state to kernel version 3 (revision, gates, secret gate and budget
+kept, suspicious revision 0) and writes the first entry of a new journal chain (`chainStart`). It refuses a version 2
+state with tainted tests and changes nothing, so the pinned runtime stays 1.2.x. Then: a human reviews the changed
+tests, runs `stopbar reset` (it writes a version 3 state but does not re-pin the runtime), runs `stopbar upgrade`
+again, and runs the build and the full test suite. After the upgrade, `stopbar doctor` shows the kernel version and
+the suspicious revision in its `state.json` line and a new `journal chain` line. Run `stopbar upgrade --hooks
+<client>` as well, so the Claude Code hooks get `"onFailure": "block"`. With Gemini CLI, Antigravity CLI or older
+Cursor shell events, run the build and full test commands through `stopbar run`.
+
+The time saved by the snapshot without a git process and the cost of the extra writes of `state.json` (a gate start,
+a kernel step saved before its log entry) are not measured in this release.
+
+Not in 1.3.0: a protection of the human operations that does not depend on the command text (planned for 1.3.1), a
+list of the changed tests in the block messages and a preview before `approve-tests`, git hooks of one linked worktree
+(without a `core.hooksPath` of its own, `init --hooks git` there writes `pre-commit` and `pre-push` into the hooks
+directory that every worktree of the repository shares; a private `core.hooksPath` counts as a custom one and gets
+them only with `--force-hooks`), and a Windows example.
 
 ## [1.2.3] (2026-11-28)
 
