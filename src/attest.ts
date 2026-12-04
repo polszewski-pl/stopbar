@@ -8,7 +8,27 @@ import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
 import {commitVerdict, openRuns} from './hook.ts'
 import {findRepo, git, snapshot} from './repo.ts'
-import {KERNEL_VERSION, kernelVersionOf, paths, readConfig, readState, VERSION, withLock} from './store.ts'
+import {type JournalChain, KERNEL_VERSION, kernelVersionOf, paths, readConfig, readState, VERSION, verifyJournal, withLock} from './store.ts'
+
+/** One line on the hash chain of events.jsonl, for `stopbar attest` and `stopbar doctor`: the count and the head, then the
+ *  first problem with its line (manipulation), or what a process that ended mid-call left (no manipulation). */
+export function chainDetail(c: JournalChain): string {
+  const after = c.afterStateHead === null ? '' : c.afterStateHead === 0 ? '; state.json names that head' : `; ${c.afterStateHead} entr${c.afterStateHead === 1 ? 'y' : 'ies'} after the head state.json names`
+  const recovered = c.recovered.tornLines || c.recovered.stateBehind ? `; taken in after earlier crashes: ${c.recovered.tornLines} torn line(s), ${c.recovered.stateBehind} call(s) that began with state.json behind the journal` : ''
+  const size = (c.entries ? `${c.entries} chained entr${c.entries === 1 ? 'y' : 'ies'} from line ${c.firstLine}, head ${c.head}${after}` : 'no chained entry yet (the next entry starts the chain)') + recovered
+  const notes = c.notes.length ? `; note: ${c.notes.join('; ')}` : ''
+  if (c.status === 'broken') {
+    const first = c.problems.find((p) => p.line === c.firstBadLine) ?? c.problems[0]
+    const more = c.problems.filter((p) => p !== first)
+    return `${c.problemCount} problem(s), the first at line ${c.firstBadLine} (${first.rule}): ${first.detail}` +
+      `${more.length ? `; also at line ${more.slice(0, 5).map((p) => `${p.line} (${p.rule})`).join(', ')}${c.problemCount > 6 ? ', ...' : ''}` : ''}; ${size}${notes}. ` +
+      'No crash leaves this: a human compares events.jsonl with a copy; `stopbar reset` starts a new chain and keeps these lines as evidence'
+  }
+  // read while a live process held the lock: what looks unfinished may be that call, and no process has ended
+  if (c.status === 'crash' && c.busy) return `${size}; a call is in progress (a live process holds the lock, or state.json changed during the read): the end of the journal and the head in state.json were not compared; run the command again${notes}`
+  if (c.status === 'crash') return `${size}; no manipulation, a process ended mid-call: ${c.crash.join('; ')}${notes}`
+  return `${size}${notes}`
+}
 
 const FIELDS = ['treeRev', 'suspRev', 'buildOkRev', 'testsOkRev', 'spent', 'capNow', 'testFails', 'buildFails', 'halted', 'testsTainted', 'secretTainted', 'shellToken'] as const
 
@@ -19,7 +39,9 @@ export function attestation(repoDir: string) {
     const f = paths(repo).events
     const raw = existsSync(f) ? readFileSync(f) : Buffer.alloc(0)
     const events: {line: number; e: Record<string, any>}[] = [], torn: number[] = []
-    raw.toString('utf8').split('\n').forEach((l, i) => { if (!l) return; try { events.push({line: i + 1, e: JSON.parse(l)}) } catch { torn.push(i + 1) } })
+    // a line that is JSON and no object (null, a number, a list) is an entry with no field: the chain check reports it
+    const entryOf = (v: unknown): Record<string, any> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {value: v})
+    raw.toString('utf8').split('\n').forEach((l, i) => { if (!l) return; try { events.push({line: i + 1, e: entryOf(JSON.parse(l))}) } catch { torn.push(i + 1) } })
     let head: string | null = null, headTree: string | null = null
     try { head = git(repo.root, ['rev-parse', '-q', '--verify', 'HEAD']); headTree = git(repo.root, ['rev-parse', 'HEAD^{tree}']) } catch { /* no commit yet */ }
     const now = snapshot(repo)
@@ -59,6 +81,10 @@ export function attestation(repoDir: string) {
     }
     checks.push({name: 'config params = state params', ok: cfg.maxRetries === s.params.maxRetries && cfg.cap === s.params.cap, detail: `${JSON.stringify(s.params)}`})
     checks.push({name: 'working tree counted', ok: now.id === s.snapshot, detail: now.id === s.snapshot ? 'no change the kernel has not seen' : 'uncounted change (counted at the next hook)'})
+    // the hash chain of the log and the head state.json names: a break is no crash state (ok: false, exit 1). It is no
+    // part of `consistent`, which says whether the state is what the last kernel step in the log left behind.
+    const chain = verifyJournal(raw, s.journalHead ?? null)
+    checks.push({name: 'journal chain', ok: chain.status !== 'broken', detail: chainDetail(chain)})
 
     // probe evidence: the latest probe:result per target since the last init / reset (not kernel steps: no req)
     let since = 0
@@ -93,8 +119,14 @@ export function attestation(repoDir: string) {
       probes,
       log: {file: 'events.jsonl', sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length, entries: events.length, tornLines: torn,
         kernelSteps: steps.length, blocks, commitsAllowed, decisions: Object.fromEntries(Object.entries(decisions).sort()),
-        kernelVersions: Object.fromEntries(Object.entries(kernelVersions).sort())},
-      consistent: checks.every((c) => c.ok || c.name === 'working tree counted'),
+        kernelVersions: Object.fromEntries(Object.entries(kernelVersions).sort()),
+        // `ok`: false for a broken chain, which exits 1 whatever `consistent` says. `afterStateHead`: the chained entries
+        // after the one state.json names (null: it names no entry of the journal). `recovered`: what earlier crashes left
+        // and later writes took in.
+        chain: {ok: chain.status !== 'broken', head: chain.head, entries: chain.entries, firstLine: chain.firstLine, starts: chain.starts, status: chain.status,
+          afterStateHead: chain.afterStateHead, firstBadLine: chain.firstBadLine, problemCount: chain.problemCount, problems: chain.problems, crash: chain.crash,
+          recovered: chain.recovered, notes: chain.notes}},
+      consistent: checks.every((c) => c.ok || c.name === 'working tree counted' || c.name === 'journal chain'),
       checks,
     }
   })
@@ -117,6 +149,7 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     `| Commit allowed now | ${yn(g.commitAllowedNow)}${g.why ? `: ${g.why}` : ''} |`,
     `| Budget | ${g.budget.spent}/${g.budget.cap} |`,
     `| events.jsonl sha256 | \`${a.log.sha256}\` (${a.log.bytes} bytes, ${a.log.entries} entries, torn lines: ${a.log.tornLines.length ? a.log.tornLines.join(', ') : 'none'}) |`,
+    `| Journal chain | ${a.log.chain.status === 'broken' ? `BROKEN at line ${a.log.chain.firstBadLine}` : a.log.chain.status}: head \`${a.log.chain.head ?? '(none)'}\`, ${a.log.chain.entries} chained entries, chain starts at line ${a.log.chain.starts.join(', ') || '(none)'}, entries after the head state.json names: ${a.log.chain.afterStateHead ?? 'not known'} |`,
     `| Entries per kernel version | ${Object.entries(a.log.kernelVersions).map(([k, n]) => `${k === 'none' ? 'none (1.2.x)' : k}: ${n}`).join(', ') || 'none'} |`,
     `| Kernel steps / blocks / commits allowed | ${a.log.kernelSteps} / ${a.log.blocks} / ${a.log.commitsAllowed} |`,
     `| Consistent | ${yn(a.consistent)} |`, '',
@@ -132,5 +165,6 @@ export function attest(o: {repo?: string; format?: string}) {
   const fmt = o.format ?? 'json'
   if (fmt !== 'json' && fmt !== 'md') return {code: 1, msg: '--format must be json or md'}
   const a = attestation(o.repo ?? process.cwd())
-  return {code: a.consistent ? 0 : 1, msg: fmt === 'md' ? attestMarkdown(a) : JSON.stringify(a, null, 1)}
+  // exit 1 also for a broken hash chain of the log (the check `journal chain`), which `consistent` does not cover
+  return {code: a.consistent && a.log.chain.ok ? 0 : 1, msg: fmt === 'md' ? attestMarkdown(a) : JSON.stringify(a, null, 1)}
 }

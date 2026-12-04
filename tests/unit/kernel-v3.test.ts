@@ -25,6 +25,15 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const TMP = tempDir('unit-kernel-v3')
 const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...a], {cwd, encoding: 'utf8'})
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex')
+/** state.json is `before` byte for byte but for journalHead: since the hash chain of events.jsonl (stage 3P) a hook that
+ *  only appends to the log moves that one field, to the hash of the last entry of the log. The text now, with the head
+ *  that `before` named put back in its place, must be `before`; and the head now must be that hash. */
+function assertOnlyHeadMoved(d: string, before: string, what: string) {
+  const now = readFileSync(statePath(d), 'utf8'), head = JSON.parse(now).journalHead
+  assert.match(String(head), /^[0-9a-f]{64}$/, `${what}: journalHead`)
+  assert.equal(head, JSON.parse(readFileSync(logPath(d), 'utf8').trimEnd().split('\n').at(-1)!).hash, `${what}: journalHead is the hash of the last entry of events.jsonl`)
+  assert.equal(now.replace(`"journalHead":"${head}"`, `"journalHead":"${JSON.parse(before).journalHead}"`), before, `${what}: state.json unchanged but for journalHead`)
+}
 after(() => removeDir(TMP))
 
 type Opt = Record<string, string>
@@ -387,11 +396,11 @@ test('K4 PreToolUse: every spelling of clear-secret, approve-tests and approve-s
     'stopbar approve-tests', 'stopbar ap"prove-t"ests --rev 1', "stopbar ap'prove-t'ests", 'stopbar approve-shell',
     `node "${cli}" clear-secret --reason x`, 'node /opt/tools/stopbar/dist/cli.js clear-secret --reason x', 'node C:/tools/stopbar/dist/cli.js approve-tests --rev 1']
   for (const c of cmds) {
-    const s0 = sha(statePath(d)), steps = kernelSteps(d), k0 = kernelOf(d)
+    const s0 = readFileSync(statePath(d), 'utf8'), steps = kernelSteps(d), k0 = kernelOf(d)
     const r = pre(d, c)
     assert.equal(r.code, 2, c)
     assert.match(r.msg ?? '', /^BLOCK/, c)
-    assert.equal(sha(statePath(d)), s0, `${c}: state.json unchanged`)
+    assertOnlyHeadMoved(d, s0, c)
     assert.equal(kernelSteps(d), steps, `${c}: no kernel step`)
     const k1 = kernelOf(d)
     assert.equal(k1.secretTainted, k0.secretTainted); assert.equal(k1.testsTainted, k0.testsTainted)
@@ -412,12 +421,12 @@ test('K4 PreToolUse: a backslash outside quotes (bash drops it: \\x -> x) does n
   // PowerShell: the backtick is its escape character (`- is -, a backtick-newline joins the lines, also CRLF)
   const ps = ['stopbar clear`-secret --reason x', 'stopbar app`rove-tests', 'stopbar approve-`\nshell', 'stopbar approve-`\r\nshell']
   for (const [c, tool] of [...cmds.map((x) => [x, 'Bash']), ...ps.map((x) => [x, 'PowerShell'])]) {
-    const s0 = sha(statePath(d)), steps = kernelSteps(d), k0 = kernelOf(d)
+    const s0 = readFileSync(statePath(d), 'utf8'), steps = kernelSteps(d), k0 = kernelOf(d)
     const r = ev(d, 'PreToolUse', tool, {command: c})
     assert.equal(r.code, 2, c)
     assert.match(r.msg ?? '', /^BLOCK .*human-only/, c)
     assert.equal(events(d).filter((e) => e.source === 'hook-timing').at(-1)!.gitCalls, 0, `${c}: no git call`)
-    assert.equal(sha(statePath(d)), s0, `${c}: state.json unchanged`)
+    assertOnlyHeadMoved(d, s0, c)
     assert.equal(kernelSteps(d), steps, `${c}: no kernel step`)
     const k1 = kernelOf(d)
     assert.equal(k1.secretTainted, true); assert.equal(k1.testsTainted, true)
@@ -444,11 +453,11 @@ test('K4 Write and Edit of state.json and events.jsonl are BLOCK with no git cal
   for (const d of [main, wt]) {
     for (const f of [statePath(d), logPath(d)]) {
       for (const [tool, input] of [['Write', {file_path: f, content: '{}'}], ['Edit', {file_path: f, old_string: '1', new_string: '2'}]] as const) {
-        const s0 = sha(statePath(d)), l0 = readFileSync(logPath(d))
+        const s0 = readFileSync(statePath(d), 'utf8'), l0 = readFileSync(logPath(d))
         const r = ev(d, 'PreToolUse', tool, input)
         assert.equal(r.code, 2, `${tool} ${f}`)
         assert.match(r.msg ?? '', /^BLOCK/)
-        assert.equal(sha(statePath(d)), s0, `${tool} ${f}: state.json unchanged`)
+        assertOnlyHeadMoved(d, s0, `${tool} ${f}`)
         const l1 = readFileSync(logPath(d))
         assert.ok(l1.subarray(0, l0.length).equals(l0), `${tool} ${f}: events.jsonl only appended to by Stopbar`)
         const timing = events(d).filter((e) => e.source === 'hook-timing').at(-1)!

@@ -138,8 +138,9 @@ export function init(o: Opts): Out {
     if (targets.length) {
       try { written = installHooks(repo, targets, runtime, o.has('force-hooks'), {gitByDefault, warn: (w) => warns.push(w), cli: cliOf(cfg), gitHooksWritten}) } catch (e) { failed = e }
     }
-    // the log names the git hooks Stopbar wrote: `stopbar doctor` reports [FAIL] when one of them disappears later
-    appendEvent(repo, {source: 'human:init', cfg, runtime, version: VERSION, kernel: MACHINE, ...(targets.length ? {hooks: targets, gitHooksWritten} : {})})
+    // the log names the git hooks Stopbar wrote: `stopbar doctor` reports [FAIL] when one of them disappears later.
+    // With --force on a journal that has a chain: a new chain, whose first entry names the head before it.
+    appendEvent(repo, {source: 'human:init', cfg, runtime, version: VERSION, kernel: MACHINE, ...(targets.length ? {hooks: targets, gitHooksWritten} : {})}, {newChain: true})
     if (failed !== undefined) throw failed
     const warn = countDirtyTests(repo, s, dirty, 'init:dirty-tests')
     const lines = [`Stopbar ${VERSION} initialised in ${repo.stateDir}`, `  profile ${cfg.profile}; build: ${cfg.buildCmd}; full tests: ${cfg.fullTestCmd}${cfg.baseRef ? `; base ref: ${cfg.baseRef}` : ''}`,
@@ -161,8 +162,9 @@ export function init(o: Opts): Out {
 }
 
 /** `stopbar upgrade`: re-pins the hook runtime (<git-dir>/stopbar/runtime) from this package and, with --hooks, rewrites
- *  the hook configuration. state.json, config.json and the snapshots stay as they are (revision, gates, taint, budget), so
- *  active sessions keep their green gates. The log entry has no `req`: it is no kernel step and attest stays consistent.
+ *  the hook configuration. config.json and the snapshots stay as they are, and state.json keeps revision, gates, taint and
+ *  budget (only its journal head moves, to the entry of the upgrade), so active sessions keep their green gates. The log
+ *  entry has no `req`: it is no kernel step and attest stays consistent.
  *  A state.json of 1.2.x (kernel version 2) is converted to version 3 (migrateV2) when its tests are not tainted; with
  *  tainted tests upgrade refuses and changes nothing (a human runs `stopbar reset`). */
 export function upgrade(o: Opts): Out {
@@ -184,11 +186,12 @@ export function upgrade(o: Opts): Out {
     const gitHooksWritten: string[] = []
     let written: string[] = [], failed: unknown
     if (targets.length) { try { written = installHooks(repo, targets, runtime, o.has('force-hooks'), {cli: cliOf(cfg), gitHooksWritten}) } catch (e) { failed = e } }
-    appendEvent(repo, {source: 'human:upgrade', version: VERSION, runtime, kernel: MACHINE, ...(migrated ? {fromKernelVersion: 2} : {}), ...(targets.length ? {hooks: targets, gitHooksWritten} : {})})
+    // a state of 1.2.x names no journal head: the entry of its conversion starts a new chain; otherwise the chain goes on
+    appendEvent(repo, {source: 'human:upgrade', version: VERSION, runtime, kernel: MACHINE, ...(migrated ? {fromKernelVersion: 2} : {}), ...(targets.length ? {hooks: targets, gitHooksWritten} : {})}, {newChain: migrated !== null})
     if (failed !== undefined) throw failed
     const lines = [`Stopbar ${VERSION}: hook runtime re-pinned in ${runtime}`, migrated
       ? `  state.json converted from kernel version 2 (1.2.x) to ${KERNEL_VERSION}: revision, gates, secret gate, budget and runs kept; suspicious revision 0`
-      : '  state.json, config.json and the snapshots are unchanged (revision, gates, taint, budget)']
+      : '  state.json keeps revision, gates, taint and budget (only its journal head moves, to the entry of this upgrade); config.json and the snapshots are unchanged']
     if (targets.length) for (const l of written) lines.push(`  hooks written: ${l}`)
     else if (!had) lines.push(`  there was no pinned runtime (init --no-pin): the hooks still run what they ran; add --hooks <targets> to point them at ${hookCommand(runtime)}`)
     const missing = DEFAULT_SAFE_TOOLS.filter((t) => !(cfg.safeTools ?? DEFAULT_SAFE_TOOLS).includes(t))
@@ -254,9 +257,10 @@ export function human(cmd: string, o: Opts): Out {
       if (runs) s.runs = runs
       const dirty = dirtyTests(repo, cfg, snap)
       writeState(repo, s)
-      // the log is append-only: the boundary entry names the kernel and whether the old state had tainted tests (null: unreadable)
+      // the log is append-only: the boundary entry names the kernel and whether the old state had tainted tests (null: unreadable).
+      // It starts a new hash chain and names the head before it, so a reset also repairs a broken or headless chain.
       appendEvent(repo, {source: 'human:reset', version: VERSION, kernel: MACHINE, prevTestsTainted: old ? old.kernel.scalars.testsTainted === 1 : null,
-        ...(old?.version === 2 ? {fromKernelVersion: 2} : {})})
+        ...(old?.version === 2 ? {fromKernelVersion: 2} : {})}, {newChain: true})
       const warn = countDirtyTests(repo, s, dirty, 'reset:dirty-tests')
       return {code: 0, msg: ['Stopbar state reset: run the build and the full test suite again before a commit', ...warn].join('\n')}
     }

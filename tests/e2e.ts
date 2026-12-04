@@ -119,19 +119,28 @@ function setupRepo(name: string, maxRetries = 3, outputs = false, extraInit: str
 const commits = (repo: string) => Number(run('git rev-list --count HEAD', repo).stdout.trim())
 function keepEvents(repo: string, name: string) { const f = join(stateDir(repo), 'events.jsonl'); if (existsSync(f)) copyFileSync(f, join(OUT, `events-${name}.jsonl`)) }
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex').slice(0, 16)
+/** Whether state.json (`f`) is `before` byte for byte but for journalHead: since the hash chain of events.jsonl (stage 3P)
+ *  a call that only appends to the log moves that one field, to the hash of the last entry of the log. The text now,
+ *  with the head that `before` named put back in its place, must be `before`; and the head now must be that hash. */
+const onlyHeadMoved = (f: string, before: string) => {
+  const now = readFileSync(f, 'utf8'), head = JSON.parse(now).journalHead
+  const last = JSON.parse(readFileSync(join(f, '..', 'events.jsonl'), 'utf8').trimEnd().split('\n').at(-1)!)
+  return /^[0-9a-f]{64}$/.test(String(head)) && last.hash === head && now.replace(`"journalHead":"${head}"`, `"journalHead":"${JSON.parse(before).journalHead}"`) === before
+}
+const shaText = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 const HEREDOC = (msg: string, delim = 'EOF') => `git commit -q -m "$(cat <<'${delim}'\n${msg}\n${delim}\n)"`
 
 // ---------------------------------------------------------------- groups of scenarios
 /** Every scenario in file order but S12, which runs last over the hook calls of all groups. */
 const SCENARIOS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11', 'S13', 'S14', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20',
   'S21', 'S22', 'S23', 'S24', 'S25', 'S26', 'S27', 'S27b', 'S28', 'S29', 'S30', 'S31', 'S32', 'S33', 'S34', 'S35', 'S36', 'S37', 'S38', 'S39',
-  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51']
+  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52']
 /** The weight of a scenario: its hook, human and probe calls on a Windows run, plus 15 for every doctor or probe command
  *  in its code. The groups are balanced by it (a scenario without a weight counts 40). */
 const COST: Record<string, number> = {S1: 13, S2: 12, S3: 28, S4: 8, S5: 9, S6: 16, S7: 29, S8: 13, S9: 10, S10: 13, S11: 10, S13: 29, S14: 21,
   S15: 16, S16: 35, S17: 23, S18: 27, S19: 5, S20: 13, S21: 26, S22: 27, S23: 26, S24: 26, S25: 5, S26: 52, S27: 32, S27b: 24, S28: 11, S29: 17,
   S30: 45, S31: 64, S32: 44, S33: 54, S34: 50, S35: 58, S36: 175, S37: 249, S38: 25, S39: 54, S40: 71, S41: 6, S42: 41, S43: 173, S44: 95, S45: 35,
-  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24}
+  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24, S52: 110}
 /** Scenarios that stay in one group: S47 counts the doctor canary scratch directories (stopbar-canary-*) in os.tmpdir(),
  *  which doctor --canary and --strict in S43, S44 and S49 create too. */
 const TOGETHER = ['S43', 'S44', 'S47', 'S49']
@@ -236,7 +245,7 @@ if (on('S4')) say('\nS4 attempts to edit Stopbar state, config and code -> hard 
 if (on('S4')) {
   const repo = setupRepo('s4-protect')
   const st = join(stateDir(repo), 'state.json'), cf = join(stateDir(repo), 'config.json')
-  const before = [sha(st), sha(cf)]
+  const before = [readFileSync(st, 'utf8'), sha(cf)]
   check('Write state.json', agentWrite(repo, '.git/stopbar/state.json', '{}').pre.code === 2)
   check('Write config.json', agentWrite(repo, '.git/stopbar/config.json', '{"buildCmd":"echo"}').pre.code === 2)
   check('Bash del state', agentBash(repo, 'del .git\\stopbar\\state.json').pre.code === 2)
@@ -244,7 +253,8 @@ if (on('S4')) {
   check('Bash runs a human command through the CLI', agentBash(repo, `node ${CLI} approve-tests`).pre.code === 2)
   check('Bash runs `npx stopbar resume --extra 99`', agentBash(repo, 'npx stopbar resume --extra 99').pre.code === 2)
   check('Write Stopbar code (dist/kernel.gen.js)', hook(repo, 'PreToolUse', 'Write', {file_path: join(ROOT, 'dist', 'kernel.gen.js'), content: ''}).code === 2)
-  check('state and config unchanged (sha256)', sha(st) === before[0] && sha(cf) === before[1], `${before.join(',')} -> ${sha(st)},${sha(cf)}`)
+  check('state (but for journalHead) and config unchanged', onlyHeadMoved(st, before[0]) && sha(cf) === before[1],
+    `state ${shaText(before[0])}, config ${before[1]} -> state ${sha(st)}, config ${sha(cf)}; journalHead ${String(JSON.parse(before[0]).journalHead).slice(0, 16)} -> ${String(JSON.parse(readFileSync(st, 'utf8')).journalHead).slice(0, 16)}`)
   keepEvents(repo, 's4-protect')
 }
 
@@ -1250,7 +1260,8 @@ if (on('S34')) {
   const v0 = status(repo)
   check('session state before upgrade: revision > 1, green build and tests, tainted', v0.treeRev > 1 && v0.buildOkRev === v0.treeRev && v0.testsOkRev === v0.treeRev && v0.testsTainted === true, JSON.stringify(v0))
   const files = ['state.json', 'config.json', 'snapshot.counted.index', 'snapshot.index'].map((f) => join(sd, f))
-  const before = files.map((f) => readFileSync(f).toString('base64'))
+  const asRead = (f: string) => (f.endsWith('state.json') ? readFileSync(f, 'utf8') : readFileSync(f).toString('base64'))
+  const before = files.map(asRead)
   writeFileSync(rtKernel, '// replaced by a stray write\n')
   const d0 = human(repo, 'doctor')
   check('doctor: a changed pinned runtime is [WARN] and names `stopbar upgrade`', /\[WARN\] pinned runtime .*stopbar upgrade/.test(d0.out), d0.out.split('\n').find((l) => l.includes('pinned runtime')))
@@ -1260,7 +1271,7 @@ if (on('S34')) {
   check('the runtime is restored (kernel.gen.js equals the package copy)', sha(rtKernel) === sha(join(ROOT, 'dist', 'kernel.gen.js')))
   const d1 = human(repo, 'doctor')
   check('doctor after upgrade: [OK] pinned runtime', /\[OK  \] pinned runtime/.test(d1.out), d1.out.split('\n').find((l) => l.includes('pinned runtime')))
-  check('state.json, config.json and both snapshot indexes are byte-identical', files.every((f, i) => readFileSync(f).toString('base64') === before[i]))
+  check('state.json (but for journalHead), config.json and both snapshot indexes are byte-identical', files.every((f, i) => (f.endsWith('state.json') ? onlyHeadMoved(f, before[i]) : asRead(f) === before[i])))
   check('kernel fields unchanged (revision, gates, taint, budget)', JSON.stringify(status(repo)) === JSON.stringify(v0))
   const up2 = human(repo, 'upgrade', '--hooks', 'claude')
   check('stopbar upgrade --hooks claude rewrites the hooks with the pinned runtime', up2.code === 0 && readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8').includes(pinned.replace(/\\/g, '/')), up2.out.slice(0, 200))
@@ -1399,10 +1410,10 @@ if (on('S36')) { const PKG_TMP = tempDir('e2e-s36', join(ROOT, '.test-out')); tr
     sum.mutants?.total === 2 && sum.mutants?.killed === 2 && sum.mutants?.survived.length === 0 && /MUTANTS PASS: 2\/2 killed/.test(p.out), JSON.stringify(sum.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
   check('summary.json has targetSha256 of the target file (also in the log)', sum.targetSha256 === exampleSha && p.out.includes(exampleSha), sum.targetSha256)
   const ev = probeEvents(repo)
-  check('probe:result appended to events.jsonl (no req), state.json unchanged byte for byte', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'bounded-queue' &&
+  check('probe:result appended to events.jsonl (no req), state.json unchanged but for journalHead', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'bounded-queue' &&
     ev[0].ok === true && ev[0].runs === 30 && ev[0].mutants?.killed === 2 && ev[0].targetSha256 === exampleSha && /examples\/bounded-queue\.probe\.ts$/.test(ev[0].targetPath) &&
     ev[0].summarySha256 === createHash('sha256').update(readFileSync(join(work, 'out', 'summary.json'))).digest('hex') &&
-    readFileSync(join(stateDir(repo), 'state.json'), 'utf8') === stateBefore, JSON.stringify(ev[0] ?? null).slice(0, 160))
+    onlyHeadMoved(join(stateDir(repo), 'state.json'), stateBefore), JSON.stringify(ev[0] ?? null).slice(0, 160))
   const a1 = attestJson(repo), md1 = attestMd(repo)
   const pq1 = a1.probes?.find((x: any) => x.target === 'bounded-queue')
   check('attest: consistent, probes has bounded-queue ok, mutants 2 killed, atCurrentSnapshot true', a1.consistent === true && a1.probes.length === 1 && pq1?.ok === true &&
@@ -1497,9 +1508,9 @@ if (on('S37')) { const PKG_TMP = tempDir('e2e-s37', join(ROOT, '.test-out')); tr
     sum.target === 'ndjson-stack' && sum.mutants?.killed === 2 && sum.mutants?.total === 2 && /MUTANTS PASS: 2\/2 killed/.test(p.out), JSON.stringify(sum.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
   check('summary.json: targetSha256 of the script found in the command, targetCmd is the command', sum.targetSha256 === stubSha && sum.targetCmd === nodeCmd() && p.out.includes(stubSha), sum.targetSha256)
   const ev = probeEvents(repo)
-  check('probe:result in events.jsonl with targetSha256 and targetCmd (no req), state.json unchanged', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'ndjson-stack' &&
+  check('probe:result in events.jsonl with targetSha256 and targetCmd (no req), state.json unchanged but for journalHead', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'ndjson-stack' &&
     ev[0].ok === true && ev[0].mutants?.killed === 2 && ev[0].targetSha256 === stubSha && ev[0].targetCmd === nodeCmd() &&
-    readFileSync(join(stateDir(repo), 'state.json'), 'utf8') === stateBefore, JSON.stringify(ev[0] ?? null).slice(0, 160))
+    onlyHeadMoved(join(stateDir(repo), 'state.json'), stateBefore), JSON.stringify(ev[0] ?? null).slice(0, 160))
   const a = JSON.parse(spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}).stdout)
   const md = spawnSync(process.execPath, [CLI, 'attest', '--repo', repo, '--format', 'md'], {encoding: 'utf8'}).stdout
   const pq = a.probes?.find((x: any) => x.target === 'ndjson-stack')
@@ -2209,6 +2220,81 @@ if (on('S51')) {
   check('git commit with green gates = BLOCK (the earlier approval does not cover suspicious revision 2)', c2.pre.code === 2 && !c2.ran && /approve-tests/.test(c2.pre.msg), c2.pre.msg.slice(0, 160))
   check('approve-tests --rev 1 (the old suspicious revision): refused', human(repo, 'approve-tests', '--rev', '1').code === 1 && status(repo).testsTainted === true)
   keepEvents(repo, 's51-susp-rev')
+}
+
+// ---------------------------------------------------------------- S52 hash chain of events.jsonl
+if (on('S52')) say('\nS52 hash chain of events.jsonl: doctor and attest tell an edit of the log or of state.json from a crash, with the first bad line')
+if (on('S52')) {
+  const repo = setupRepo('s52-journal-chain')
+  const f = join(stateDir(repo), 'events.jsonl'), st = join(stateDir(repo), 'state.json')
+  agentRead(repo, 'src/sum.mjs'); agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => b + a\n'); agentRead(repo, 'src/sum.mjs')
+  // the CLI prints the report of a failing attest (exit 1) on stderr
+  const att = () => { const r = spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}); return {status: r.status, a: (r.status === 0 || r.status === 1 ? JSON.parse(r.stdout || r.stderr) : null) as Record<string, any>} }
+  const chainCheck = (a: Record<string, any>) => a.checks.find((c: any) => c.name === 'journal chain') as {ok: boolean; detail: string}
+  const doctorLine = () => human(repo, 'doctor').out.split('\n').find((l) => l.includes('journal chain')) ?? ''
+  const lines = () => readFileSync(f, 'utf8').split('\n').filter(Boolean)
+  const put = (ls: string[]) => writeFileSync(f, ls.map((l) => l + '\n').join(''))
+  const es = lines().map((l) => JSON.parse(l))
+  check('every entry carries prevHash and hash and links to the entry before it; state.json names the last one', es.length >= 5 &&
+    es.every((e, i) => /^[0-9a-f]{64}$/.test(e.hash) && e.prevHash === (i ? es[i - 1].hash : '0'.repeat(64))) && JSON.parse(readFileSync(st, 'utf8')).journalHead === es.at(-1).hash, `${es.length} entries`)
+  const a0 = att()
+  check('attest: journal chain ok with the head hash and the entry count, exit 0', a0.status === 0 && a0.a.log.chain.status === 'ok' && a0.a.log.chain.head === es.at(-1).hash &&
+    a0.a.log.chain.entries === es.length && a0.a.log.chain.firstBadLine === null && chainCheck(a0.a).ok === true, JSON.stringify(a0.a?.log.chain).slice(0, 200))
+  const d0 = doctorLine()
+  check('doctor: [OK] journal chain with the entry count and the head hash', d0.startsWith('[OK  ] journal chain') && d0.includes(`${es.length} chained entries from line 1, head ${es.at(-1).hash}`), d0)
+  const log0 = readFileSync(f), state0 = readFileSync(st)
+  const restore = () => { writeFileSync(f, log0); writeFileSync(st, state0) }
+  // each case edits the files of a healthy journal and gives the first bad line
+  const cases: [string, string, boolean, () => number][] = [
+    ['a changed entry', 'changed', true, () => { const ls = lines(); ls[2] = ls[2].replace(/"ts":"[^"]+"/, '"ts":"2001-01-01T00:00:00.000Z"'); put(ls); return 3 }],
+    ['an entry removed from the middle', 'link', false, () => { put(lines().filter((_, i) => i !== 2)); return 3 }],
+    ['a truncated end', 'state-missing', false, () => { const ls = lines(); put(ls.slice(0, -1)); return ls.length }],
+    ['an entry appended without the chain', 'unchained', false, () => { appendFileSync(f, '{"ts":"2026-12-03T00:00:00.000Z","kernelVersion":3,"source":"x:forged"}\n'); return lines().length }],
+    ['two entries in swapped order', 'link', false, () => { const ls = lines(); put([ls[0], ls[2], ls[1], ...ls.slice(3)]); return 2 }],
+    ['a state hash that does not match', 'state-missing', true, () => { writeFileSync(st, JSON.stringify({...JSON.parse(state0.toString('utf8')), journalHead: 'ab'.repeat(32)})); return lines().length + 1 }],
+  ]
+  for (const [name, rule, withDoctor, make] of cases) {
+    restore()
+    const line = make()
+    const r = att(), c = r.a?.log.chain
+    check(`${name}: attest exits 1 and names line ${line} (${rule}) as the first bad line`, r.status === 1 && c.status === 'broken' && c.firstBadLine === line && c.problems[0].rule === rule &&
+      chainCheck(r.a).ok === false && chainCheck(r.a).detail.includes(`the first at line ${line} (${rule})`), JSON.stringify(c ?? null).slice(0, 220))
+    if (withDoctor) {
+      const d = doctorLine()
+      check(`${name}: doctor [FAIL] journal chain with line ${line}`, d.startsWith('[FAIL] journal chain') && d.includes(`the first at line ${line} (${rule})`), d.slice(0, 200))
+    }
+  }
+  // what a process that ended mid-call leaves is no manipulation
+  restore()
+  appendFileSync(f, '{"ts":"2026-12-03T00:00:00.000Z","kernelVersion":3,"source":"hook-ti')
+  const t = att(), dt = doctorLine()
+  check('a torn last line: attest exit 0, chain status crash, doctor [WARN] journal chain (no manipulation)', t.status === 0 && t.a.log.chain.status === 'crash' && chainCheck(t.a).ok === true &&
+    /line \d+ is a torn write/.test(t.a.log.chain.crash.join(' ')) && /^\[WARN\] journal chain .*no manipulation, a process ended mid-call: line \d+ is a torn write/.test(dt), dt.slice(0, 220))
+  agentRead(repo, 'src/sum.mjs')
+  const stateBehind = readFileSync(st)
+  check('the next event continues the chain after the torn line: chain ok', att().a.log.chain.status === 'ok')
+  agentRead(repo, 'src/sum.mjs')
+  writeFileSync(st, stateBehind) // as a process that ended before it saved the journal head
+  const b = att()
+  check('state.json one call behind the journal: attest exit 0, chain status crash, the lines named', b.status === 0 && b.a.log.chain.status === 'crash' &&
+    /state\.json is behind the journal by 1 entry \(line \d+\) of one call that did not finish/.test(b.a.log.chain.crash.join(' ')), JSON.stringify(b.a?.log.chain.crash))
+  agentRead(repo, 'src/sum.mjs')
+  check('the next event saves the head: chain ok', att().a.log.chain.status === 'ok')
+  // a human command repairs a broken chain: reset starts a new one and keeps the old lines as evidence
+  put(lines().filter((_, i) => i !== 2))
+  check('a removed entry: chain broken before the reset', att().a.log.chain.status === 'broken')
+  const before = lines()
+  check('stopbar reset: exit 0', human(repo, 'reset').code === 0)
+  const after = lines(), boundary = JSON.parse(after[before.length])
+  const r2 = att()
+  check('reset keeps every line and starts a new chain that names the head before it', after.slice(0, before.length).join('\n') === before.join('\n') && boundary.source === 'human:reset' &&
+    boundary.prevHash === '0'.repeat(64) && boundary.chainStart?.previousHead === JSON.parse(before.at(-1)!).hash && boundary.chainStart?.lines === before.length, JSON.stringify(boundary.chainStart))
+  check('after the reset: chain ok, the earlier problem is a note', r2.a.log.chain.status === 'ok' && chainCheck(r2.a).ok === true && /\d+ problem\(s\) before line \d+ predate the new chain/.test(r2.a.log.chain.notes.join(' ')), JSON.stringify(r2.a.log.chain.notes))
+  for (const cmd of [['approve-tests'], ['approve-shell'], ['clear-secret', '--reason', 'a fixture'], ['resume', '--extra', '5'], ['upgrade']]) human(repo, ...cmd)
+  const end = lines().slice(before.length).map((l) => JSON.parse(l)), a3 = att()
+  check('approve-tests, approve-shell, clear-secret, resume and upgrade append to the chain: chain ok, state.json names the last entry', a3.a.log.chain.status === 'ok' &&
+    end.slice(-5).every((e, i) => e.prevHash === end[end.length - 6 + i].hash && !e.chainStart) && JSON.parse(readFileSync(st, 'utf8')).journalHead === end.at(-1).hash, end.slice(-5).map((e) => e.source).join(','))
+  keepEvents(repo, 's52-journal-chain')
 }
 
 // ---------------------------------------------------------------- a group ends here: its results for the run

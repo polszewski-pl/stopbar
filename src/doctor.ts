@@ -12,7 +12,8 @@ import {runHook} from './hook.ts'
 import {CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, portableHookHint} from './integrations.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
-import {type EventEntry, paths, readConfig, readEvents, readState, VERSION, writeConfig, writeState} from './store.ts'
+import {chainDetail} from './attest.ts'
+import {type EventEntry, paths, readConfig, readEvents, readJournalChain, readState, VERSION, writeConfig, writeState} from './store.ts'
 
 type Check = {status: 'OK' | 'WARN' | 'FAIL' | 'SKIP'; name: string; detail: string}
 type Ev = EventEntry
@@ -377,6 +378,13 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
+    // the hash chain of the log and the head state.json names: FAIL for what no crash leaves, WARN for what one does.
+    // Not OK where the head was not checked: WARN when a journal has no readable state.json to check against, SKIP when
+    // a live process held the lock for the whole read (its call is in progress, no process has ended).
+    const chain = readJournalChain(repo)
+    const unchecked = !chain.stateBound && chain.lines > 0
+    add(chain.status === 'broken' ? 'FAIL' : unchecked ? 'WARN' : chain.status === 'crash' ? (chain.busy ? 'SKIP' : 'WARN') : 'OK', 'journal chain',
+      chainDetail(chain) + (unchecked ? '; state.json is not readable as kernel version 3: the head it names was not checked' : ''))
     const rt = join(repo.stateDir, 'runtime', 'dist', 'kernel.gen.js')
     if (existsSync(rt)) {
       const same = existsSync(join(PKG_ROOT, 'dist', 'kernel.gen.js')) && sha(rt) === sha(join(PKG_ROOT, 'dist', 'kernel.gen.js'))

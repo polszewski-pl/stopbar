@@ -111,10 +111,15 @@ tcase('kept: a run whose tree changed meanwhile records nothing and leaves no op
 
 tcase('state format: a v2 state.json of 1.2.x (no runs) reads; a damaged runs field fails closed', () => {
   const d = repo()
-  // the state.json as 1.2.3 writes it: {version, kernel, snapshot, params}
+  // the state.json as 1.2.3 writes it: {version, kernel, snapshot, params}; since the hash chain of events.jsonl (stage 3P)
+  // also journalHead, the hash of the last journal entry
   const v12 = JSON.parse(fs.readFileSync(join(d, '.git', 'stopbar', 'state.json'), 'utf8'))
-  assert.deepEqual(Object.keys(v12).sort(), ['kernel', 'params', 'snapshot', 'version'])
+  assert.deepEqual(Object.keys(v12).sort(), ['journalHead', 'kernel', 'params', 'snapshot', 'version'])
   assert.doesNotThrow(() => validateState(v12))
+  // a state.json written before the journal head existed has no such field, and reads as before
+  const {journalHead: _head, ...noHead} = v12
+  assert.deepEqual(Object.keys(noHead).sort(), ['kernel', 'params', 'snapshot', 'version'])
+  assert.doesNotThrow(() => validateState(noHead))
   const att = {id: 'x', rev: 1, snapshot: 'b'.repeat(40)}
   assert.doesNotThrow(() => validateState({...v12, runs: {test: att}}))
   for (const bad of [{test: {...att, rev: -1}}, {test: {...att, snapshot: 'nope'}}, {lint: att}, [att], {build: {...att, id: ''}}])
