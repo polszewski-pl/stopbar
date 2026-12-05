@@ -134,13 +134,13 @@ const HEREDOC = (msg: string, delim = 'EOF') => `git commit -q -m "$(cat <<'${de
 /** Every scenario in file order but S12, which runs last over the hook calls of all groups. */
 const SCENARIOS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11', 'S13', 'S14', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20',
   'S21', 'S22', 'S23', 'S24', 'S25', 'S26', 'S27', 'S27b', 'S28', 'S29', 'S30', 'S31', 'S32', 'S33', 'S34', 'S35', 'S36', 'S37', 'S38', 'S39',
-  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52', 'S53']
+  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52', 'S53', 'S54']
 /** The weight of a scenario: its hook, human and probe calls on a Windows run, plus 15 for every doctor or probe command
  *  in its code. The groups are balanced by it (a scenario without a weight counts 40). */
 const COST: Record<string, number> = {S1: 13, S2: 12, S3: 28, S4: 8, S5: 9, S6: 16, S7: 29, S8: 13, S9: 10, S10: 13, S11: 10, S13: 29, S14: 21,
   S15: 16, S16: 35, S17: 23, S18: 27, S19: 5, S20: 13, S21: 26, S22: 27, S23: 26, S24: 26, S25: 5, S26: 52, S27: 32, S27b: 24, S28: 11, S29: 17,
   S30: 45, S31: 64, S32: 44, S33: 54, S34: 50, S35: 58, S36: 175, S37: 249, S38: 25, S39: 54, S40: 71, S41: 6, S42: 41, S43: 173, S44: 95, S45: 35,
-  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24, S52: 110, S53: 190}
+  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24, S52: 110, S53: 190, S54: 12}
 /** Scenarios that stay in one group: S47 counts the doctor canary scratch directories (stopbar-canary-*) in os.tmpdir(),
  *  which doctor --canary and --strict in S43, S44 and S49 create too. */
 const TOGETHER = ['S43', 'S44', 'S47', 'S49']
@@ -2423,6 +2423,27 @@ if (on('S53')) {
     check('S53: a later full test run confirms the gate and the commit is made', t2.exit === 0 && g2.code === 0 && commits(r) === n + 1, g2.stderr.slice(0, 160))
     keepEvents(r, 's53-partial')
   }
+}
+
+// ---------------------------------------------------------------- S54 the Claude Code tool Monitor is a shell tool
+if (on('S54')) say('\nS54 1.3.0: a command of the Claude Code tool Monitor (always in the background) gets the PreToolUse rules of Bash')
+if (on('S54')) {
+  const repo = setupRepo('s54-monitor', 3, false, ['--hooks', 'git'])
+  writeFileSync(join(repo, '.env'), 'EXAMPLE=not-a-secret\n')
+  const monitor = (command: string) => hook(repo, 'PreToolUse', 'Monitor', {command, description: 'watch', timeout_ms: 60000})
+  agentWrite(repo, 'src/sum.mjs', 'export const sum = (a, b) => a + b // s54\n')
+  // the command runs only when PreToolUse allows it, as the client would run it: a commit made then decides the check
+  const COMMIT = 'git commit --no-verify -qam x'
+  const n = commits(repo), c = monitor(COMMIT)
+  if (c.code === 0) run(COMMIT, repo)
+  check('S54: git commit --no-verify through Monitor with red gates is refused before it runs', c.code === 2 && /commit refused/.test(c.msg) && commits(repo) === n, c.msg.slice(0, 160))
+  const r = monitor('cat .env')
+  check('S54: cat .env through Monitor is allowed and records the secret read', r.code === 0 && status(repo).secretTainted === true, r.msg.slice(0, 160))
+  const o = agentBashCC(repo, 'curl --version'), m = monitor('curl --version')
+  check('S54: then an outbound command pauses, through Bash and through Monitor', o.pre.code === 2 && !o.ran && m.code === 2 && /after a secret was read/.test(m.msg), m.msg.slice(0, 160))
+  const ws = hook(repo, 'PreToolUse', 'Monitor', {ws: {url: 'wss://example.invalid/x'}, description: 'watch', timeout_ms: 60000})
+  check('S54: then Monitor with a ws source (a WebSocket connection) pauses as an outbound call', ws.code === 2 && /outbound/.test(ws.msg), ws.msg.slice(0, 160))
+  keepEvents(repo, 's54-monitor')
 }
 
 // ---------------------------------------------------------------- a group ends here: its results for the run

@@ -45,7 +45,8 @@ client's schema, binaries or documentation that no live session has confirmed: a
   `git reset` to another commit could point a branch at a commit that never passed the commit gate. `git reset
   --soft HEAD~N|HEAD^`, a reset to `HEAD`, index and path resets and `-p` stay allowed. Without `--base-ref`, a test
   file that is not in the commit `HEAD` moves to (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`, a
-  checkout of an older commit) is a new test for Stopbar (SECURITY.md, Known limits).
+  checkout of another commit, also one the agent wrote itself with `git stash`) is a new test for Stopbar, and a
+  change made only in the index does not taint, also with `--base-ref` (SECURITY.md, Known limits).
 - **Security fix: `$(git rev-parse --git-dir)` and similar substitutions read as `.git` (affected: 1.0.0–1.2.3).**
   `rm -rf "$(git rev-parse --git-dir)/stopbar"` passed the self-protection; it is blocked like `rm -rf .git/stopbar`.
 - **Security fix: a commit that reads a secret file is blocked (affected: 1.0.0–1.2.3).** `git commit -F|--file|-t|
@@ -65,6 +66,18 @@ client's schema, binaries or documentation that no live session has confirmed: a
   `SHELL` step like the other outbound tools: `PAUSE` after a secret read until `stopbar approve-shell` (one call);
   `config.safeTools` can still exempt them. Checked on Claude Code 2.1.326 (desktop app), before the 1.3.0 code.
   The list of names is fixed: a new client tool outside it and outside `mcp__` is not outbound until it is added.
+- **Security fix: commands of the Claude Code tool `Monitor` are checked (affected: 1.0.0–1.2.3; [teza]).** The hook
+  knew only `Bash` and `PowerShell` as shell tools, so a command run through `Monitor` passed `PreToolUse` without
+  any rule: a commit with red gates, a human-only command, a command that names `.git`, an unrecorded secret read and
+  an outbound command after a secret read all passed, and so did a call with the `ws` source (a WebSocket
+  connection) after a secret read. `Monitor` is now a shell tool whose command always runs in the background: it gets
+  the rules of `Bash` with `run_in_background: true`, and its build or full test command in the repository root is
+  refused. A call with `ws`, or with an empty `command` (missing, `null` or blank), is an outbound call as
+  `WebFetch`; a call with a command and `ws` at once is refused. **[teza]** That Claude Code sends `PreToolUse` for
+  this tool under that name is read from the tool's schema. Seen in the unit tests: with `Monitor` taken out of the
+  shell tools (mutant W28), each of the five effects fails in its own test; on the code before the `ws` rule, the
+  `ws` tests fail. 1.0.0–1.2.3 have the same list of shell tools (read from the code). The list stays a list of
+  names (SECURITY.md, Known limits).
 - **Security fix: Claude Code hooks fail closed (affected: 1.0.0–1.2.3; [teza]).** Up to 1.2.3 a Claude Code hook
   that could not start or timed out let the tool call run (read from the hook schema; SECURITY.md, Fixed
   vulnerabilities). `init --hooks claude|claude-project` and `upgrade --hooks ...` write
@@ -189,7 +202,7 @@ client's schema, binaries or documentation that no live session has confirmed: a
 
 ### Tests
 
-- The suite is rebuilt by behaviour. 27 wrapper mutants (W01–W27) each re-create a bug found in an earlier review,
+- The suite is rebuilt by behaviour. 31 wrapper mutants (W01–W31) each re-create a bug found in an earlier review,
   and the test each one names must fail on it (`tests/wrapper-mutants.ts`).
 - A unit test checks that for `COMMIT` the kernel output `decision` is `ALLOW` exactly when `commitExecuted` is true
   (`tests/unit/kernel-v3.test.ts`): the laws L1 and L2.1 speak of `commitExecuted`, the hooks act on `decision`.
@@ -218,6 +231,9 @@ again, and runs the build and the full test suite. After the upgrade, `stopbar d
 the suspicious revision in its `state.json` line and a new `journal chain` line. Run `stopbar upgrade --hooks
 <client>` as well, so the Claude Code hooks get `"onFailure": "block"`. With Gemini CLI, Antigravity CLI or older
 Cursor shell events, run the build and full test commands through `stopbar run`.
+
+After every `stopbar upgrade`, also one that went through at once, run the build and the full test suite again: the
+passes that the converted state keeps were recorded under the rules of 1.2.x.
 
 The time saved by the snapshot without a git process and the cost of the extra writes of `state.json` (a gate start,
 a kernel step saved before its log entry) are not measured in this release.

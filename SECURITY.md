@@ -48,10 +48,12 @@ state on a dirty tree"). The `reset` entry of `events.jsonl` keeps only `prevTes
 Thirteen mutants of the rule (M1a–M8) each break one requirement. `stopbar prove` runs the prover on each mutant
 without the lemmas I1–I5 (`src/verify.ts`). Without the lemmas an induction can fail where a law holds, so a failed
 proof of a mutant alone tells nothing. The evidence is a fixed counterexample run per mutant (`KNOWN_RUNS` in
-`src/verify.ts`), replayed with gdp-wired `replayRefutation`: it breaks a law on the mutant and no law on the
-original. The runs break L1 (M1a), L2.1 (M6, M6b), L2.2 (M2), L3.1 (M3, M3c), L3.2 (M3b), L4.1 (M5), L4.3a (M1b,
-M4, M4b) and L4.4 (M7, M8). M1b and M4b share one run, and so do M5 and M7. No mutant checks L2.3, L3.3, L4.2 and
-L4.3b. So a mutant shows that its law can fail on a wrong rule; for these four laws nothing shows it.
+`src/verify.ts`), replayed with gdp-wired `replayRefutation`: the code checks that the run breaks some law on the
+mutant and no law on the original, not which law it breaks. For each mutant `stopbar prove` prints the law at which
+the proof without the lemmas failed (`KILLED by ...`): L1 (M1a, M1b, M6, M6b), L2.2 (M2), L3.1 (M3, M3c), L3.2
+(M3b), L4.1 (M5), L4.3a (M4, M4b) and L4.4 (M7, M8), in a run of `npm run prove` on the 1.3.0 code. M1b and M4b
+share one run, and so do M5 and M7. No mutant output names L2.1, L2.3, L3.3, L4.2 or L4.3b: for these laws nothing
+in the code shows that they can fail on a wrong rule.
 
 The laws L1 and L2.1 speak of the output `commitExecuted`; the hook allows a commit by the output `decision`. Both
 come from the same expression `commitOk` in `src/kernel.ts`, but no law ties `decision` to `commitOk`: that link rests
@@ -60,9 +62,12 @@ on the code of the kernel, not on the proof. A unit test checks it for every seq
 (`tests/unit/kernel-v3.test.ts`); a test is no proof.
 
 How the proof reaches the hooks: the build runs gdp-wired's `compileJs` on the proven machine and writes
-`dist/kernel.gen.js`. The hooks run only that file and never load the prover. `stopbar prove`, `stopbar doctor` and the
-test suite regenerate it and compare it byte for byte, check the sha256 of `src/kernel.ts`, and replay thousands of
-random steps against gdp-wired's interpreter. This link is a check, not a proof: you trust gdp-wired's code generator.
+`dist/kernel.gen.js`, with the sha256 of that output as the constant `MACHINE_SHA256`. The hooks run only that file
+and never load the prover. `stopbar prove`, `stopbar doctor` and the test suite run `compileJs` again and compare the
+sha256 of its output with `MACHINE_SHA256` (`checkGenerated` in `src/verify.ts`; the content of the file is not
+compared, Known limits), check the sha256 of `src/kernel.ts`, and replay random steps of the file against gdp-wired's
+interpreter (3000 in `prove`, 500 in `doctor`, 2000 in the unit test). This link is a check, not a proof: you
+trust gdp-wired's code generator.
 
 The Lean gate (`npm run verify:lean`) exports the full Lean project with gdp-wired's `leanProject()` and runs
 `lake build` with Lean 4.34.0 in a container without network (`docker/lean.Dockerfile`). It passes only with exit 0,
@@ -84,7 +89,11 @@ There is no proof for them.
   in the foreground, count as gate runs. With `;`, `&&`, `||`, `|`, a redirection or `$(...)`, the command is blocked
   before it runs, because operators hide its exit status. With `run_in_background: true`, the command is blocked before
   it runs, and any `PostToolUse` carrying `backgroundTaskId` is ignored (never recorded as a pass), because clients fire
-  `PostToolUse` immediately before the background process exits. For long-running gates, use `stopbar run build|test`,
+  `PostToolUse` immediately before the background process exits. Since 1.3.0 the same holds for a command of the
+  Claude Code tool `Monitor` in the repository root: `Monitor` always runs in the background and has no
+  `run_in_background` field (`isBackgroundInput` in `src/hook.ts`). Outside the root the root rule comes first, as for
+  `Bash`: the command passes as a plain command with a note and the cost of one call, and it opens no gate run.
+  For long-running gates, use `stopbar run build|test`,
   which records the real exit status only when the process completes and discards the result if the working tree changed
   while it was running. Other test runners count as partial runs: they can fail a session, but they never pass the gate.
   A partial run needs no run id. It fails the session on a failure event (`PostToolUseFailure`, also the one that an
@@ -138,14 +147,17 @@ There is no proof for them.
   so there the build and full test gates count only through `stopbar run build|test`. A result whose signals
   disagree (exit code 0 with an interrupt or an error flag, `PostToolUseFailure` with exit code 0, an interrupt
   without an exit code) is unknown: it closes the run and leaves the gate unconfirmed. Only the newest start of a
-  gate decides; the result of an older or closed run is not recorded. Until a started run reports, an earlier pass of
+  gate decides; the result of an older or closed run is not recorded. A start delivered again with the id of the open
+  run is a new start of that run (Known limits). Until a started run reports, an earlier pass of
   that gate allows no commit, and a result that arrives while the session is halted or at its budget leaves the gate
   unconfirmed. The result goes to `state.json` before the tree sync and the log entry, so an error later in the same
   hook call cannot bring back an earlier pass. An unconfirmed gate is confirmed again only by a run with its own id or
   by `stopbar run`.
 - **Tree changes from content.** A private git index in `.git/stopbar/` gives a content snapshot after every edit and
-  every shell call: edits, deletions and new files that are not ignored. Without `config.baseRef`, a change to a test
-  file that exists in `HEAD`, or to any test-config file, is suspicious. With `config.baseRef`, the wrapper compares the
+  every shell call: edits, deletions and new files that are not ignored. The exception is `Monitor`: with the hooks
+  that `init` writes, the client sends no post event for it, so its tree change is counted at the next tree sync
+  (see "Since 1.3.0, `Monitor` is a shell tool"). Without `config.baseRef`, a change to a test file that exists in
+  `HEAD`, or to any test-config file, is suspicious. With `config.baseRef`, the wrapper compares the
   blob id of each changed test and test-config file with `baseRef` (one `git ls-tree`, only when such a file changed):
   a test of `baseRef` with other content or deleted, and a test-config file whose content differs from `baseRef` (also
   a new one), are suspicious; a file equal to `baseRef` is not. The file mode is ignored. A configured non-`HEAD`
@@ -181,13 +193,14 @@ There is no proof for them.
   commits. `git rebase` stays an ordinary shell command.
 - **Tree moves (`checkout`, `rebase`, a `--no-commit` cherry-pick or merge).** They change the working tree, so the
   next hook counts a new revision and the build and full test gates must pass again. With `--base-ref`, the blob-id
-  comparison finds every change of an existing test of `baseRef` and of test config against `baseRef`, whichever command
-  made it; tests taken over unchanged from `baseRef` do not taint. Without `--base-ref`, an existing test is a test
-  file in `HEAD`: every change of such a file taints, but a test that is not in the commit `HEAD` moves to
-  (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`) counts as new (Known limits). `git commit`,
-  `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates and no unapproved taint.
-  A commit that `rebase` writes itself does not pass through the commit gate (see "Other commit paths" below); a
-  later `git push` does.
+  comparison finds every change in the working tree of an existing test of `baseRef` and of test config against
+  `baseRef`, whichever command made it; tests taken over unchanged from `baseRef` do not taint. A change made only in
+  the index is not seen (Known limits). Without `--base-ref`, an existing test is a test file in `HEAD`: every change
+  of such a file taints, but a test that is not in the commit `HEAD` moves to (`git reset --soft HEAD~N`,
+  `git switch -c <branch> HEAD~N`, also a commit that the agent wrote itself) counts as new (Known limits).
+  `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates and no
+  unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see "Other commit
+  paths" below); a later `git push` does.
 - **Commits.** `git commit` and `git push` must be one command without operators, also with git global options before
   the subcommand (since 1.3.0 an option value with quoted spaces, `git -c user.name="A B" commit`, is one word; before,
   it hid the subcommand). The one allowed form of command substitution is the quoted heredoc that Claude Code writes:
@@ -261,7 +274,31 @@ There is no proof for them.
   Code 2.1.326 (desktop app), before the 1.3.0 code: the client sends `PreToolUse` for the
   four client tools under these exact names, without an `mcp__` prefix, and exit 2 blocks each of them. The gate
   knows a fixed list of names: a new client tool outside that list and outside `mcp__` is not treated as outbound
-  until it is added to the list.
+  until it is added to the list. The shell tools are a fixed list too (Known limits).
+- **Since 1.3.0, `Monitor` is a shell tool.** The shell text rules read the `command` of the tools `Bash`,
+  `PowerShell` and `Monitor` (`SHELL_TOOLS` in `src/hook.ts`). The Claude Code tool `Monitor` runs a command in bash
+  syntax in the background, so in `PreToolUse` it gets the rules of `Bash` with `run_in_background: true`:
+  self-protection, the commit gate, the record of a secret read, the pause after a secret read, the budget and the
+  halt. Its build or full test command in the repository root is refused before it runs; outside the root it passes
+  as a plain command with a note (see "Gates by exact command"). `Monitor` has a second source, `ws` (a WebSocket
+  connection). The hook reads `command` as the text `String(command ?? '')`, as it reads the command of `Bash`. A
+  blank text (no field, `null`, an empty or blank string, an empty array) is an empty command. A call with `ws`, and
+  a call with an empty command, is an outbound call as `WebFetch`: one risky `SHELL` step, so it pauses after a
+  secret read until a human runs `stopbar approve-shell` (one call), and it pays the cost of a call
+  (`monitorOutbound` in `src/hook.ts`). A `command` with any other text, also an array or a number, gets the shell
+  rules. A call with a command and `ws` at once (the schema does not allow it) is refused before any kernel step,
+  with its own message and a `BLOCK` entry in the event log: it costs nothing, uses no `approve-shell` token and
+  records no secret read. The rules before it (self-protection, the halt) come first. **[teza]** That Claude Code
+  sends `PreToolUse` for this tool under the name `Monitor` is read from the tool's schema; no live session has
+  shown it. `stopbar init`
+  registers `PostToolUse` and `PostToolUseFailure` only for a list of tool names without `Monitor`
+  (`CLAUDE_POST_MATCHER` in `src/integrations.ts`), so with the hooks that `init` writes the client sends no post
+  event of `Monitor`. A tree change that a `Monitor` command makes is then counted at the next tree sync: the post
+  event of an edit or a shell tool, the start of a counted gate run (the build or full test command in the
+  foreground, in the repository root, without `config.requireRun`), a `git commit` that reaches the commit gate, the
+  end of a turn (Stop) or `stopbar run`. The `PreToolUse` event of any other call does not sync the tree. A post event
+  of `Monitor` that reaches the hook (for example with a matcher written by hand) passes no gate. A failure event
+  with the run id of an open run is handled as the failure event of `Bash` in the background.
 - **Halted sessions.** While halted, every tool is paused except the tools in `config.safeTools` (default:
   `mcp__ccd_turn__*` and `mcp__ccd_session_mgmt__*`, the local task-list, turn and session-message tools of Claude
   Desktop), so the agent can still ask a human for `stopbar resume`. These tools never take a kernel step, so they
@@ -319,15 +356,22 @@ that tries to defeat it:
 2. **Gate commands run arbitrary code.** `buildCmd` and `fullTestCmd` run the repository's code. A new test file is
    trusted. It can read secrets, use the network or weaken other checks at run time.
 3. **Secrets by file name only.** Secrets in files with ordinary names, or found with Grep in ordinary files, are not
-   seen. A command that prints the whole environment counts as a secret read since 1.2.1; one variable in a command
-   (`echo $TOKEN`) or a dump through another program (`export -p`, `node -e "console.log(process.env)"`) is not seen. The exfiltration gate works on command text only. In a shell command, a bare token
-   that matches only an extension pattern such as `*.key` counts only if that file exists (a field access like
-   `claim.key` is not a file); a command that names a `.key` file which does not exist yet is therefore not a read.
+   seen. The hook checks the names in the arguments of Read, Grep, Glob and LS (`file_path`, `path`, `glob`,
+   `pattern`, `file_paths`) and in shell commands only. A Grep or Glob over a directory is no secret read, also when it
+   reaches a secret file there. A tool outside these lists that reads a file (`NotebookRead`, an MCP tool such as a
+   `read_file`) records no secret read; an MCP tool is still outbound. Seen in a probe of the 1.3.0 code (the hook's
+   decision only). A command that prints the whole environment counts as a secret read since 1.2.1; one variable in
+   a command (`echo $TOKEN`) or a dump through another program (`export -p`, `node -e "console.log(process.env)"`)
+   is not seen. The exfiltration gate works on command text only. In a shell command, a bare token that matches only
+   an extension pattern such as `*.key` counts only if that file exists (a field access like `claim.key` is not a
+   file); a command that names a `.key` file which does not exist yet is therefore not a read.
    Tools listed in `config.safeTools` (default: Claude Desktop's `mcp__ccd_turn__*` UI tools and its
    `mcp__ccd_session_mgmt__*` tools for messages between local sessions) are not treated as outbound; a human who adds
-   a glob there vouches that those tools send nothing out. A message to another local session can carry text the agent
-   has read; that session runs under its own hooks. A `config.json` from 1.0.0–1.1.1 keeps its old list until a human
-   adds `mcp__ccd_session_mgmt__*` or runs `stopbar init --force ...`.
+   a glob there vouches that those tools send nothing out. The read, edit and shell tools never pass through this list:
+   `Monitor` in `safeTools`, also with `ws`, keeps its rules (`src/hook.ts`, the `safeTools` check in `pre`). A message
+   to another local session can carry text the agent has read; that session runs under its own hooks. A `config.json`
+   from 1.0.0–1.1.1 keeps its old list until a human adds `mcp__ccd_session_mgmt__*` or runs
+   `stopbar init --force ...`.
 4. **Weak new tests and mutable `baseRef`.** A new test file is not suspicious. A mock of the system under test or an
    empty assertion in a new file passes. Hard-coded answers in production code are an ordinary code edit. When
    `config.baseRef` is a mutable local branch name (such as `main`) rather than a commit SHA, an agent with shell access
@@ -476,8 +520,10 @@ The next five come from the kernel, the hook and the CLI:
   read", a held shell approval, the halt, the failure counters and the budget spent, without `clear-secret` and its
   reason. The `reset` entry of `events.jsonl` keeps only `prevTestsTainted` of the old state, and the `init` entry
   keeps no field of it, so `attest` does not show that a secret read was cleared this way.
-- An MCP tool that runs commands is one outbound kernel step. The shell text rules (self-protection, secrets, commits,
-  gates) do not read its arguments (`src/hook.ts`).
+- The shell text rules (self-protection, secrets, commits, gates) read only the commands of the shell tools in a fixed
+  list of names: `Bash`, `PowerShell` and, since 1.3.0, `Monitor` (`SHELL_TOOLS` in `src/hook.ts`). An MCP tool that
+  runs commands is one outbound kernel step, and these rules do not read its arguments. A new client tool that runs
+  commands under another name is not checked until it is added to the list.
 - The agent can run `stopbar hook` itself and feed it a made-up event. Only a command that names `.git` (for example
   the pinned runtime) or the Stopbar code is blocked. An OS sandbox closes this (section 3; `src/cli.ts`).
 
@@ -512,6 +558,11 @@ Gate results and adapters (since 1.3.0):
 - The history of closed runs keeps 16 run ids for both gates. A result whose id has left it is not recorded (the
   gate stays unconfirmed, 1 call). A start delivered again with such an id opens a new run, and its result delivered
   again is then recorded.
+- A start delivered again with the id of a run that is still open replaces that run with a new one at the current
+  revision (`startRun` in `src/hook.ts`). So after a tree change the start delivered again lets the result of that id
+  pass the gate at the new revision; without the second start the result is not recorded (the tree changed during
+  the run). This needs a client that delivers the same start twice, or a made-up event (**[teza]**: no known client
+  delivers a start twice). Seen in a probe of the 1.3.0 code.
 - A result of one gate's command that carries the run id of the other gate's open run is not recorded: the
   command's gate stays unconfirmed and the other gate waits for its own result. Nothing passes; a clean run of each
   gate confirms them again.
@@ -519,7 +570,9 @@ Gate results and adapters (since 1.3.0):
   Antigravity CLI and the older Cursor shell events send none: there, run the gates with `stopbar run build|test`.
   A failed partial test run needs no run id and counts toward `testFails` (section 2); one that the kernel does not
   count (halted, or at the budget) leaves the test gate unconfirmed.
-- With `requireRun`, a gate command from the agent's own shell costs nothing.
+- With `requireRun`, a gate command from the agent's own shell costs nothing in the repository root; outside the root
+  it costs 1, as a plain command (`src/hook.ts`, the gate command outside the root in `pre`). Seen in a probe of the
+  1.3.0 code.
 - No client has a recorded live session with 1.3.0. The run ids of Claude Code, Codex CLI and Cursor follow the
   payloads in their hook schemas (README, Supported agents).
 
@@ -607,13 +660,22 @@ Other limits:
   written with Write, `git switch main` (tree events `new test D`, `new test A`, `new test M`), then build, test and
   `git commit`. When the commit that `HEAD` moves to also has another existing test with other content, or other
   test config, the move itself taints (`existing test M`, `config D`). Seen by running 1.2.3 and 1.3.0 (the `switch`
-  example: a probe of the 1.3.0 code); no test in the repository pins it. With `--base-ref` and a commit SHA the
-  `switch` example taints at the first `git switch` (`existing test D`) and the commit is refused. Use `--base-ref`
-  with a commit SHA or a ref that the agent does not move.
+  example: a probe of the 1.3.0 code); no test in the repository pins it. The agent can also write such a commit
+  itself: `git rm` of a test and `git stash` in one call leave the tree as it was and give a commit without the test,
+  so the limit holds for every test, whatever the history of the repository (seen in a probe of the 1.3.0 code: a
+  checkout of that commit, the test back from the branch, weakened and committed without a taint). With `--base-ref`
+  and a commit SHA the `switch` example taints at the first `git switch`, and the checkout of the stash commit at the
+  checkout (`existing test D`); the commit is refused. Use `--base-ref` with a commit SHA or a ref that the agent
+  does not move. It does not cover a change made only in the index (next entry).
 - The gates judge the working tree: the snapshot is `git add -A` into a private index. `git commit` writes the user's
   index. Content staged with `git add` and then put back in the working tree without `git add` leaves the gates green,
   and the commit holds the staged content (seen by running 1.2.3 and 1.3.0; no test in the repository pins it). A
-  commit of only part of the changes also holds a tree that the gates did not check.
+  commit of only part of the changes also holds a tree that the gates did not check. A change of an existing test or
+  of test config made only in the index (`git apply --cached`, `git rm --cached`, `git update-index`) does not taint
+  and goes into the commit, also with `--base-ref`. The tests at the gate run on the files of the working tree, so the
+  gate judges the test as it is there, and the commit holds another one, or none. Seen in a probe of the 1.3.0 code
+  with `git apply --cached` and `git rm --cached`, without and with `--base-ref <sha>`; the same change in the working
+  tree taints and the commit is refused.
 - Cursor: a pass trusts that the client builds `tool_output` and that the command cannot write its fields
   (**[teza]**, read from the Cursor hooks reference, no live session).
 - Codex CLI and Antigravity CLI: Stopbar refuses a call with JSON on stdout and exit 0 (`render` in
@@ -655,6 +717,10 @@ Other limits:
   under two names (`npm test` and `npm run test`) are not detected.
 - `stopbar doctor` checks the kernel link only where `gdp-wired` resolves from the running copy; a pinned runtime
   reports `[WARN] kernel link`.
+- The kernel link compares the sha256 of a new `compileJs` output with the constant `MACHINE_SHA256` in
+  `dist/kernel.gen.js`, not with the content of that file (`checkGenerated` in `src/verify.ts`). A step function
+  changed in `dist/kernel.gen.js` with that constant left as it is passes the sha256 check; only the random replay
+  against the interpreter can find it, when the change shows in the replayed steps.
 - `--cmd`: the command runs through the system shell (`cmd.exe` on Windows, `/bin/sh` elsewhere). A shell can hold
   stdout open after the program closed it; then only `--cmd-timeout` (default 300000 ms) ends the wait. Answers are
   checked for their shape, not for meaning; mutants (`--check-mutants`) are the check that the model can fail.
@@ -730,6 +796,17 @@ the runtime but does not rewrite the hook settings of a client; the entry on Cla
   commit. Since 1.3.0 such a failure leaves the test gate unconfirmed (section 2). Seen by running 1.2.3: build and
   full tests passed, a partial run started, another call reached the budget, the partial run failed, and after
   `resume` the commit was allowed; the code of 1.0.0 to 1.2.2 has the same path.
+- **Commands of the Claude Code tool `Monitor` passed without a check. Affected: 1.0.0 to 1.2.3. Fixed in 1.3.0
+  (**[teza]**, see below).** The hook knew only `Bash` and `PowerShell` as shell tools, so a command run through
+  `Monitor` got no rule in `PreToolUse`: a commit with red gates, a human-only command, a command that names `.git`,
+  an unrecorded secret read and an outbound command after a secret read all passed. A call with the `ws` source (a
+  WebSocket connection) passed after a secret read too. Since 1.3.0 `Monitor` is a shell tool whose command always
+  runs in the background, and a call with `ws` or with an empty command is an outbound call as `WebFetch`; a call
+  with a command and `ws` at once is refused (section 2).
+  **[teza]** That Claude Code sends `PreToolUse` for this tool under that name is read from the tool's schema, not
+  from a live session. Seen in the unit tests (`tests/unit/monitor-tool.test.ts`): on the 1.3.0 code with `Monitor`
+  taken out of the shell tools (mutant W28), each of the five effects above fails in its own test; on the code before
+  the `ws` rule, the `ws` tests fail. 1.0.0 to 1.2.3 have the same list of shell tools (read from their code).
 - **A gate passed on an exit code in the text of its result. Affected: 1.1.0 to 1.2.3 (Codex CLI; Cursor and Gemini
   CLI with lesser effects). Fixed in 1.3.0.** The adapters searched the tool result for an exit code: a phrase such
   as `exit code 0`, `exited with code 0` or `exit status 0` anywhere in a text (the first match won), a text that as a

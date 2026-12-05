@@ -46,7 +46,8 @@ function metaOf(x: unknown): Meta {
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
+// since 1.3.0 Monitor (Claude Code): a shell command in bash syntax, always in the background (isBackgroundInput)
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor'])
 // client tools without the mcp__ prefix that send data out (Claude desktop app)
 const CLIENT_OUTBOUND = new Set(['Artifact', 'ArtifactData', 'ArtifactComments', 'SendUserFile'])
 const OUTBOUND = (t: string) => t === 'WebFetch' || t === 'WebSearch' || t.startsWith('mcp__') || CLIENT_OUTBOUND.has(t)
@@ -346,9 +347,19 @@ export function commitInputRefusal(k: {via?: K.CommitMaker; input?: K.CommitInpu
   }
 }
 
-function isBackgroundInput(ti: Record<string, unknown>): boolean {
-  return ti.run_in_background === true || ti.run_in_background === 'true' || ti.background === true
+/** A shell call whose command runs in the background. Since 1.3.0 every Monitor call: the tool has no run_in_background
+ *  field, and the client returns its result as soon as the command starts. */
+function isBackgroundInput(tool: string, ti: Record<string, unknown>): boolean {
+  return tool === 'Monitor' || ti.run_in_background === true || ti.run_in_background === 'true' || ti.background === true
 }
+/** A Monitor call with a command: tool_input.command read as the shell rules read it (String(command ?? '')) is not blank. */
+const monitorCommand = (ti: Record<string, unknown>) => String(ti.command ?? '').trim() !== ''
+/** A Monitor call that is outbound (since 1.3.0): the ws source (a WebSocket connection), or no command at all. */
+function monitorOutbound(ti: Record<string, unknown>): boolean {
+  return ti.ws !== undefined || !monitorCommand(ti)
+}
+/** The words of a refusal that say how the command was put in the background. */
+const bgHow = (tool: string) => (tool === 'Monitor' ? 'Monitor runs every command in the background' : 'run_in_background')
 function isBackgroundResponse(tr: unknown): boolean {
   const r = obj(tr)
   return (typeof r.backgroundTaskId === 'string' && r.backgroundTaskId.length > 0) ||
@@ -387,7 +398,7 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     // run's own late result to confirm a newer run). It is counted as one more id-less report that may arrive, so the
     // waiting run and the next id-less start are not matched by id-less results.
     // (a background gate command is left out: its post event is matched to no run, see refusedBg in post)
-    if (SHELL_TOOLS.has(tool) && toolUseId(input) === undefined && !isBackgroundInput(ti)) {
+    if (SHELL_TOOLS.has(tool) && toolUseId(input) === undefined && !isBackgroundInput(tool, ti)) {
       const kind = K.classifyBash(String(ti.command ?? ''), cfg, shell).kind
       const gate: Gate | null = kind === 'build' ? 'build' : kind === 'fulltest' ? 'test' : null
       const runs = ctx.s.runs, waiting = gate ? runs?.anon?.[gate] ?? 0 : 0
@@ -415,6 +426,19 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     return {code: 0}
   }
   if (EDIT_TOOLS.has(tool)) return {code: 0} // cost and tree change are counted in PostToolUse
+  if (tool === 'Monitor' && monitorOutbound(ti)) {
+    // since 1.3.0: Monitor with the ws source opens a WebSocket connection, an outbound call as WebFetch. A call without
+    // a ws source and with an empty command (none, null or blank) is taken the same way. A call with a command and a ws
+    // source at once (the client does not send it) is refused before any kernel step: no cost, no use of an
+    // approve-shell token
+    if (monitorCommand(ti)) {
+      appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: 'Monitor with a command and a ws source at once'})
+      return block('Monitor with a command and a ws source at once is not supported: send one of them.')
+    }
+    const {after} = step(ctx, {op: 'SHELL', risky: true, cost}, `pre:${tool}:ws`)
+    if (after.decision === 'PAUSE') return {code: 2, msg: `PAUSE (stopbar): ${tool} with a ws source or with an empty command is outbound and a secret was read (or the budget is spent); a human runs \`stopbar approve-shell\` or \`stopbar resume\``}
+    return {code: 0}
+  }
   if (SHELL_TOOLS.has(tool)) {
     const cmd = String(ti.command ?? '')
     const base = typeof input.cwd === 'string' && input.cwd ? input.cwd : repo.root
@@ -441,11 +465,11 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       return {code: 0, msg: outsideNote(cfg, gate, cmd)}
     }
     if (k.kind === 'build' || k.kind === 'fulltest') {
-      if (isBackgroundInput(ti)) {
+      if (isBackgroundInput(tool, ti)) {
         const which = k.kind === 'build' ? 'build' : 'test'
         const gate = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
         appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `background gate command (${k.kind})`})
-        return block(`do not run \`${gate}\` in the background (run_in_background): the hook fires before the process finishes, so its exit status is unknown. Run \`${gate}\` in the foreground, or start \`${runHint(cfg, which)}\` in the background so Stopbar records the real exit status only when it finishes.`)
+        return block(`do not run \`${gate}\` in the background (${bgHow(tool)}): the hook fires before the process finishes, so its exit status is unknown. Run \`${gate}\` in the foreground, or start \`${runHint(cfg, which)}\` in the background so Stopbar records the real exit status only when it finishes.`)
       }
       // a counted run starts: saved as open before the command runs (a failed write refuses it); the result is recorded
       // in PostToolUse. With config.requireRun the agent's own run is not counted, so it opens nothing.
@@ -545,7 +569,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const logs: Record<string, unknown>[] = [{source: `payload:${String(input.hook_event_name)}`, tool, ...(meta.adapter ? {adapter: meta.adapter, rawKeys: meta.rawKeys} : {inputKeys: Object.keys(input)}),
       toolResponseKeys: tr && typeof tr === 'object' ? Object.keys(tr) : typeof tr}]
     const log = (e: Record<string, unknown>) => { logs.push(e) }
-    const bg = isBackgroundInput(ti) || isBackgroundResponse(tr)
+    const bg = isBackgroundInput(tool, ti) || isBackgroundResponse(tr)
     const staleRun = typeof meta.expectedSnapshot === 'string' &&
       (meta.expectedSnapshot !== ctx.s.snapshot || (typeof meta.expectedRev === 'number' && meta.expectedRev !== decode(ctx.s.kernel).treeRev))
     const code = exitCodeOf(tr)
@@ -563,7 +587,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const gate: Gate | null = k.kind === 'build' ? 'build' : k.kind === 'fulltest' ? 'test' : null
     // PreToolUse refuses every gate command with run_in_background, so an id-less post event of one reports a call that
     // never ran as a counted run: it is matched to no run and leaves the id-less starts and their history as they are
-    const refusedBg = !!gate && isBackgroundInput(ti) && meta.attempt === undefined && toolUseId(input) === undefined
+    const refusedBg = !!gate && isBackgroundInput(tool, ti) && meta.attempt === undefined && toolUseId(input) === undefined
     // since 1.3.0: a build or full test command that ran outside the repository root reports no gate run: matched to no
     // run, neither a pass nor a failure, and no partial test run either
     const outside = !!gate && !isRepoRoot(repo.root, shellDirOf(input))
@@ -592,7 +616,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     } else if (refusedBg && gate) {
       log({source: 'post:refused-background-gate', tool, kind: k.kind})
       ctx.facts.skipped = 'a gate command with run_in_background is refused in PreToolUse'
-      msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with run_in_background is refused before it runs, so this result reports no counted run and was not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.`)
+      msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with ${tool === 'Monitor' ? 'Monitor' : 'run_in_background'} is refused before it runs, so this result reports no counted run and was not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.`)
     } else if (cfg.requireRun === true && meta.adapter !== 'run' && (k.kind === 'build' || k.kind === 'fulltest')) {
       // config.requireRun: a gate counts only through `stopbar run build|test`, never from the agent's own shell
       const which = k.kind === 'build' ? 'build' : 'test'

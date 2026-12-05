@@ -135,6 +135,8 @@ Limits of the alphabet (r1d, item D):
 - While halted only `RES ok|fail cur` is a result in the alphabet (cut 2). `replay.ts` takes any trace, but the ghost
   has no rule for an id-less result, a result of no run or `REDELIVER` while halted (r1j, item 8): its verdict on such a
   trace is not checked.
+- The alphabet sends a shell command only as the tool `Bash`. The Claude Code tool `Monitor`, a shell tool since 1.3.0
+  whose command always runs in the background, is not in it; `tests/unit/monitor-tool.test.ts` and E2E S54 cover it.
 
 ## Where the ghost allows both (`either`)
 

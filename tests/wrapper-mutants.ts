@@ -113,6 +113,21 @@ export const MUTANTS: Mutant[] = [
     edits: [{file: 'src/repo.ts', find: "  try { return git(root, ['rev-list', '-n', '1', '--all', '--reflog']).trim() !== '' } catch { return true }\n",
       replace: "  try { return git(root, ['rev-list', '-n', '1', '--all', '--reflog']).trim() !== '' } catch { return false }\n"}],
     test: {file: 'tests/unit/repo-snapshot-hook.test.ts', name: 'HEAD without a commit and a failing `git rev-list` (a broken ref): the history counts as existing, so a new test file is suspicious'}},
+  {id: 'W28', bug: 'path of 1.0.0-1.2.3: Monitor is no shell tool, so its command passes PreToolUse without any rule (commit gate, self-protection, secret read, budget)',
+    edits: [{file: HOOK, find: "const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor'])\n", replace: "const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])\n"}],
+    test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor: git commit with red gates is refused as through Bash, also with --no-verify'}},
+  {id: 'W29', bug: 'Monitor is a shell tool whose command does not count as a background run, so its gate command opens a run and its post event passes the gate',
+    edits: [{file: HOOK, find: "  return tool === 'Monitor' || ti.run_in_background === true", replace: '  return ti.run_in_background === true'}],
+    test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor: the build or full test command is refused as a background gate command, opens no run, and its post events (with or without a run id) pass and fail no gate'}},
+  {id: 'W30', bug: 'Monitor with the ws source (a WebSocket connection) or with an empty command is no outbound call, so it passes after a secret read',
+    edits: [{file: HOOK, find: "  if (tool === 'Monitor' && monitorOutbound(ti)) {", replace: '  if (false) {'}],
+    test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor with the ws source is an outbound call: after a secret read it pauses as WebFetch, approve-shell lets one call through, and it pays the cost of a call'}},
+  {id: 'W31', bug: 'the post side does not take Monitor as a background call, so its post event with the run id of a run that Bash opened passes the gate',
+    edits: [
+      {file: HOOK, find: '    const bg = isBackgroundInput(tool, ti) || isBackgroundResponse(tr)', replace: "    const bg = isBackgroundInput('Bash', ti) || isBackgroundResponse(tr)"},
+      {file: HOOK, find: '    const refusedBg = !!gate && isBackgroundInput(tool, ti) &&', replace: "    const refusedBg = !!gate && isBackgroundInput('Bash', ti) &&"},
+    ],
+    test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor: a post event with the run id of a run that Bash opened passes no gate; a failure event counts as for Bash in the background'}},
 ]
 
 /** Applies the edits of one mutant to the tree in `dir`; each `find` must occur exactly once. */

@@ -21,7 +21,8 @@ hostile agent.** A command can build a path at run time or hide it in a script t
 It stops an agent from:
 
 - committing without a passing build and a passing **full** test suite at the current revision of the working tree;
-- weakening existing tests or test configuration without a human approval;
+- weakening existing tests or test configuration in the working tree without a human approval (limits:
+  [SECURITY.md](SECURITY.md#known-limits));
 - running risky or outbound commands after it read a secret, unless a human allows one call;
 - looping on failing builds or tests, or going past a budget of tool calls;
 - switching itself off by editing the agent's hook configuration, git hooks or its own state.
@@ -141,7 +142,7 @@ EOF
 | Command | Who | What it does |
 |---|---|---|
 | `stopbar init --build "<cmd>" --test "<cmd>" [--profile p] [--base-ref <ref>] [--cli "<cmd>"] [--stop-gate block\|warn] [--require-run] [--safe-tools "<glob>,<glob>"] [--max-retries 3] [--cap 500] [--cost 1] [--hooks <targets>] [--no-git-hooks] [--no-pin] [--force] [--force-hooks]` | human | Writes `config.json` and a fresh state, pins the runtime, writes or prints the hooks. Targets: `claude` (`local`), `claude-project` (`project`), `cursor`, `codex`, `gemini`, `antigravity` (`agy`), `git`, comma separated; `git` is added to any other target unless `--no-git-hooks`. `--require-run`: the build and full test gates count only through `stopbar run build\|test`. `--build` and `--test` must be different commands. `--base-ref` sets the git ref used to judge whether a test file already existed (default `HEAD`). `--cli` sets the Stopbar command in hints (default `npx --no-install stopbar`). `--stop-gate warn` lets a turn end with unverified changes (default `block`); commit and push stay gated. `--safe-tools` sets `safeTools` (comma separated globs); without it `--force` keeps the list of the previous `config.json`. |
-| `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
+| `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. After every `upgrade`, run the build and the full test suite again: the kept passes were recorded under the rules of the old runtime. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
 | `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
@@ -244,14 +245,16 @@ profile by editing the lists: no code change is necessary.
   file (default: `HEAD`). On a multi-commit feature branch, `--base-ref main` (or a base commit SHA) lets the agent
   refine new test files it added on that branch across commits without triggering `testsTainted`, while existing tests
   from `baseRef` and all test-config files remain protected. A configured non-`HEAD` ref that cannot be resolved fails
-  closed. With `baseRef`, Stopbar compares the content (blob id) of a changed test or test-config file with `baseRef`:
-  after `git checkout -b x main`, `git rebase main` or `git cherry-pick`, files that equal `main` do not taint, but the
-  tree revision grows and the gates must run again. Any other change of a test from `baseRef` or of test config taints,
-  and putting the file back later does not clear the taint. Without `baseRef`, every change of an existing test or of
-  test config taints, also when the file equals `HEAD`, because the agent's own git commands can move `HEAD`. Limits
-  are in [SECURITY.md](SECURITY.md#known-limits): without `baseRef`, a test that is not in the commit `HEAD` moves to
-  (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`) counts as new, and so does every changed test after
-  the agent removes every branch and reflog; the gates check the working tree, not the index `git commit` writes.
+  closed. With `baseRef`, Stopbar compares the content (blob id) of a changed test or test-config file in the working
+  tree with `baseRef`: after `git checkout -b x main`, `git rebase main` or `git cherry-pick`, files that equal `main`
+  do not taint, but the tree revision grows and the gates must run again. Any other change of a test from `baseRef` or
+  of test config in the working tree taints, and putting the file back later does not clear the taint. Without
+  `baseRef`, every change of an existing test or of test config taints, also when the file equals `HEAD`, because the
+  agent's own git commands can move `HEAD`. Limits are in [SECURITY.md](SECURITY.md#known-limits): without `baseRef`,
+  a test that is not in the commit `HEAD` moves to (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`, also a
+  commit the agent wrote with `git stash`) counts as new, and so does every changed test after the agent removes every
+  branch and reflog; the gates check the working tree, not the index `git commit` writes, so a change made only in
+  the index does not taint, with or without `baseRef`.
 - **`safeTools`** (optional) lists glob patterns of tool names that are local and never outbound. The default
   (`DEFAULT_SAFE_TOOLS`) is `["mcp__ccd_turn__*", "mcp__ccd_session_mgmt__*"]`: the task-list and turn-summary tools of
   Claude Desktop and its tools for messages between local sessions. It only exempts tools from the outbound gate
@@ -353,9 +356,12 @@ Stopbar reads command text. To stop an agent that tries to get around it, add tw
   `bench/` in strict mode. The build writes small `dist/*.d.ts` files that point the tests' `dist/*.js` imports at
   `src/*.ts`; they are not in the npm package and not in the pinned runtime.
 - `npm test` runs the unit tests, the E2E suite (real git repositories, a separate hook process for each call) and the
-  stateful fuzzer (200 random sequences of 20–30 steps, compared with the proven kernel). It takes about 3 minutes.
-  In Claude Code, give the Bash tool enough time, for example `"env": {"BASH_DEFAULT_TIMEOUT_MS": "600000"}` in the
-  settings.
+  stateful fuzzer (200 random sequences of 20–30 steps, compared with the proven kernel). The time depends on the
+  system: measured 73 s on Linux with 6 CPUs, 639 s and 1044 s on Windows 11. In Claude Code, give the Bash tool
+  enough time, for example `"env": {"BASH_DEFAULT_TIMEOUT_MS": "1800000", "BASH_MAX_TIMEOUT_MS": "1800000"}` (30
+  minutes) in the settings, or start `stopbar run test` in the background. In the repository root the hook refuses the
+  full test command itself in the background, also through `Monitor`; outside the root it passes as a plain command
+  with a note and records no gate.
 - `npm run prove` builds and runs `stopbar prove` (about 3 minutes). `npm run verify` is the same.
 - `npm run verify:lean` exports the Lean project (`leanProject()` of gdp-wired) and runs `lake build` in the
   container from `docker/lean.Dockerfile` with `--network none`. It is the release gate for changes of `src/kernel.ts`,
