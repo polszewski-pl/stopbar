@@ -1416,8 +1416,26 @@ if (on('S36')) { const PKG_TMP = tempDir('e2e-s36', join(ROOT, '.test-out')); tr
     const r = spawnSync(process.execPath, [CLI, 'probe', '--jobs', '4', ...args], {cwd, encoding: 'utf8'})
     const res = {code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()}
     say(`    PROBE       ${args.join(' ').replace(TMP, '<tmp>').replace(ROOT, '<root>').slice(0, 150)} -> exit ${res.code} | ${res.out.replace(/\s+/g, ' ').slice(0, 170)}`)
+    // an exit code other than 0 and 1 is an error of the prober itself: its whole output (up to 8000 characters of each
+    // stream) goes to the log, every line indented, so the run-all summary does not take a line of it for a result line
+    if (res.code !== 0 && res.code !== 1) for (const [name, s] of [['stdout', r.stdout], ['stderr', r.stderr]] as const) {
+      say(`      ${name}:`)
+      for (const l of String(s ?? '').slice(0, 8000).split(/\r?\n/)) say(`      | ${l}`)
+    }
     return res
   }
+  // a result file of a probe run: a missing file or one that is not JSON gives json null and the reason, so the check
+  // that reads it fails with that reason and the next checks run
+  const readOut = (dir: string, name: string): {json: any; raw: Buffer | null; why: string} => {
+    let raw: Buffer | null = null
+    try { raw = readFileSync(join(dir, name)); return {json: JSON.parse(raw.toString('utf8')), raw, why: ''} } catch (e) {
+      return {json: null, raw, why: `${name}: ${raw ? 'not JSON' : (e as NodeJS.ErrnoException).code ?? 'not read'}`}
+    }
+  }
+  /** True when every result file in the list (null: none to read) was read as JSON. */
+  const readOk = (...rs: ({why: string} | null)[]) => rs.every((x) => x === null || x.why === '')
+  /** The exit code of the run and the reason a result file was not read; empty when all were read. */
+  const whyOf = (code: number, ...rs: ({why: string} | null)[]) => readOk(...rs) ? '' : `exit ${code}, ${rs.filter((x) => x?.why).map((x) => x?.why).join(', ')}`
   const attestJson = (repo: string) => JSON.parse(spawnSync(process.execPath, [CLI, 'attest', '--repo', repo], {encoding: 'utf8'}).stdout)
   const attestMd = (repo: string) => spawnSync(process.execPath, [CLI, 'attest', '--repo', repo, '--format', 'md'], {encoding: 'utf8'}).stdout
   const probeEvents = (repo: string) => events(repo).filter((e) => e.source === 'probe:result')
@@ -1426,15 +1444,17 @@ if (on('S36')) { const PKG_TMP = tempDir('e2e-s36', join(ROOT, '.test-out')); tr
   const work = join(TMP, 's36-work')
   const stateBefore = readFileSync(join(stateDir(repo), 'state.json'), 'utf8')
   const p = probeCli(ROOT, '--target', 'examples/bounded-queue.probe.ts', '--runs', '30', '--check-mutants', '--repo', repo, '--work', work)
-  const sum = JSON.parse(readFileSync(join(work, 'out', 'summary.json'), 'utf8'))
+  const sumR = readOut(join(work, 'out'), 'summary.json'), sum = sumR.json
   const exampleSha = createHash('sha256').update(readFileSync(example)).digest('hex')
-  check('bounded-queue --runs 30 --check-mutants: exit 0, original PASS 30/30, 2/2 mutants killed', p.code === 0 && sum.ok === true && sum.passed === 30 && sum.failed === 0 &&
-    sum.mutants?.total === 2 && sum.mutants?.killed === 2 && sum.mutants?.survived.length === 0 && /MUTANTS PASS: 2\/2 killed/.test(p.out), JSON.stringify(sum.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
-  check('summary.json has targetSha256 of the target file (also in the log)', sum.targetSha256 === exampleSha && p.out.includes(exampleSha), sum.targetSha256)
+  check('bounded-queue --runs 30 --check-mutants: exit 0, original PASS 30/30, 2/2 mutants killed', readOk(sumR) && p.code === 0 && sum?.ok === true && sum?.passed === 30 && sum?.failed === 0 &&
+    sum?.mutants?.total === 2 && sum?.mutants?.killed === 2 && sum?.mutants?.survived?.length === 0 && /MUTANTS PASS: 2\/2 killed/.test(p.out),
+    whyOf(p.code, sumR) || JSON.stringify(sum?.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
+  check('summary.json has targetSha256 of the target file (also in the log)', readOk(sumR) && sum?.targetSha256 === exampleSha && p.out.includes(exampleSha), whyOf(p.code, sumR) || sum?.targetSha256)
   const ev = probeEvents(repo)
+  const sumNow = readOut(join(work, 'out'), 'summary.json')
   check('probe:result appended to events.jsonl (no req), state.json unchanged but for journalHead', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'bounded-queue' &&
     ev[0].ok === true && ev[0].runs === 30 && ev[0].mutants?.killed === 2 && ev[0].targetSha256 === exampleSha && /examples\/bounded-queue\.probe\.ts$/.test(ev[0].targetPath) &&
-    ev[0].summarySha256 === createHash('sha256').update(readFileSync(join(work, 'out', 'summary.json'))).digest('hex') &&
+    sumNow.raw !== null && ev[0].summarySha256 === createHash('sha256').update(sumNow.raw).digest('hex') &&
     onlyHeadMoved(join(stateDir(repo), 'state.json'), stateBefore), JSON.stringify(ev[0] ?? null).slice(0, 160))
   const a1 = attestJson(repo), md1 = attestMd(repo)
   const pq1 = a1.probes?.find((x: any) => x.target === 'bounded-queue')
@@ -1472,20 +1492,21 @@ export default defineModel({
   const bout = join(TMP, 's36-broken-out')
   const b = probeCli(ROOT, '--target', join(tdir, 'broken.probe.mjs'), '--runs', '10', '--repo', repo, '--work', work, '--out', bout, '--no-record')
   const repros = existsSync(bout) ? readdirSync(bout).filter((f) => /^repro-\d+\.json$/.test(f)) : []
-  const r0 = repros.length ? JSON.parse(readFileSync(join(bout, repros[0]), 'utf8')) : null
-  check('broken original: exit 1, repro-<seed>.json with a minimal run of <= 3 steps', b.code === 1 && repros.length > 0 && r0?.run.actions.length <= 3 && r0?.mismatch.what === 'pop result',
-    `${repros.length} repro(s), first ${JSON.stringify(r0?.run.actions)}`)
+  const r0R = repros.length ? readOut(bout, repros[0]) : null, r0 = r0R?.json ?? null
+  check('broken original: exit 1, repro-<seed>.json with a minimal run of <= 3 steps', readOk(r0R) && b.code === 1 && repros.length > 0 && r0?.run?.actions?.length <= 3 && r0?.mismatch?.what === 'pop result',
+    `${whyOf(b.code, r0R) || `${repros.length} repro(s)`}, first ${JSON.stringify(r0?.run?.actions)}`)
   const rout = join(TMP, 's36-replay-out')
   const rr = probeCli(ROOT, '--target', join(tdir, 'broken.probe.mjs'), '--regressions', bout, '--regressions-only', '--repo', repo, '--work', work, '--out', rout, '--no-record')
-  const rsum = JSON.parse(readFileSync(join(rout, 'summary.json'), 'utf8'))
-  const replayed = existsSync(join(rout, repros[0] ?? 'none')) ? JSON.parse(readFileSync(join(rout, repros[0]), 'utf8')) : null
-  check('--regressions <outDir> --regressions-only replays the same failure (exit 1, same mismatch, summary.json skipped)', rr.code === 1 && rsum.runs === 0 && rsum.regressions === repros.length &&
-    rsum.failed === repros.length && JSON.stringify(replayed?.mismatch) === JSON.stringify(r0?.mismatch), JSON.stringify({regressions: rsum.regressions, failed: rsum.failed, what: replayed?.mismatch?.what}))
+  const rsumR = readOut(rout, 'summary.json'), rsum = rsumR.json
+  const replayedR = existsSync(join(rout, repros[0] ?? 'none')) ? readOut(rout, repros[0]) : null, replayed = replayedR?.json ?? null
+  check('--regressions <outDir> --regressions-only replays the same failure (exit 1, same mismatch, summary.json skipped)', readOk(rsumR, replayedR, r0R) && rr.code === 1 && rsum?.runs === 0 && rsum?.regressions === repros.length &&
+    rsum?.failed === repros.length && r0?.mismatch !== undefined && JSON.stringify(replayed?.mismatch) === JSON.stringify(r0?.mismatch),
+    whyOf(rr.code, rsumR, replayedR, r0R) || JSON.stringify({regressions: rsum?.regressions, failed: rsum?.failed, what: replayed?.mismatch?.what}))
   const sout = join(TMP, 's36-survivor-out')
   const sv = probeCli(ROOT, '--target', join(tdir, 'survivor.probe.mjs'), '--runs', '10', '--check-mutants', '--mutant-runs', '5', '--repo', repo, '--work', work, '--out', sout, '--no-record')
-  const ssum = JSON.parse(readFileSync(join(sout, 'summary.json'), 'utf8'))
-  check('a mutant that survives: exit 1, survived lists it, the other is killed', sv.code === 1 && JSON.stringify(ssum.mutants?.survived) === '["M_same"]' && ssum.mutants?.killed === 1 &&
-    /MUTANTS FAIL: 1\/2 killed; survived: M_same/.test(sv.out), JSON.stringify(ssum.mutants?.survived))
+  const ssumR = readOut(sout, 'summary.json'), ssum = ssumR.json
+  check('a mutant that survives: exit 1, survived lists it, the other is killed', readOk(ssumR) && sv.code === 1 && JSON.stringify(ssum?.mutants?.survived) === '["M_same"]' && ssum?.mutants?.killed === 1 &&
+    /MUTANTS FAIL: 1\/2 killed; survived: M_same/.test(sv.out), whyOf(sv.code, ssumR) || JSON.stringify(ssum?.mutants?.survived))
   const nm = probeCli(ROOT, '--target', join(tdir, 'nomutants.probe.mjs'), '--check-mutants', '--repo', repo, '--work', work, '--no-record')
   check('--check-mutants on a target without mutants: exit 1 with a clear message', nm.code === 1 && /declares no mutants/.test(nm.out), nm.out.slice(0, 120))
   const missing = probeCli(ROOT, '--target', join(tdir, 'missing.probe.ts'), '--repo', repo, '--work', work, '--no-record')
@@ -1511,8 +1532,26 @@ if (on('S37')) { const PKG_TMP = tempDir('e2e-s37', join(ROOT, '.test-out')); tr
     const r = spawnSync(process.execPath, [CLI, 'probe', '--jobs', '4', ...args], {cwd, encoding: 'utf8'})
     const res = {code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()}
     say(`    PROBE       ${args.join(' ').replaceAll(TMP, '<tmp>').replaceAll(ROOT, '<root>').replaceAll(process.execPath, '<node>').slice(0, 150)} -> exit ${res.code} | ${res.out.replace(/\s+/g, ' ').slice(0, 170)}`)
+    // an exit code other than 0 and 1 is an error of the prober itself: its whole output (up to 8000 characters of each
+    // stream) goes to the log, every line indented, so the run-all summary does not take a line of it for a result line
+    if (res.code !== 0 && res.code !== 1) for (const [name, s] of [['stdout', r.stdout], ['stderr', r.stderr]] as const) {
+      say(`      ${name}:`)
+      for (const l of String(s ?? '').slice(0, 8000).split(/\r?\n/)) say(`      | ${l}`)
+    }
     return res
   }
+  // a result file of a probe run: a missing file or one that is not JSON gives json null and the reason, so the check
+  // that reads it fails with that reason and the next checks run
+  const readOut = (dir: string, name: string): {json: any; raw: Buffer | null; why: string} => {
+    let raw: Buffer | null = null
+    try { raw = readFileSync(join(dir, name)); return {json: JSON.parse(raw.toString('utf8')), raw, why: ''} } catch (e) {
+      return {json: null, raw, why: `${name}: ${raw ? 'not JSON' : (e as NodeJS.ErrnoException).code ?? 'not read'}`}
+    }
+  }
+  /** True when every result file in the list (null: none to read) was read as JSON. */
+  const readOk = (...rs: ({why: string} | null)[]) => rs.every((x) => x === null || x.why === '')
+  /** The exit code of the run and the reason a result file was not read; empty when all were read. */
+  const whyOf = (code: number, ...rs: ({why: string} | null)[]) => readOk(...rs) ? '' : `exit ${code}, ${rs.filter((x) => x?.why).map((x) => x?.why).join(', ')}`
   const initCli = (...args: string[]) => {
     const r = spawnSync(process.execPath, [CLI, 'probe', 'init', ...args], {cwd: ROOT, encoding: 'utf8'})
     return {code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim()}
@@ -1525,10 +1564,12 @@ if (on('S37')) { const PKG_TMP = tempDir('e2e-s37', join(ROOT, '.test-out')); tr
   const work = join(TMP, 's37-work')
   const stateBefore = readFileSync(join(stateDir(repo), 'state.json'), 'utf8')
   const p = probeCli(ROOT, '--cmd', nodeCmd(), '--runs', '30', '--check-mutants', '--repo', repo, '--work', work)
-  const sum = JSON.parse(readFileSync(join(work, 'out', 'summary.json'), 'utf8'))
-  check('--cmd (a Node process speaking NDJSON) --runs 30 --check-mutants: exit 0, 30/30, 2/2 mutants killed', p.code === 0 && sum.ok === true && sum.passed === 30 &&
-    sum.target === 'ndjson-stack' && sum.mutants?.killed === 2 && sum.mutants?.total === 2 && /MUTANTS PASS: 2\/2 killed/.test(p.out), JSON.stringify(sum.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
-  check('summary.json: targetSha256 of the script found in the command, targetCmd is the command', sum.targetSha256 === stubSha && sum.targetCmd === nodeCmd() && p.out.includes(stubSha), sum.targetSha256)
+  const sumR = readOut(join(work, 'out'), 'summary.json'), sum = sumR.json
+  check('--cmd (a Node process speaking NDJSON) --runs 30 --check-mutants: exit 0, 30/30, 2/2 mutants killed', readOk(sumR) && p.code === 0 && sum?.ok === true && sum?.passed === 30 &&
+    sum?.target === 'ndjson-stack' && sum?.mutants?.killed === 2 && sum?.mutants?.total === 2 && /MUTANTS PASS: 2\/2 killed/.test(p.out),
+    whyOf(p.code, sumR) || JSON.stringify(sum?.mutants?.details?.map((d: any) => `${d.name}:${d.status}`)))
+  check('summary.json: targetSha256 of the script found in the command, targetCmd is the command', readOk(sumR) && sum?.targetSha256 === stubSha && sum?.targetCmd === nodeCmd() && p.out.includes(stubSha),
+    whyOf(p.code, sumR) || sum?.targetSha256)
   const ev = probeEvents(repo)
   check('probe:result in events.jsonl with targetSha256 and targetCmd (no req), state.json unchanged but for journalHead', ev.length === 1 && !('req' in ev[0]) && ev[0].target === 'ndjson-stack' &&
     ev[0].ok === true && ev[0].mutants?.killed === 2 && ev[0].targetSha256 === stubSha && ev[0].targetCmd === nodeCmd() &&
@@ -1545,15 +1586,16 @@ if (on('S37')) { const PKG_TMP = tempDir('e2e-s37', join(ROOT, '.test-out')); tr
   const bout = join(TMP, 's37-bug-out')
   const b = probeCli(ROOT, '--cmd', nodeCmd('--bug'), '--runs', '10', '--repo', repo, '--work', work, '--out', bout, '--no-record')
   const repros = existsSync(bout) ? readdirSync(bout).filter((f) => /^repro-\d+\.json$/.test(f)) : []
-  const r0 = repros.length ? JSON.parse(readFileSync(join(bout, repros[0]), 'utf8')) : null
-  check('--cmd with a bug: exit 1, repro-<seed>.json shrunk to <= 3 steps, target = the name from info, targetCmd', b.code === 1 && repros.length > 0 && r0?.run.actions.length <= 3 &&
-    r0?.mismatch.what === 'pop result' && r0?.target === 'ndjson-stack' && r0?.targetCmd === nodeCmd('--bug'), `${repros.length} repro(s), first ${JSON.stringify(r0?.run.actions)}`)
+  const r0R = repros.length ? readOut(bout, repros[0]) : null, r0 = r0R?.json ?? null
+  check('--cmd with a bug: exit 1, repro-<seed>.json shrunk to <= 3 steps, target = the name from info, targetCmd', readOk(r0R) && b.code === 1 && repros.length > 0 && r0?.run?.actions?.length <= 3 &&
+    r0?.mismatch?.what === 'pop result' && r0?.target === 'ndjson-stack' && r0?.targetCmd === nodeCmd('--bug'), `${whyOf(b.code, r0R) || `${repros.length} repro(s)`}, first ${JSON.stringify(r0?.run?.actions)}`)
   const rout = join(TMP, 's37-replay-out')
   const rr = probeCli(ROOT, '--cmd', nodeCmd('--bug'), '--regressions', bout, '--regressions-only', '--repo', repo, '--work', work, '--out', rout, '--no-record')
-  const rsum = JSON.parse(readFileSync(join(rout, 'summary.json'), 'utf8'))
-  const replayed = repros.length && existsSync(join(rout, repros[0])) ? JSON.parse(readFileSync(join(rout, repros[0]), 'utf8')) : null
-  check('--regressions <outDir> --regressions-only with --cmd replays the same failure', rr.code === 1 && rsum.runs === 0 && rsum.regressions === repros.length && rsum.failed === repros.length &&
-    JSON.stringify(replayed?.mismatch) === JSON.stringify(r0?.mismatch), JSON.stringify({regressions: rsum.regressions, failed: rsum.failed}))
+  const rsumR = readOut(rout, 'summary.json'), rsum = rsumR.json
+  const replayedR = repros.length && existsSync(join(rout, repros[0])) ? readOut(rout, repros[0]) : null, replayed = replayedR?.json ?? null
+  check('--regressions <outDir> --regressions-only with --cmd replays the same failure', readOk(rsumR, replayedR, r0R) && rr.code === 1 && rsum?.runs === 0 && rsum?.regressions === repros.length &&
+    rsum?.failed === repros.length && r0?.mismatch !== undefined && JSON.stringify(replayed?.mismatch) === JSON.stringify(r0?.mismatch),
+    whyOf(rr.code, rsumR, replayedR, r0R) || JSON.stringify({regressions: rsum?.regressions, failed: rsum?.failed}))
   const both = probeCli(ROOT, '--target', 'examples/bounded-queue.probe.ts', '--cmd', nodeCmd(), '--repo', repo, '--work', work, '--no-record')
   check('--target and --cmd together: exit 1 with a clear message', both.code === 1 && /--target and --cmd exclude each other/.test(both.out), both.out.slice(0, 120))
   const crash = probeCli(ROOT, '--cmd', nodeCmd('--crash', 'execute'), '--runs', '4', '--repo', repo, '--work', work, '--no-record')

@@ -96,6 +96,7 @@ There is no proof for them.
   For long-running gates, use `stopbar run build|test`,
   which records the real exit status only when the process completes and discards the result if the working tree changed
   while it was running. Other test runners count as partial runs: they can fail a session, but they never pass the gate.
+  A partial run in the background usually gives the hook no result, so its failure does not count (Known limits).
   A partial run needs no run id. It fails the session on a failure event (`PostToolUseFailure`, also the one that an
   adapter makes from the `error` field of Gemini CLI or Antigravity CLI), on a non-zero number field of the result,
   or, in a result without an exit code from a client that does not need one, on `is_error: true` or
@@ -276,21 +277,23 @@ There is no proof for them.
   knows a fixed list of names: a new client tool outside that list and outside `mcp__` is not treated as outbound
   until it is added to the list. The shell tools are a fixed list too (Known limits).
 - **Since 1.3.0, `Monitor` is a shell tool.** The shell text rules read the `command` of the tools `Bash`,
-  `PowerShell` and `Monitor` (`SHELL_TOOLS` in `src/hook.ts`). The Claude Code tool `Monitor` runs a command in bash
-  syntax in the background, so in `PreToolUse` it gets the rules of `Bash` with `run_in_background: true`:
-  self-protection, the commit gate, the record of a secret read, the pause after a secret read, the budget and the
-  halt. Its build or full test command in the repository root is refused before it runs; outside the root it passes
-  as a plain command with a note (see "Gates by exact command"). `Monitor` has a second source, `ws` (a WebSocket
-  connection). The hook reads `command` as the text `String(command ?? '')`, as it reads the command of `Bash`. A
-  blank text (no field, `null`, an empty or blank string, an empty array) is an empty command. A call with `ws`, and
-  a call with an empty command, is an outbound call as `WebFetch`: one risky `SHELL` step, so it pauses after a
-  secret read until a human runs `stopbar approve-shell` (one call), and it pays the cost of a call
-  (`monitorOutbound` in `src/hook.ts`). A `command` with any other text, also an array or a number, gets the shell
-  rules. A call with a command and `ws` at once (the schema does not allow it) is refused before any kernel step,
-  with its own message and a `BLOCK` entry in the event log: it costs nothing, uses no `approve-shell` token and
-  records no secret read. The rules before it (self-protection, the halt) come first. **[teza]** That Claude Code
-  sends `PreToolUse` for this tool under the name `Monitor` is read from the tool's schema; no live session has
-  shown it. `stopbar init`
+  `PowerShell` and `Monitor` (`SHELL_TOOLS` in `src/hook.ts`). **[teza]** The Claude Code tool `Monitor` runs a
+  command in the background, in the same shell environment as `Bash` (the description of the tool in the client).
+  The hook reads the command of `Monitor` with the text rules for bash; if the client runs it in another shell, the
+  limits of the text rules apply (Known limits). In `PreToolUse` it gets the rules of `Bash` with
+  `run_in_background: true`: self-protection, the commit gate, the record of a secret read, the pause after a secret
+  read, the budget and the halt. Its build or full test command in the repository root is refused before it runs;
+  outside the root it passes as a plain command with a note (see "Gates by exact command"). `Monitor` has a second
+  source, `ws` (a WebSocket connection). The hook reads `command` as the text `String(command ?? '')`, as it reads
+  the command of `Bash`. A blank text (no field, `null`, an empty or blank string, an empty array) is an empty
+  command. A call with `ws`, and a call with an empty command, is an outbound call as `WebFetch`: one risky `SHELL`
+  step, so it pauses after a secret read until a human runs `stopbar approve-shell` (one call), and it pays the cost
+  of a call (`monitorOutbound` in `src/hook.ts`). A `command` with any other text, also an array or a number, gets
+  the shell rules. A call with a command and `ws` at once (the schema does not allow it) is refused before any
+  kernel step, with its own message and a `BLOCK` entry in the event log: it costs nothing, uses no `approve-shell`
+  token and records no secret read. The rules before it (self-protection, the halt) come first. **[teza]** That
+  Claude Code sends `PreToolUse` for this tool under the name `Monitor` is read from the tool's schema; no live
+  session has shown the name or the shell. `stopbar init`
   registers `PostToolUse` and `PostToolUseFailure` only for a list of tool names without `Monitor`
   (`CLAUDE_POST_MATCHER` in `src/integrations.ts`), so with the hooks that `init` writes the client sends no post
   event of `Monitor`. A tree change that a `Monitor` command makes is then counted at the next tree sync: the post
@@ -569,7 +572,8 @@ Gate results and adapters (since 1.3.0):
 - Build and full test results without a run id neither pass a gate nor count toward `maxRetries`. Gemini CLI,
   Antigravity CLI and the older Cursor shell events send none: there, run the gates with `stopbar run build|test`.
   A failed partial test run needs no run id and counts toward `testFails` (section 2); one that the kernel does not
-  count (halted, or at the budget) leaves the test gate unconfirmed.
+  count (halted, or at the budget) leaves the test gate unconfirmed. For a run in the background, see "Partial test
+  runs in the background" below.
 - With `requireRun`, a gate command from the agent's own shell costs nothing in the repository root; outside the root
   it costs 1, as a plain command (`src/hook.ts`, the gate command outside the root in `pre`). Seen in a probe of the
   1.3.0 code.
@@ -737,6 +741,22 @@ Other limits:
   hook schema. No client has a recorded live session with 1.3.0.
 - Hook latency: each git process of a hook adds the time to start one process. Since 1.3.0 a
   snapshot with no change starts none. The hook latency of 1.3.0 is not measured.
+- Partial test runs in the background: a partial test command of `Bash` or `PowerShell` with `run_in_background`,
+  and since 1.3.0 a command of `Monitor`, usually gives the hook no result. For `Bash` in the background Claude Code
+  sends `PostToolUse` with `backgroundTaskId` when the process starts; the hook does not count it as a run and only
+  writes `post:background-gate-ignored` to the event log. With the hooks that `init` writes, the client sends no post
+  event of `Monitor` (section 2). So a failure of such a run does
+  not count toward `maxRetries`, and only the budget of calls (`cap`) stops a loop of such runs. A failure event
+  (`PostToolUseFailure`) that reaches the hook still counts, as in section 2. A build or full test command in the
+  background is refused in the repository root before it runs (section 2, "Gates by exact command"). Failures count
+  from a run in the foreground and from `stopbar run test`. Seen in a probe of the 1.3.0 code (the hook's decisions
+  only): four partial runs of `Monitor`, and four of `Bash` in the background with `backgroundTaskId`, left the test
+  failures at 0. With a failure event for each call, `Bash` in the background and `Monitor` halted the session at
+  3/3, as `Bash` in the foreground does. 1.0.0 to 1.2.3 have the same limit for `Bash` and `PowerShell` (read from
+  the code). In 1.0.0 to 1.1.0 the event at the start counted as a passed partial run, which does not change the
+  failure count.
+- Secret reads that are not seen: a tool outside the lists (`NotebookRead`, an MCP tool that reads a file), and a
+  Grep or Glob over a directory, record no secret read (section 3, point 3).
 
 ## Fixed vulnerabilities
 

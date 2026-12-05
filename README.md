@@ -24,7 +24,8 @@ It stops an agent from:
 - weakening existing tests or test configuration in the working tree without a human approval (limits:
   [SECURITY.md](SECURITY.md#known-limits));
 - running risky or outbound commands after it read a secret, unless a human allows one call;
-- looping on failing builds or tests, or going past a budget of tool calls;
+- looping on failing builds or tests, or going past a budget of tool calls (limits:
+  [SECURITY.md](SECURITY.md#known-limits));
 - switching itself off by editing the agent's hook configuration, git hooks or its own state.
 
 An agent can delete or overwrite ordinary files or discard uncommitted work. The commit gate checks whether the
