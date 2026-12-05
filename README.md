@@ -51,7 +51,8 @@ a statement read from a client's schema, binaries or documentation that no live 
 a verified behaviour. **[teza]** No client has a
 recorded live session with 1.3.0: for 1.3.0 every row rests on the client's hook schema and the E2E suite. Since
 1.3.0 a build or full test result counts only when it carries the run id of its start ([SECURITY.md](SECURITY.md)
-section 2); a client event without a run id records no gate result. Combine targets in one call:
+section 2); a client event without a run id records no gate result. Since 1.3.0 a build or full test command
+counts only when it runs in the repository root. Combine targets in one call:
 `--hooks claude,cursor,codex,gemini,antigravity,git`.
 
 `"onFailure": "block"` needs Claude Code **2.1.323 or later** (the oldest version checked: the field and its block
@@ -65,7 +66,8 @@ exits with a code other than 0 and 2 or prints invalid JSON is read from the hoo
 Claude Code session has confirmed it yet; until one does, treat it as a thesis, not as a verified gate.
 
 `stopbar hook --adapter auto` (the default) detects the client from the payload, so the v1.0 Claude Code settings keep
-working. An unknown or damaged payload fails closed (exit 2). The configs written by `init` pass `--adapter` explicitly.
+working. An unknown or damaged payload fails closed (exit 2). The configs that `init` writes for Cursor, Codex CLI,
+Gemini CLI and Antigravity CLI pass `--adapter` explicitly; the Claude Code config passes none, so it uses `auto`.
 
 **Git fallback.** For a tool without hooks, run the gates through Stopbar so their real exit status counts:
 `stopbar run build` and `stopbar run test`. The git hooks then allow a commit only after both passed at the
@@ -145,7 +147,7 @@ EOF
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
 | `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit; any other N is refused. |
-| `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. |
+| `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. Given before the read, it is held, and the first such call after a later read uses it (SECURITY.md, Known limits). |
 | `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget) and adds N to the budget. |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
@@ -155,8 +157,10 @@ EOF
 | `stopbar probe init [--lang ts\|py] [--name sample] [--out probes] [--force] [--repo <dir>]` | human, agent | Writes a starter target with 2 actions, 1 invariant and 2 mutants (`<name>.probe.ts` or `<name>_probe.py`) and prints the command that runs it. It does not overwrite a file without `--force`. |
 | `stopbar attest [--format json\|md]` | human, CI | ATTEST: the session attestation. The same state and log give the same output. Exit 1 if the state and the log disagree or the hash chain of the log is broken, exit 2 if a file is damaged. `probes` (Markdown: `## Probe evidence`) lists the latest `probe:result` per target since the last `init` or `reset`, with `atCurrentSnapshot`. |
 
-All commands take `--repo <dir>` and `--help` / `-h` (prints the help, runs nothing). The agent cannot run the human
-commands: the hooks block them.
+All commands take `--repo <dir>` and `--help` / `-h` (prints the help, runs nothing). The hooks block the human
+commands for the agent by a text rule. Some forms pass that rule, for example a word built from escapes or a
+`cliCmd` without `stopbar` in it ([SECURITY.md](SECURITY.md), Known limits, "Human operations"). A sandbox that denies
+the agent's shell writes to `.git/stopbar/` keeps such a command from changing the state (Hardening, below).
 
 Since 1.3.0 every entry of `events.jsonl` carries `prevHash` and `hash`, and `state.json` names the head of that
 chain. `stopbar doctor` checks it in one line (output from a scratch repository, hash shortened):
@@ -244,9 +248,10 @@ profile by editing the lists: no code change is necessary.
   after `git checkout -b x main`, `git rebase main` or `git cherry-pick`, files that equal `main` do not taint, but the
   tree revision grows and the gates must run again. Any other change of a test from `baseRef` or of test config taints,
   and putting the file back later does not clear the taint. Without `baseRef`, every change of an existing test or of
-  test config taints, also when the file equals `HEAD`, because the agent's own git commands can move `HEAD`. Two
-  limits are in [SECURITY.md](SECURITY.md#known-limits): without `baseRef`, a test added in the commits that
-  `git reset --soft` takes back counts as new, and the gates check the working tree, not the index `git commit` writes.
+  test config taints, also when the file equals `HEAD`, because the agent's own git commands can move `HEAD`. Limits
+  are in [SECURITY.md](SECURITY.md#known-limits): without `baseRef`, a test that is not in the commit `HEAD` moves to
+  (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`) counts as new, and so does every changed test after
+  the agent removes every branch and reflog; the gates check the working tree, not the index `git commit` writes.
 - **`safeTools`** (optional) lists glob patterns of tool names that are local and never outbound. The default
   (`DEFAULT_SAFE_TOOLS`) is `["mcp__ccd_turn__*", "mcp__ccd_session_mgmt__*"]`: the task-list and turn-summary tools of
   Claude Desktop and its tools for messages between local sessions. It only exempts tools from the outbound gate

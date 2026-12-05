@@ -408,7 +408,11 @@ async function execute(run: Run, dir: string): Promise<Outcome> {
       }
       case 'read': {
         expCode = expectPre()
-        if (!halted() && (a.file === '.env' || a.file.startsWith('secrets/'))) kstep({op: 'READ_SECRET', cost})
+        if (!halted() && (a.file === '.env' || a.file.startsWith('secrets/'))) {
+          // since 1.3.0: a secret read the kernel does not record (the step would reach the budget) is refused
+          const v = kstep({op: 'READ_SECRET', cost})
+          if (!v.secretTainted) expCode = 2
+        }
         gotCode = hook('PreToolUse', 'Read', {file_path: join(dir, a.file)})
         break
       }

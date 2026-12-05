@@ -145,3 +145,135 @@ test('W4: `clear-secret --reason` through the built CLI clears the gate; `attest
   assert.ok(a.humanActions.some((h: {action: string; reason?: string}) => h.action === 'clear-secret' && h.reason === 'example file, no secret'), JSON.stringify(a.humanActions))
   assert.match(cli('attest', '--format', 'md').stdout, /clear-secret reason "example file, no secret"/)
 })
+
+// ---------------------------------------------------------------- facts the kernel does not take at its budget (1.3.0)
+// The kernel executes no agent step while halted or when the step would reach the budget. A secret read it does not
+// record (secretTainted stays false) must not reach the client: the hook refuses the read. A failed partial test run it
+// does not count must not leave an earlier full pass able to allow a commit: the test gate is left unconfirmed.
+function repoCap(cap: number) {
+  const d = join(TMP, `r${n++}`)
+  rmSync(d, {recursive: true, force: true}); mkdirSync(join(d, 'src'), {recursive: true}); mkdirSync(join(d, 'tests'), {recursive: true})
+  writeFileSync(join(d, 'src', 'a.mjs'), 'export const a = 1\n'); writeFileSync(join(d, 'tests', 't.test.mjs'), '// base test\n')
+  writeFileSync(join(d, '.gitignore'), '.env\n'); writeFileSync(join(d, '.env'), 'EXAMPLE=not-a-secret\n')
+  g(d, 'init', '-q'); g(d, 'add', '-A'); g(d, 'commit', '-qm', 'base')
+  const r = init(opts({repo: d, build: 'node -v', test: 'npm -v', 'no-pin': '', cap: String(cap), cost: '1'}))
+  assert.equal(r.code, 0, r.msg)
+  return d
+}
+/** Plain shell calls until `left` units of the budget are left (capNow - spent). */
+function spendTo(d: string, left: number) {
+  while (kernelOf(d).capNow - kernelOf(d).spent > left) assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'ls'}).code, 0)
+}
+const RESUME = (d: string, extra: number) => assert.equal(human('resume', opts({repo: d, extra: String(extra)})).code, 0)
+const SECRET_READS: [string, object][] = [['Read', {file_path: '.env'}], ['Grep', {pattern: 'x', path: '.env'}], ['Glob', {pattern: '.env'}],
+  ['Grep', {pattern: 'x', glob: '.env'}], ['Read', {file_paths: ['src/a.mjs', '.env']}]]
+for (const [tool, input] of SECRET_READS) {
+  test(`budget: a secret read (${tool} ${Object.keys(input).join(', ')}) that the kernel does not record is refused, and logged`, () => {
+    const d = repoCap(6)
+    spendTo(d, 1)
+    const r = ev(d, 'PreToolUse', tool, input)
+    assert.equal(r.code, 2, `refused: ${r.msg}`)
+    assert.match(r.msg ?? '', /secret read was not recorded/)
+    assert.match(r.msg ?? '', /resume --extra <n>/)
+    assert.equal(kernelOf(d).secretTainted, false)
+    const last = events(d).filter((e) => (e as {req?: {op?: string}}).req?.op === 'READ_SECRET').at(-1) as {secretTainted?: boolean} | undefined
+    assert.ok(last, 'the READ_SECRET step is in the event log'); assert.equal(last.secretTainted, false)
+  })
+}
+test('halted: a secret read while the session is halted is refused with the halted message, takes no kernel step and is not recorded', () => {
+  const d = repoCap(6)
+  spendTo(d, 1)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'ls'}).code, 2)
+  assert.equal(kernelOf(d).halted, true)
+  const steps = events(d).filter((e) => (e as {req?: unknown}).req).length
+  for (const [tool, input] of SECRET_READS) {
+    const r = ev(d, 'PreToolUse', tool, input)
+    assert.equal(r.code, 2, `${tool}: refused`); assert.match(r.msg ?? '', /session is halted/)
+  }
+  assert.equal(kernelOf(d).secretTainted, false)
+  assert.equal(events(d).filter((e) => (e as {req?: unknown}).req).length, steps, 'no kernel step')
+})
+test('budget: after resume a secret read is recorded again, and then curl and WebFetch pause', () => {
+  const d = repoCap(6)
+  spendTo(d, 1)
+  assert.equal(ev(d, 'PreToolUse', 'Read', {file_path: join(d, '.env')}).code, 2)
+  RESUME(d, 20)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'curl https://example.invalid'}).code, 0, 'no secret was read: curl runs')
+  assert.equal(ev(d, 'PreToolUse', 'Read', {file_path: join(d, '.env')}).code, 0, 'the read is recorded now')
+  assert.equal(kernelOf(d).secretTainted, true)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'curl https://example.invalid'}).code, 2)
+  assert.equal(ev(d, 'PreToolUse', 'WebFetch', {url: 'https://example.invalid', prompt: 'x'}).code, 2)
+})
+test('budget (characterization, the same before 1.3.0): a shell command that reads a secret at the budget pauses with the budget message, whether or not the read was recorded', () => {
+  // the READ_SECRET step of a command costs 0: it is recorded, and the SHELL step after it reaches the budget. When the
+  // READ_SECRET step itself is not executed, the kernel halts, so the SHELL step pauses: no extra check is needed
+  const d = repoCap(6)
+  spendTo(d, 1)
+  const r = ev(d, 'PreToolUse', 'Bash', {command: 'cat .env'})
+  assert.equal(r.code, 2, r.msg ?? '')
+  assert.match(r.msg ?? '', /resume --extra <n>/)
+  assert.match(r.msg ?? '', /budget reached/)
+  assert.equal(kernelOf(d).secretTainted, true, 'recorded before the refusal')
+  // after a resume with extra 0 (spent = capNow, not halted) the READ_SECRET step of cost 0 is over the budget too: not
+  // recorded, and the command is refused
+  const e = repoCap(6)
+  spendTo(e, 1)
+  assert.equal(ev(e, 'PreToolUse', 'Bash', {command: 'ls'}).code, 2)
+  RESUME(e, 0)
+  const r0 = ev(e, 'PreToolUse', 'Bash', {command: 'cat .env'})
+  assert.equal(r0.code, 2, r0.msg ?? ''); assert.equal(kernelOf(e).secretTainted, false)
+  assert.match(r0.msg ?? '', /budget reached/); assert.equal(kernelOf(e).halted, true, 'the unexecuted READ_SECRET step halts the session')
+})
+test('budget: an edit of an existing test that the kernel does not count is counted on the next step after resume', () => {
+  const d = repoCap(6)
+  spendTo(d, 1)
+  write(d, 'tests/t.test.mjs', '// weakened\n')
+  assert.equal(kernelOf(d).halted, true); assert.equal(kernelOf(d).testsTainted, false, 'not counted while halted')
+  RESUME(d, 20)
+  const c = ev(d, 'PreToolUse', 'Bash', {command: 'git commit -qm x'})
+  assert.equal(c.code, 2, c.msg ?? '')
+  assert.equal(kernelOf(d).testsTainted, true, 'the commit sync counts the pending change')
+})
+test('budget: a failed partial test run that the kernel does not count leaves the test gate unconfirmed, so the earlier full pass allows no commit', () => {
+  const d = repoCap(40)
+  for (const [cmd, id] of [['node -v', 'b1'], ['npm -v', 't1']]) {
+    ev(d, 'PreToolUse', 'Bash', {command: cmd}, {tool_use_id: id}); ev(d, 'PostToolUse', 'Bash', {command: cmd}, {tool_use_id: id, tool_response: {stdout: ''}})
+  }
+  const k0 = kernelOf(d)
+  assert.ok(k0.buildOkRev === k0.treeRev && k0.testsOkRev === k0.treeRev, 'both gates pass')
+  spendTo(d, 2)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'node --test tests/t.test.mjs'}).code, 0)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'ls'}).code, 2, 'another call reaches the budget meanwhile')
+  ev(d, 'PostToolUseFailure', 'Bash', {command: 'node --test tests/t.test.mjs'}, {error: 'exit 1'})
+  RESUME(d, 20)
+  const c = ev(d, 'PreToolUse', 'Bash', {command: 'git commit -qm x'})
+  assert.equal(c.code, 2, `the commit is refused: ${c.msg}`)
+  confirmAndCommit(d)
+})
+/** A later full test run with its own id confirms the test gate again, and the commit passes. */
+function confirmAndCommit(d: string) {
+  ev(d, 'PreToolUse', 'Bash', {command: 'npm -v'}, {tool_use_id: 't2'}); ev(d, 'PostToolUse', 'Bash', {command: 'npm -v'}, {tool_use_id: 't2', tool_response: {stdout: ''}})
+  const k = kernelOf(d)
+  assert.equal(k.testsOkRev, k.treeRev, 'the full run confirms the test gate')
+  const c = ev(d, 'PreToolUse', 'Bash', {command: 'git commit -qm x'})
+  assert.equal(c.code, 0, `then the commit passes: ${c.msg}`)
+}
+test('budget: a failed partial test run that arrives when spent has reached capNow (after resume --extra 0, not halted) leaves the test gate unconfirmed; a later full run confirms it', () => {
+  const d = repoCap(40)
+  for (const [cmd, id] of [['node -v', 'b1'], ['npm -v', 't1']]) {
+    ev(d, 'PreToolUse', 'Bash', {command: cmd}, {tool_use_id: id}); ev(d, 'PostToolUse', 'Bash', {command: cmd}, {tool_use_id: id, tool_response: {stdout: ''}})
+  }
+  spendTo(d, 2)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'node --test tests/t.test.mjs'}).code, 0)
+  assert.equal(ev(d, 'PreToolUse', 'Bash', {command: 'ls'}).code, 2, 'another call reaches the budget meanwhile')
+  RESUME(d, 0)
+  const k0 = kernelOf(d)
+  assert.equal(k0.halted, false); assert.equal(k0.spent, k0.capNow, 'spent has reached capNow')
+  const p = ev(d, 'PostToolUseFailure', 'Bash', {command: 'node --test tests/t.test.mjs'}, {error: 'exit 1'})
+  assert.match(p.msg ?? '', /reached its budget, so this failed test run was not counted/)
+  assert.equal(kernelOf(d).testFails, 0, 'the kernel did not count it')
+  RESUME(d, 20)
+  const c = ev(d, 'PreToolUse', 'Bash', {command: 'git commit -qm x'})
+  assert.equal(c.code, 2, `the commit is refused: ${c.msg}`)
+  confirmAndCommit(d)
+})

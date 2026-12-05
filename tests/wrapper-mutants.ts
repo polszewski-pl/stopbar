@@ -94,6 +94,25 @@ export const MUTANTS: Mutant[] = [
         '    const m = /(?:exit(?:ed with)?[ _]?code|exit status)\\s*[:=]?\\s*(-?\\d+)/i.exec(t)\n' +
         '    return m ? {code: Number(m[1]), interrupted: false, isError: false} : undefined\n  }\n  if (!isObject(r)) return undefined\n'}],
     test: {file: 'tests/unit/adapter-ids.test.ts', name: 'codex: a result with the exit code only in text, in a JSON text or below result or output gives no exit code'}},
+  {id: 'W22', bug: 'path of 1.0.0-1.2.3: a secret read whose READ_SECRET step the kernel does not execute (the budget) reaches the client unrecorded',
+    edits: [{file: HOOK, find: '          if (!after.secretTainted) return {code: 2, msg: SECRET_NOT_RECORDED}\n          break scan\n', replace: '          break scan\n'}],
+    test: {file: 'tests/unit/kernel-v3-wiring.test.ts', name: 'budget: a secret read (Read file_path) that the kernel does not record is refused, and logged'}},
+  {id: 'W23', bug: 'path of 1.0.0-1.2.3: a build or full test command is a gate run whatever directory it runs in',
+    edits: [{file: 'src/repo.ts', find: '  try { return real(root) === real(dir) } catch { return false }\n', replace: '  return true\n'}],
+    test: {file: 'tests/unit/adapter-ids.test.ts', name: 'codex: a full test run outside the repository root passes no gate, with or without a run id and a directory in the post event'}},
+  {id: 'W24', bug: 'path of 1.0.0-1.2.3: with HEAD on a branch without a commit every changed test counts as new, also when the repository has commits',
+    edits: [{file: 'src/repo.ts', find: '    if (hasCommit(root)) out.headWithoutCommit = true\n', replace: ''}],
+    test: {file: 'tests/unit/repo-snapshot-hook.test.ts', name: 'a test weakened while HEAD has no commit but the repository has one taints; in a repository without a commit a test file stays new'}},
+  {id: 'W25', bug: 'a failed partial test run that the kernel does not count (halted or at the budget) leaves the earlier full pass of the tree in place',
+    edits: [{file: HOOK, find: "      if (notRun && !passed) {\n        markUnconfirmed(ctx, 'test')\n", replace: '      if (notRun && !passed) {\n'}],
+    test: {file: 'tests/unit/kernel-v3-wiring.test.ts', name: 'budget: a failed partial test run that the kernel does not count leaves the test gate unconfirmed, so the earlier full pass allows no commit'}},
+  {id: 'W26', bug: 'the run id of a gate command outside the repository root is not closed, so its result event without the directory is unmatched and leaves the gate unconfirmed',
+    edits: [{file: HOOK, find: '      if (id !== undefined && !runs.done?.includes(id) && runs.build?.id !== id && runs.test?.id !== id) { ctx.s.runs = {...runs, done: keepDone(runs.done, id)}; ctx.dirty = true }\n', replace: ''}],
+    test: {file: 'tests/unit/adapter-ids.test.ts', name: 'codex: a full test run in the repository root passes the gate; a failure outside the root then counts nothing'}},
+  {id: 'W27', bug: 'with HEAD without a commit a failing `git rev-list` counts as no history, so a changed test counts as new',
+    edits: [{file: 'src/repo.ts', find: "  try { return git(root, ['rev-list', '-n', '1', '--all', '--reflog']).trim() !== '' } catch { return true }\n",
+      replace: "  try { return git(root, ['rev-list', '-n', '1', '--all', '--reflog']).trim() !== '' } catch { return false }\n"}],
+    test: {file: 'tests/unit/repo-snapshot-hook.test.ts', name: 'HEAD without a commit and a failing `git rev-list` (a broken ref): the history counts as existing, so a new test file is suspicious'}},
 ]
 
 /** Applies the edits of one mutant to the tree in `dir`; each `find` must occur exactly once. */

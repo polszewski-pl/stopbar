@@ -222,6 +222,16 @@ test('GuardFall 1.3: git symbolic-ref that writes HEAD or a branch is blocked; r
     assert.equal(sp(c), null, c)
 })
 
+test('GuardFall 1.3: git checkout --orphan and git switch --orphan leave HEAD without a commit and are blocked; other branch commands are not', () => {
+  for (const c of ['git checkout --orphan tmp', 'git switch --orphan tmp', 'git checkout --orphan=tmp', 'git switch --orphan=tmp', 'git checkout --orp tmp', 'git checkout --or tmp',
+    'git switch --orph tmp', 'git checkout -q --orphan tmp main', 'git -C . checkout --orphan x', 'git -c a=b switch --orphan x', 'git --no-pager checkout --orphan x',
+    'git checkout "--orphan" x', 'git checkout $opt x --or', 'git stash && git checkout --orphan tmp'])
+    assert.match(sp(c) ?? '', /HEAD without a commit/, c)
+  for (const c of ['git checkout -b nowa', 'git switch -c nowa', 'git branch -D old', 'git branch -d old', 'git checkout main', 'git switch main', 'git checkout -- src/orphan.ts',
+    'git checkout $branch', 'git worktree add ../wt main', 'git log --oneline --orphan'])
+    assert.equal(sp(c), null, c)
+})
+
 test('GuardFall 1.3: git stash stays allowed (it moves no branch)', () => {
   for (const c of ['git stash', 'git stash push -m wip', 'git stash list', 'git stash show -p', 'git stash pop', 'git stash apply stash@{0}', 'git stash -u'])
     assert.equal(sp(c), null, c)

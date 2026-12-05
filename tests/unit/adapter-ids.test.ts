@@ -5,14 +5,14 @@
 // confirmed from live sessions). Every verdict is read again from state.json on disk.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {mkdirSync, writeFileSync} from 'node:fs'
-import {join} from 'node:path'
+import {mkdirSync, readFileSync, symlinkSync, writeFileSync} from 'node:fs'
+import {join, relative, sep} from 'node:path'
 import {after, test} from 'node:test'
 import {adapterByName, handle} from '../../dist/adapters/index.js'
 import {init} from '../../dist/commands.js'
 import {decode} from '../../dist/engine.js'
 import {commitVerdict, openRuns, runEvent} from '../../dist/hook.js'
-import {findRepo, snapshot} from '../../dist/repo.js'
+import {findRepo, gitCalls, isRepoRoot, snapshot} from '../../dist/repo.js'
 import {runGate} from '../../dist/run.js'
 import {readConfig, readState} from '../../dist/store.js'
 import {removeDir, tempDir} from '../lib.ts'
@@ -268,3 +268,180 @@ for (const c of [GEMINI, AGY]) {
     assert.ok(s.buildOk && s.testOk && s.allowed, '`stopbar run` confirms both gates'); assert.equal(s.k.testFails, 0)
   })
 }
+
+// ---------------------------------------------------------------- the directory of a gate command (since 1.3.0)
+// A build or full test result counts only when its command ran in the repository root: the directory of the shell from
+// the tool's arguments (codex workdir, cursor working_directory, gemini dir_path, antigravity Cwd), else the event's cwd,
+// else the directory of the hook process. A gate command from another directory neither passes nor fails a gate, also
+// when its post event does not repeat the directory, with or without a run id.
+const SUB = join('packages', 'a')
+type Payload = Record<string, any>
+const IN_DIR: Record<string, (p: Payload, dir: string) => object> = {
+  codex: (p, dir) => ({...p, tool_input: {...p.tool_input, workdir: dir}}),
+  cursor: (p, dir) => ({...p, tool_input: {...p.tool_input, working_directory: dir}}),
+  gemini: (p, dir) => ({...p, tool_input: {...p.tool_input, dir_path: dir}}),
+  antigravity: (p, dir) => ({...p, toolCall: {...p.toolCall, args: {...p.toolCall.args, Cwd: dir}}}),
+}
+function subRepo() { const d = repo(5); mkdirSync(join(d, SUB), {recursive: true}); return d }
+/** pre in `dir`, then the post event with this exit code, with the directory (postDir) or without it. */
+function runIn(c: Client, d: string, dir: string, id: string, exit: number, postDir: boolean) {
+  send(c, IN_DIR[c.name](c.pre(d, TEST, id) as Payload, dir))
+  const p = c.post(d, TEST, id, exit) as Payload
+  return send(c, postDir ? IN_DIR[c.name](p, dir) : p)
+}
+for (const c of [CODEX, CURSOR, GEMINI, AGY]) {
+  test(`${c.name}: a full test run outside the repository root passes no gate, with or without a run id and a directory in the post event`, () => {
+    const d = subRepo()
+    const cases: [string, string, boolean, number][] = [[join(d, SUB), 'o1', false, 0], [join(d, SUB), '', false, 0], [SUB, 'o2', false, 0], [join(d, SUB), 'o3', true, 0],
+      [join(d, SUB), '', true, 0], [join(d, SUB), 'o4', false, 1], [join(d, SUB), 'o5', true, 1], [join(d, SUB), '', true, 1]]
+    for (const [dir, id, postDir, exit] of cases) {
+      const r = runIn(c, d, dir, id, exit, postDir)
+      const what = `dir ${dir}, id ${JSON.stringify(id)}, post ${postDir ? 'with' : 'without'} the directory, exit ${exit}`
+      assert.equal(saved(d).testOk, false, `${what}: no pass`)
+      assert.equal(saved(d).k.testFails, 0, `${what}: no failure`)
+      if (postDir && c !== AGY) assert.match(r.stdout ?? '', /repository root/, `${what}: the agent is told to run it from the root`)
+    }
+  })
+}
+for (const c of [CODEX, CURSOR]) {
+  test(`${c.name}: a full test run in the repository root passes the gate; a failure outside the root then counts nothing`, () => {
+    const d = subRepo()
+    runIn(c, d, d, 'root-1', 0, false)
+    assert.equal(saved(d).testOk, true, 'the same run in the root passes')
+    runIn(c, d, join(d, SUB), 'sub-1', 1, false)
+    runIn(c, d, join(d, SUB), 'sub-2', 1, true)
+    const s = saved(d)
+    assert.equal(s.testOk, true, 'a failure outside the root does not void the pass'); assert.equal(s.k.testFails, 0, 'and counts no failure')
+    // the runs outside the root leave no open run behind: with the build passed in the root, the commit is allowed
+    assert.deepEqual(s.open, [], 'no open run')
+    send(c, c.pre(d, BUILD, 'root-b')); send(c, c.post(d, BUILD, 'root-b', 0))
+    const s2 = saved(d)
+    assert.deepEqual(s2.open, []); assert.equal(s2.allowed, true, 'the commit is allowed')
+  })
+}
+
+// the shell directory field of each adapter, in pre and post: always set, '' when the client sends none
+const DIR_FIELD: Record<string, string> = {codex: 'workdir', cursor: 'working_directory', gemini: 'dir_path', antigravity: 'Cwd'}
+const STRIP: Record<string, (p: Payload) => object> = {
+  codex: (p) => ({...p, tool_input: {...p.tool_input, workdir: undefined}}),
+  cursor: (p) => ({...p, tool_input: {...p.tool_input, working_directory: undefined}}),
+  gemini: (p) => ({...p, tool_input: {...p.tool_input, dir_path: undefined}}),
+  antigravity: (p) => ({...p, toolCall: {...p.toolCall, args: {...p.toolCall.args, Cwd: undefined}}}),
+}
+test('normalisation: codex, cursor, gemini and antigravity pass the shell directory of the tool (stopbar.shellDir) in pre and post; \'\' without it', () => {
+  const dirOf = (c: Client, p: object) => (adapterByName(c.name)!.normalize(JSON.parse(JSON.stringify(p))).event as {stopbar: {shellDir?: string}}).stopbar.shellDir
+  for (const c of [CODEX, CURSOR, GEMINI, AGY]) {
+    for (const [phase, p] of [['pre', c.pre('/r', TEST, 'x1')], ['post', c.post('/r', TEST, 'x1', 0)], ['post failed', c.post('/r', TEST, 'x1', 1)]] as [string, Payload][]) {
+      assert.equal(dirOf(c, IN_DIR[c.name](p, '/r/packages/a')), '/r/packages/a', `${c.name} ${phase}: ${DIR_FIELD[c.name]}`)
+      assert.equal(dirOf(c, IN_DIR[c.name](p, 'packages/a')), 'packages/a', `${c.name} ${phase}: a relative ${DIR_FIELD[c.name]}`)
+      assert.equal(dirOf(c, STRIP[c.name](p)), '', `${c.name} ${phase}: '' without ${DIR_FIELD[c.name]}`)
+    }
+  }
+  // a stopbar field in the client's payload does not survive: the adapter always sets shellDir
+  assert.equal(dirOf(CODEX, {...STRIP.codex(CODEX.pre('/r', TEST, 'x2') as Payload), stopbar: {shellDir: '/elsewhere'}}), '')
+})
+for (const c of [GEMINI, AGY]) {
+  test(`${c.name}: a gate command in a subdirectory is logged as outside the repository root (gate-outside-root), and the same command in the root is not`, () => {
+    const d = subRepo()
+    const outside = () => readFileSync(join(findRepo(d).stateDir, 'events.jsonl'), 'utf8').split('\n').filter((l) => l.includes('gate-outside-root')).length
+    send(c, IN_DIR[c.name](c.pre(d, TEST, '') as Payload, join(d, SUB)))
+    assert.equal(outside(), 1, 'the pre event of the subdirectory')
+    send(c, IN_DIR[c.name](c.pre(d, TEST, '') as Payload, d))
+    assert.equal(outside(), 1, 'the root is no outside run')
+    assert.deepEqual(saved(d).open, ['test'], 'the root run opens a run')
+  })
+}
+
+// isRepoRoot: real paths, no git process
+test('isRepoRoot: the root in other spellings is the root (case on Windows, a trailing separator, a relative path, /c/x on Windows, a junction or a link); a missing or other directory is not', () => {
+  const d = subRepo(), sub = join(d, SUB), g0 = gitCalls
+  assert.equal(isRepoRoot(d, d), true)
+  assert.equal(isRepoRoot(d, d + sep), true, 'a trailing separator')
+  assert.equal(isRepoRoot(d, relative(process.cwd(), d)), true, 'a relative path (from the process directory)')
+  assert.equal(isRepoRoot(d, join(sub, '..', '..')), true, 'with .. segments')
+  assert.equal(isRepoRoot(d, sub), false, 'a subdirectory')
+  assert.equal(isRepoRoot(d, join(d, 'missing')), false, 'a missing directory')
+  assert.equal(isRepoRoot(join(d, 'missing'), d), false, 'a missing root')
+  if (process.platform === 'win32') {
+    assert.equal(isRepoRoot(d, d.toUpperCase()), true, 'Windows: case')
+    assert.equal(isRepoRoot(d.toLowerCase(), d), true, 'Windows: case of the root')
+    assert.equal(isRepoRoot(d, `/${d[0].toLowerCase()}${d.slice(2).replace(/\\/g, '/')}`), true, 'Windows: /c/x')
+  } else if (process.platform === 'linux') {
+    // Linux only: on macOS a case-insensitive file system has the upper-case path, and realpath gives the disk's spelling
+    assert.equal(isRepoRoot(d, d.toUpperCase()), false, 'Linux: case counts')
+  }
+  const link = join(DIR, `link${n++}`), subLink = join(DIR, `link${n++}`)
+  symlinkSync(d, link, process.platform === 'win32' ? 'junction' : 'dir'); symlinkSync(sub, subLink, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.equal(isRepoRoot(d, link), true, 'a junction or a link to the root')
+  assert.equal(isRepoRoot(d, subLink), false, 'a junction or a link to a subdirectory')
+  assert.equal(gitCalls, g0, 'no git process')
+})
+
+test('claude: an event without cwd takes the directory of the hook process: the root passes the gate, a subdirectory does not', () => {
+  const d = subRepo(), home = process.cwd()
+  const ev = (name: string, id: string, extra: object = {}) => runEvent({session_id: 's', hook_event_name: name, tool_name: 'Bash', tool_input: {command: TEST}, tool_use_id: id, ...extra})
+  try {
+    process.chdir(join(d, SUB))
+    assert.equal(ev('PreToolUse', 'n1').code, 0); ev('PostToolUse', 'n1', {tool_response: {stdout: ''}})
+    assert.equal(saved(d).testOk, false, 'no pass from the subdirectory')
+    process.chdir(d)
+    ev('PreToolUse', 'n2'); ev('PostToolUse', 'n2', {tool_response: {stdout: ''}})
+    assert.equal(saved(d).testOk, true, 'the root passes')
+  } finally { process.chdir(home) }
+})
+
+test('halted: an id-less gate command in a subdirectory is not counted as a waiting id-less report; one in the root is', () => {
+  const d = join(DIR, `r${n++}`)
+  mkdirSync(join(d, SUB), {recursive: true}); writeFileSync(join(d, 'gate.mjs'), 'process.exit(0)\n')
+  g(d, 'init', '-q'); g(d, 'add', '-A'); g(d, 'commit', '-qm', 'base')
+  assert.equal(init(opts({repo: d, build: BUILD, test: TEST, 'no-pin': '', cap: '6', cost: '1'})).code, 0)
+  const ev = (cwd: string, name: string, extra: object = {}) => runEvent({session_id: 's', hook_event_name: name, tool_name: 'Bash', tool_input: {command: TEST}, cwd, ...extra})
+  ev(d, 'PreToolUse')
+  const anon = () => readState(findRepo(d)).runs?.anon?.test ?? 0
+  assert.equal(anon(), 1, 'an id-less start waits for its report')
+  // halt the session at its budget: plain calls until spent reaches capNow
+  for (let i = 0; i < 10 && !saved(d).k.halted; i++) runEvent({session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {command: 'ls'}, cwd: d})
+  assert.equal(saved(d).k.halted, true)
+  assert.equal(ev(join(d, SUB), 'PreToolUse').code, 2, 'refused while halted')
+  assert.equal(anon(), 1, 'a refused call in a subdirectory is no gate run')
+  assert.equal(ev(d, 'PreToolUse').code, 2)
+  assert.equal(anon(), 2, 'a refused call in the root may still report')
+})
+
+test('claude: a result is read only from exitCode, exit_code, returnCode and code of tool_response; status_code and metadata are not read (no exit code: a pass)', () => {
+  const d = repo(5)
+  const claude = (name: string, id: string, extra: object = {}) => runEvent({session_id: 's', hook_event_name: name, tool_name: 'Bash', tool_input: {command: TEST}, tool_use_id: id, cwd: d, ...extra})
+  claude('PreToolUse', 's1'); claude('PostToolUse', 's1', {tool_response: {status_code: 1}})
+  assert.equal(saved(d).testOk, true, 'status_code is not read: no exit code, a pass'); assert.equal(saved(d).k.testFails, 0)
+  claude('PreToolUse', 's2'); claude('PostToolUse', 's2', {tool_response: {metadata: {exitCode: 1}}})
+  assert.equal(saved(d).testOk, true, 'metadata is not read'); assert.equal(saved(d).k.testFails, 0)
+  claude('PreToolUse', 's3'); claude('PostToolUse', 's3', {tool_response: {returnCode: 1}})
+  assert.equal(saved(d).testOk, false, 'returnCode is read'); assert.equal(saved(d).k.testFails, 1)
+})
+test('claude: a full test run whose cwd is a subdirectory passes no gate and counts no failure; the root passes; no git process decides it', () => {
+  const d = subRepo(), sub = join(d, SUB)
+  const claude = (cwd: string, name: string, id: string, extra: object = {}) =>
+    runEvent({session_id: 's', hook_event_name: name, tool_name: 'Bash', tool_input: {command: TEST}, tool_use_id: id, cwd, ...extra})
+  const g0 = gitCalls
+  const pre = claude(sub, 'PreToolUse', 'c1')
+  assert.equal(gitCalls, g0, 'the directory check starts no git process')
+  assert.equal(pre.code, 0)
+  assert.match(pre.msg ?? '', /repository root/)
+  claude(sub, 'PostToolUse', 'c1', {tool_response: {stdout: ''}})
+  assert.equal(saved(d).testOk, false, 'no pass from a subdirectory')
+  claude(sub, 'PreToolUse', 'c2'); claude(sub, 'PostToolUseFailure', 'c2', {error: 'exit 1'})
+  assert.equal(saved(d).k.testFails, 0, 'no failure from a subdirectory')
+  claude(d, 'PreToolUse', 'c3'); claude(d, 'PostToolUse', 'c3', {tool_response: {stdout: ''}})
+  assert.equal(saved(d).testOk, true, 'the root passes')
+})
+
+// since 1.3.0: when a result carries several exit code fields, any non-zero one is a failure, on the path of the Claude
+// Code payload (top-level fields of tool_response) and through an adapter (own fields and metadata)
+test('claude and codex: a result whose exit code fields disagree (0 and non-zero) is a failure, not a pass', () => {
+  const d = repo(5)
+  const claude = (name: string, id: string, extra: object = {}) => runEvent({session_id: 's', hook_event_name: name, tool_name: 'Bash', tool_input: {command: TEST}, tool_use_id: id, cwd: d, ...extra})
+  claude('PreToolUse', 'f1'); claude('PostToolUse', 'f1', {tool_response: {exitCode: 0, code: 1}})
+  assert.equal(saved(d).testOk, false, 'claude: no pass'); assert.equal(saved(d).k.testFails, 1, 'claude: a failure')
+  send(CODEX, CODEX.pre(d, TEST, 'f2')); send(CODEX, CODEX.post(d, TEST, 'f2', 0, {tool_response: {exit_code: 0, metadata: {exit_code: 1}}}))
+  assert.equal(saved(d).testOk, false, 'codex: no pass'); assert.equal(saved(d).k.testFails, 2, 'codex: a failure')
+})

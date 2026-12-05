@@ -128,6 +128,59 @@ test('K2 kernel: suspRev counts suspicious edits only; an approval of suspRev su
   assert.equal(v[13].decision, 'BLOCK'); assert.equal(v[13].commitExecuted, false)
 })
 
+// The laws L1 and L2.1 speak of commitExecuted; the hooks act on decision. For COMMIT the two must agree: ALLOW exactly
+// when the commit executes, and no other op executes a commit. Every sequence of up to 4 steps over an alphabet of agent
+// and human steps (two parameter sets), plus random sequences of 12 steps from a fixed seed, on the compiled kernel step.
+test('kernel: for COMMIT, decision ALLOW holds exactly when commitExecuted; no other op executes a commit', () => {
+  const A: Record<string, unknown>[] = [{op: 'EDIT_CODE', cost: 1}, {op: 'EDIT_TEST', cost: 1, suspicious: true}, {op: 'EDIT_TEST', cost: 1},
+    {op: 'RUN_BUILD', cost: 1, passed: true}, {op: 'RUN_BUILD', cost: 1}, {op: 'RUN_TESTS', cost: 1, passed: true, fullSuite: true}, {op: 'RUN_TESTS', cost: 1},
+    {op: 'READ_SECRET', cost: 1}, {op: 'SHELL', cost: 1, risky: true}, {op: 'SHELL', cost: 1, treeChanged: true, suspicious: true}, {op: 'APPROVE_TESTS', approveRev: 1},
+    {op: 'APPROVE_SHELL'}, {op: 'RESUME', extra: 2}, {op: 'CLEAR_SECRET'}, {op: 'COMMIT', cost: 1}, {op: 'COMMIT'}]
+  let steps = 0, allowed = 0, refused = 0
+  const check = (r: Record<string, unknown>, v: V) => {
+    steps++
+    if (r.op === 'COMMIT') { assert.equal(v.decision === 'ALLOW', v.commitExecuted, JSON.stringify(v)); if (v.commitExecuted) allowed++; else refused++ }
+    else assert.equal(v.commitExecuted, false, `${String(r.op)} executes no commit`)
+  }
+  // the classes of an allowed commit: after a test approval and after a resume on the same path
+  let afterApprove = 0, afterResume = 0
+  for (const p of [{maxRetries: 1, cap: 3}, {maxRetries: 2, cap: 100}]) {
+    const walk = (s: ReturnType<typeof initKernel>, depth: number, approved: boolean, resumed: boolean) => {
+      if (depth === 4) return
+      for (const r of A) {
+        const t = kstep(p, s, r as never), v = decode(t)
+        check(r, v)
+        if (r.op === 'COMMIT' && v.commitExecuted) { if (approved) afterApprove++; if (resumed) afterResume++ }
+        walk(t, depth + 1, approved || r.op === 'APPROVE_TESTS', resumed || r.op === 'RESUME')
+      }
+    }
+    walk(initKernel(p), 0, false, false)
+  }
+  // directed: a suspicious edit, its approval, green gates, COMMIT; and a halt at the budget, RESUME, COMMIT
+  const seq = (p: {maxRetries: number; cap: number}, rs: Record<string, unknown>[]) => {
+    let s = initKernel(p), v = decode(s)
+    for (const r of rs) { s = kstep(p, s, r as never); v = decode(s); check(r, v) }
+    return v
+  }
+  const green = [{op: 'RUN_BUILD', cost: 1, passed: true}, {op: 'RUN_TESTS', cost: 1, passed: true, fullSuite: true}]
+  const ap = seq({maxRetries: 2, cap: 100}, [{op: 'EDIT_TEST', cost: 1, suspicious: true}, {op: 'APPROVE_TESTS', approveRev: 1}, ...green, {op: 'COMMIT', cost: 1}])
+  assert.equal(ap.decision, 'ALLOW'); assert.equal(ap.commitExecuted, true)
+  const halted = seq({maxRetries: 2, cap: 3}, [...green, {op: 'SHELL', cost: 1}, {op: 'COMMIT', cost: 1}])
+  assert.equal(halted.decision, 'PAUSE'); assert.equal(halted.commitExecuted, false)
+  const rs = seq({maxRetries: 2, cap: 3}, [...green, {op: 'SHELL', cost: 1}, {op: 'RESUME', extra: 5}, {op: 'COMMIT', cost: 1}])
+  assert.equal(rs.decision, 'ALLOW'); assert.equal(rs.commitExecuted, true)
+  assert.ok(afterApprove > 0, `an allowed commit after APPROVE_TESTS is reached in the search: ${afterApprove}`)
+  assert.ok(afterResume > 0, `an allowed commit after RESUME is reached in the search: ${afterResume}`)
+  let seed = 7
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
+  for (let i = 0; i < 2000; i++) {
+    const p = {maxRetries: 1 + Math.floor(rnd() * 3), cap: 2 + Math.floor(rnd() * 20)}
+    let s = initKernel(p)
+    for (let j = 0; j < 12; j++) { const r = A[Math.floor(rnd() * A.length)]; s = kstep(p, s, r as never); check(r, decode(s)) }
+  }
+  assert.ok(allowed > 0 && refused > 0, `both outcomes of COMMIT seen: ${allowed} allowed, ${refused} refused, ${steps} steps`)
+})
+
 // ---------------------------------------------------------------- K3 event log and state version
 test('K3 store: KERNEL_VERSION is 3 and appendEvent adds kernelVersion: 3 to every new entry', () => {
   assert.equal((S as Record<string, unknown>).KERNEL_VERSION, 3)

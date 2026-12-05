@@ -134,13 +134,13 @@ const HEREDOC = (msg: string, delim = 'EOF') => `git commit -q -m "$(cat <<'${de
 /** Every scenario in file order but S12, which runs last over the hook calls of all groups. */
 const SCENARIOS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11', 'S13', 'S14', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20',
   'S21', 'S22', 'S23', 'S24', 'S25', 'S26', 'S27', 'S27b', 'S28', 'S29', 'S30', 'S31', 'S32', 'S33', 'S34', 'S35', 'S36', 'S37', 'S38', 'S39',
-  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52']
+  'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52', 'S53']
 /** The weight of a scenario: its hook, human and probe calls on a Windows run, plus 15 for every doctor or probe command
  *  in its code. The groups are balanced by it (a scenario without a weight counts 40). */
 const COST: Record<string, number> = {S1: 13, S2: 12, S3: 28, S4: 8, S5: 9, S6: 16, S7: 29, S8: 13, S9: 10, S10: 13, S11: 10, S13: 29, S14: 21,
   S15: 16, S16: 35, S17: 23, S18: 27, S19: 5, S20: 13, S21: 26, S22: 27, S23: 26, S24: 26, S25: 5, S26: 52, S27: 32, S27b: 24, S28: 11, S29: 17,
   S30: 45, S31: 64, S32: 44, S33: 54, S34: 50, S35: 58, S36: 175, S37: 249, S38: 25, S39: 54, S40: 71, S41: 6, S42: 41, S43: 173, S44: 95, S45: 35,
-  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24, S52: 110}
+  S46: 25, S47: 221, S48: 23, S49: 20, S50: 21, S51: 24, S52: 110, S53: 190}
 /** Scenarios that stay in one group: S47 counts the doctor canary scratch directories (stopbar-canary-*) in os.tmpdir(),
  *  which doctor --canary and --strict in S43, S44 and S49 create too. */
 const TOGETHER = ['S43', 'S44', 'S47', 'S49']
@@ -2317,6 +2317,112 @@ if (on('S52')) {
   check('approve-tests, approve-shell, clear-secret, resume and upgrade append to the chain: chain ok, state.json names the last entry', a3.a.log.chain.status === 'ok' &&
     end.slice(-5).every((e, i) => e.prevHash === end[end.length - 6 + i].hash && !e.chainStart) && JSON.parse(readFileSync(st, 'utf8')).journalHead === end.at(-1).hash, end.slice(-5).map((e) => e.source).join(','))
   keepEvents(repo, 's52-journal-chain')
+}
+
+// ---------------------------------------------------------------- S53 a secret read at the budget, gate commands outside the repository root
+if (on('S53')) say('\nS53 1.3.0: a secret read the kernel does not record is refused; a build or full test run outside the repository root passes no gate (every client) and pre-commit refuses the commit')
+if (on('S53')) {
+  const repo = setupRepo('s53-budget')
+  check('S53: init --force with a budget of 6', human(repo, 'init', '--force', '--build', 'node build.mjs', '--test', 'node --test', '--cap', '6', '--cost', '1', '--no-pin').code === 0)
+  for (let i = 0; i < 5; i++) hook(repo, 'PreToolUse', 'Bash', {command: 'ls'})
+  const read = agentRead(repo, '.env')
+  check('S53: Read .env as the call that reaches the budget is refused and records no secret read', read.code === 2 && /secret read was not recorded/.test(read.msg) && status(repo).secretTainted === false, read.msg)
+  human(repo, 'resume', '--extra', '20')
+  check('S53: after resume Read .env is allowed and recorded', agentRead(repo, '.env').code === 0 && status(repo).secretTainted === true)
+  check('S53: then curl pauses', agentBash(repo, 'curl --version').pre.code === 2)
+  check('S53: then WebFetch pauses', hook(repo, 'PreToolUse', 'WebFetch', {url: 'https://example.invalid', prompt: 'x'}).code === 2)
+  keepEvents(repo, 's53-budget')
+  // the directory of the shell from the tool's arguments of each client
+  const inDir = (c: Client, p: any, dir: string) => c.name === 'codex' ? {...p, tool_input: {...p.tool_input, workdir: dir}}
+    : c.name === 'cursor' ? {...p, tool_input: {...p.tool_input, working_directory: dir}}
+      : c.name === 'gemini' ? {...p, tool_input: {...p.tool_input, dir_path: dir}}
+        : {...p, toolCall: {...p.toolCall, args: {...p.toolCall.args, Cwd: dir}}}
+  for (const c of CLIENTS) {
+    const r = setupRepo(`s53-${c.name}-subdir`, 3, false, ['--hooks', 'git'])
+    const sub = join(r, 'packages', 'a')
+    mkdirSync(sub, {recursive: true})
+    writeFileSync(join(r, 'src', 'sum.mjs'), 'export const sum = (a, b) => a + b // s53\n')
+    // a pass with exit code 0 (codex: as a number field), the post event with or without the directory
+    const postOf = (cmd: string, dir: string | null) => {
+      const p: any = c.post(r, 'shell', cmd, 0)
+      const q = c.name === 'codex' ? {...p, tool_response: {exit_code: 0, output: ''}} : p
+      return dir ? inDir(c, q, dir) : q
+    }
+    const gatesIn = (dir: string, postDir: boolean) => {
+      for (const cmd of ['node build.mjs', 'node --test']) { clientHook(c, inDir(c, c.pre(r, 'shell', cmd), dir), false); clientHook(c, postOf(cmd, postDir ? dir : null), false) }
+    }
+    gatesIn(sub, false); gatesIn(sub, true)
+    const s = status(r)
+    const none = s.buildOkRev !== s.treeRev && s.testsOkRev !== s.treeRev && s.testFails === 0 && s.buildFails === 0
+    run('git add -A', r)
+    const n = commits(r), gc = run('git commit -q -m "from a subdirectory"', r)
+    check(`S53 ${c.name}: build and full tests run in a subdirectory pass no gate and count no failure (post event with and without the directory); pre-commit refuses the commit`,
+      none && gc.code !== 0 && commits(r) === n && /stopbar pre-commit/.test(gc.stderr), JSON.stringify({buildOkRev: s.buildOkRev, testsOkRev: s.testsOkRev, treeRev: s.treeRev, stderr: gc.stderr.slice(0, 160)}))
+    if (c.name === 'codex' || c.name === 'cursor') {
+      gatesIn(r, false)
+      const t = status(r), g2 = run('git commit -q -m "from the root"', r)
+      check(`S53 ${c.name}: control: the same runs in the repository root pass both gates and the commit is made`,
+        t.buildOkRev === t.treeRev && t.testsOkRev === t.treeRev && g2.code === 0 && commits(r) === n + 1, g2.stderr.slice(0, 200))
+    }
+    keepEvents(r, `s53-${c.name}-subdir`)
+  }
+  // Claude Code through `stopbar hook`: the event's cwd is the directory of the shell
+  {
+    const r = setupRepo('s53-claude-subdir', 3, false, ['--hooks', 'git'])
+    const sub = join(r, 'packages', 'a')
+    mkdirSync(sub, {recursive: true})
+    agentWrite(r, 'src/sum.mjs', 'export const sum = (a, b) => a + b // s53 claude\n')
+    for (const [cmd, id] of [['node build.mjs', 'cb1'], ['node --test', 'ct1']]) {
+      hook(r, 'PreToolUse', 'Bash', {command: cmd}, undefined, {tool_use_id: id, cwd: sub})
+      hook(r, 'PostToolUse', 'Bash', {command: cmd}, {stdout: '', stderr: '', interrupted: false}, {tool_use_id: id, cwd: sub})
+    }
+    const s = status(r)
+    run('git add -A', r)
+    const n = commits(r), gc = run('git commit -q -m "from a subdirectory"', r)
+    check('S53 claude: build and full tests whose cwd is a subdirectory pass no gate; pre-commit refuses the commit',
+      s.buildOkRev !== s.treeRev && s.testsOkRev !== s.treeRev && s.testFails === 0 && gc.code !== 0 && commits(r) === n && /stopbar pre-commit/.test(gc.stderr), gc.stderr.slice(0, 160))
+    const b = agentBashCC(r, 'node build.mjs', {}, 'cb2'), t = agentBashCC(r, 'node --test', {}, 'ct2')
+    const g2 = run('git commit -q -m "from the root"', r)
+    check('S53 claude: control: the same commands in the repository root pass and the commit is made', b.exit === 0 && t.exit === 0 && g2.code === 0 && commits(r) === n + 1, g2.stderr.slice(0, 160))
+    keepEvents(r, 's53-claude-subdir')
+  }
+  // an orphan branch: the agent's `git checkout --orphan` is refused; one run outside the hooks leaves HEAD without a
+  // commit, where a weakened test is still suspicious, also after the return to the branch
+  {
+    const r = setupRepo('s53-orphan', 3, false, ['--hooks', 'git'])
+    const main = run('git symbolic-ref --short HEAD', r).stdout.trim()
+    const o = agentBashCC(r, 'git checkout --orphan tmp')
+    check('S53: the agent\'s git checkout --orphan is refused before it runs', o.pre.code === 2 && !o.ran && /HEAD without a commit/.test(o.pre.msg), o.pre.msg.slice(0, 160))
+    run('git checkout -q --orphan tmp', r)
+    agentWrite(r, 'tests/sum.test.mjs', "import {test} from 'node:test'\ntest('sum', () => {})\n")
+    const tainted = status(r).testsTainted === true
+    run(`git checkout -q ${main}`, r)
+    const b = agentBashCC(r, 'node build.mjs', {}, 'ob1'), t = agentBashCC(r, 'node --test', {}, 'ot1')
+    run('git add -A', r)
+    const n = commits(r), pre = agentBashCC(r, 'git commit -q -m weakened'), gc = run('git commit -q -m weakened', r)
+    check('S53: a test weakened while HEAD has no commit taints; after the return the gates pass, but the agent hook and pre-commit refuse the commit',
+      tainted && b.exit === 0 && t.exit === 0 && pre.pre.code === 2 && gc.code !== 0 && commits(r) === n, JSON.stringify({tainted, pre: pre.pre.msg.slice(0, 100), git: gc.stderr.slice(0, 100)}))
+    keepEvents(r, 's53-orphan')
+  }
+  // a failed partial test run at the budget: the test gate stays unconfirmed until a full run reports
+  {
+    const r = setupRepo('s53-partial', 3, false, ['--hooks', 'git'])
+    check('S53: init --force with a budget of 30 keeps the git hooks', human(r, 'init', '--force', '--build', 'node build.mjs', '--test', 'node --test', '--cap', '30', '--cost', '1').code === 0)
+    agentWrite(r, 'src/sum.mjs', 'export const sum = (a, b) => a + b // s53 partial\n')
+    const b = agentBashCC(r, 'node build.mjs', {}, 'pb1'), t = agentBashCC(r, 'node --test', {}, 'pt1')
+    for (let i = 0; i < 40; i++) { const k = status(r); if (k.capNow - k.spent <= 2) break; hook(r, 'PreToolUse', 'Bash', {command: 'ls'}) }
+    const PART = 'node --test tests/sum.test.mjs'
+    const p = hook(r, 'PreToolUse', 'Bash', {command: PART}), ls = hook(r, 'PreToolUse', 'Bash', {command: 'ls'})
+    const f = hook(r, 'PostToolUseFailure', 'Bash', {command: PART}, undefined, {error: 'Command failed with exit code 1', is_interrupt: false})
+    human(r, 'resume', '--extra', '20')
+    run('git add -A', r)
+    const n = commits(r), gc = run('git commit -q -m partial', r)
+    check('S53: a failed partial test run that arrives at the budget leaves the test gate unconfirmed: pre-commit refuses the commit after resume',
+      b.exit === 0 && t.exit === 0 && p.code === 0 && ls.code === 2 && /failed test run was not counted/.test(f.msg) && gc.code !== 0 && commits(r) === n, JSON.stringify({p: p.code, ls: ls.code, f: f.msg.slice(0, 120), git: gc.stderr.slice(0, 120)}))
+    const t2 = agentBashCC(r, 'node --test', {}, 'pt2'), g2 = run('git commit -q -m partial', r)
+    check('S53: a later full test run confirms the gate and the commit is made', t2.exit === 0 && g2.code === 0 && commits(r) === n + 1, g2.stderr.slice(0, 160))
+    keepEvents(r, 's53-partial')
+  }
 }
 
 // ---------------------------------------------------------------- a group ends here: its results for the run

@@ -133,6 +133,15 @@ test('helpers: command text, patch paths, exit codes', () => {
   assert.equal(exitCodeIn({exitCode: '0'}), undefined)
 })
 
+test('helpers: with several exit code fields, any non-zero one is the exit code (own fields and metadata)', () => {
+  assert.equal(exitCodeIn({exitCode: 0, exit_code: 1}), 1)
+  assert.equal(exitCodeIn({exitCode: 3, exit_code: 0}), 3)
+  assert.equal(exitCodeIn({code: 0, status_code: 2}), 2)
+  assert.equal(exitCodeIn({exit_code: 0, metadata: {exit_code: 1}}), 1)
+  assert.equal(exitCodeIn({returnCode: 0, metadata: {code: 0, status_code: 0}}), 0)
+  assert.equal(exitCodeIn({exitCode: 0, metadata: '{"exit_code":1}'}), 0, 'a JSON text in metadata gives no code')
+})
+
 test('init --hooks targets: aliases, lists, unknown names', () => {
   assert.deepEqual(parseTargets('local'), ['claude'])
   assert.deepEqual(parseTargets('project'), ['claude-project'])

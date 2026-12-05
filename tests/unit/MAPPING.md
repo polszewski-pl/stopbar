@@ -28,6 +28,13 @@ after the split). The case code moved section by section without a change; the h
 | withLock, a hook process killed between the state write and its log entry, atomicWrite retry: 3 cases | lock-crash-rename.test.ts | the real process for the dead lock owner, the crash between state and log, the rename retry on Windows |
 | E2E: group k (…) ran all its scenarios | tests/e2e.ts | one check per scenario group of the parallel run |
 | E2E: group k: exit code … is that of its result | tests/e2e.ts | one check per group process: an error after it wrote group-k.json is no pass |
+| kernel: for COMMIT, decision ALLOW holds exactly when commitExecuted; no other op executes a commit | kernel-v3.test.ts | the laws L1 and L2.1 speak of commitExecuted, the hooks act on decision: every sequence of up to 4 steps from a set of 16 requests (two parameter sets) and 2000 random sequences of 12 steps from a fixed seed |
+| budget: a secret read (Read file_path) that the kernel does not record is refused, and logged | kernel-v3-wiring.test.ts | kills W22 (a secret read at the budget reaches the client unrecorded) |
+| codex: a full test run outside the repository root passes no gate, with or without a run id and a directory in the post event | adapter-ids.test.ts | kills W23 (a gate command counts whatever directory it runs in) |
+| a test weakened while HEAD has no commit but the repository has one taints; in a repository without a commit a test file stays new | repo-snapshot-hook.test.ts | kills W24 (with HEAD without a commit every changed test is new) |
+| budget: a failed partial test run that the kernel does not count leaves the test gate unconfirmed, so the earlier full pass allows no commit | kernel-v3-wiring.test.ts | kills W25 (a failed partial run at the budget leaves the full pass in place) |
+| codex: a full test run in the repository root passes the gate; a failure outside the root then counts nothing | adapter-ids.test.ts | kills W26 (the run id of a gate command outside the root is not closed, so its result without the directory leaves the gate unconfirmed); 27 wrapper mutants in all (W01–W27) |
+| HEAD without a commit and a failing `git rev-list` (a broken ref): the history counts as existing, so a new test file is suspicious | repo-snapshot-hook.test.ts | kills W27 (a failing `git rev-list` counts as no history) |
 
 ## Cases
 

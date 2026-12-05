@@ -4,7 +4,8 @@
 // {"decision": "continue", "reason"} keeps the agent working. Tool names are the lower-cased step types.
 // Run id: none is passed (1.3.0). toolCall.id is not known to be unique across turns, and an id that repeats would let a
 // late result pass a newer run; gate results of the agent's shell stay unconfirmed and `stopbar run build|test` records them.
-import {type Adapter, str, byName, commandText, edit, json, make, outbound, pathsOf, read, shell, type ToolClass} from './types.ts'
+// Shell directory (since 1.3.0): toolCall.args.Cwd, relative to cwd; that the shell runs there is [teza].
+import {type Adapter, str, byName, commandText, edit, json, make, outbound, pathsOf, read, shell, shellDirIn, type ToolClass} from './types.ts'
 
 // names seen in a live Antigravity CLI 1.5.18 session (write_file with Path) plus the step types of its hooks spec
 const EDIT = new Set(['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'sed_file', 'notebook_edit', 'code_action',
@@ -29,11 +30,11 @@ export const antigravity: Adapter = {
     const cwd = typeof i.cwd === 'string' && i.cwd ? i.cwd : Array.isArray(i.workspacePaths) ? i.workspacePaths[0] : undefined
     const call = (i.toolCall ?? {}) as Record<string, unknown>
     const args = (call.args && typeof call.args === 'object' ? call.args : {}) as Record<string, unknown>
-    if (ev === 'PreToolUse') return {kind: 'pre-tool', event: make('antigravity', i, ev, {hook_event_name: 'PreToolUse', cwd, ...tool(String(call.name ?? ''), args)}, {tool: str(call.name)})}
+    if (ev === 'PreToolUse') return {kind: 'pre-tool', event: make('antigravity', i, ev, {hook_event_name: 'PreToolUse', cwd, ...tool(String(call.name ?? ''), args)}, {tool: str(call.name), shellDir: shellDirIn(args.Cwd)})}
     if (ev === 'PostToolUse') {
       const failed = typeof i.error === 'string' ? i.error.length > 0 : !!i.error
       return {kind: failed ? 'post-tool-failure' : 'post-tool', event: make('antigravity', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse', cwd,
-        ...tool(String(call.name ?? ''), args), tool_response: failed ? {error: i.error} : {}}, {tool: str(call.name)})}
+        ...tool(String(call.name ?? ''), args), tool_response: failed ? {error: i.error} : {}}, {tool: str(call.name), shellDir: shellDirIn(args.Cwd)})}
     }
     if (ev === 'Stop') return {kind: 'stop', event: make('antigravity', i, ev, {hook_event_name: 'Stop', cwd, stop_hook_active: i.continuationActive === true})}
     return {kind: 'other', event: null}

@@ -20,6 +20,8 @@ set another one with `stopbar init --cli "<cmd>"`.
 - Run `buildCmd` and `fullTestCmd` exactly as configured: the same text, alone, in the foreground. Do not add `;`,
   `&&`, `||`, `|`, `>`, `2>&1` or `tail`, and do not run them in the background. A changed or chained command is not
   recorded as a gate.
+- Run the gate commands from the repository root. Since 1.3.0 a gate command in another directory (the shell's
+  working directory, or the directory argument of the shell tool) is not recorded as a gate and counts no failure.
 - A gate that runs longer than 10 minutes: run `<cli> run build` or `<cli> run test`. This form can run in the
   background. Stopbar records the real exit status when the process ends and discards it if the tree changed.
 - Always use `<cli> run build|test` when the config has `requireRun: true` (`--require-run`) and when you are Codex

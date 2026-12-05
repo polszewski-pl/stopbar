@@ -1,7 +1,7 @@
 // Repository discovery without spawning git, the git runner, and the content hash of the working tree.
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {copyFileSync, type Dirent, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {copyFileSync, type Dirent, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {dirname, isAbsolute, join, resolve} from 'node:path'
 
@@ -12,11 +12,21 @@ export class FailClosed extends Error {
 
 export type Repo = {root: string; gitDir: string; stateDir: string}
 
+/** A Git Bash style path /c/x on Windows means C:/x; any other path is returned as it is. */
+export const nativePath = (p: string) => (process.platform === 'win32' ? p.replace(/^\/([a-zA-Z])(\/|$)/, '$1:/') : p)
+
+/** Is `dir` the working tree root `root`? Both sides go through the same function: a Git Bash path read as a Windows
+ *  path, symbolic links and Windows short names resolved (realpathSync.native), case ignored on Windows. A directory
+ *  that does not exist is not the root. No git process (since 1.3.0). */
+export function isRepoRoot(root: string, dir: string): boolean {
+  const real = (p: string) => { const r = realpathSync.native(resolve(nativePath(p))); return process.platform === 'win32' ? r.toLowerCase() : r }
+  try { return real(root) === real(dir) } catch { return false }
+}
+
 /** Walks up from `cwd` to the first directory with `.git` (a directory, or a file `gitdir: ...` for worktrees and
  *  submodules). Pure file system: no git process in PreToolUse. */
 export function findRepo(cwd: string): Repo {
-  // Git Bash style /c/x on Windows means C:/x
-  if (process.platform === 'win32') cwd = cwd.replace(/^\/([a-zA-Z])(\/|$)/, '$1:/')
+  cwd = nativePath(cwd)
   let dir = resolve(cwd)
   for (;;) {
     const dotGit = join(dir, '.git')
@@ -510,17 +520,29 @@ export function diffEntries(a: Entries, b: Entries): {status: string; path: stri
 const refFailed = (ref: string) => new FailClosed(`baseRef ${JSON.stringify(ref)} could not be resolved in git`,
   'a human restores the ref or runs `stopbar init --force ... --base-ref <ref>`')
 
+/** The entries of a reference tree. `headWithoutCommit` (since 1.3.0): HEAD did not resolve although the repository has
+ *  a commit (a branch from `git checkout --orphan`), so the empty listing does not mean that a path is new. */
+export type RefEntries = Entries & {headWithoutCommit?: true}
+
+/** Does the repository have any commit, on a ref, in a reflog or as the HEAD of another worktree? One git process; an
+ *  error counts as yes. */
+function hasCommit(root: string): boolean {
+  try { return git(root, ['rev-list', '-n', '1', '--all', '--reflog']).trim() !== '' } catch { return true }
+}
+
 /** `git ls-tree -r` of `ref` as entries (path -> "<mode> <oid>", leading zeros of the mode dropped as in the index).
  *  `paths` limits the listing (literal pathspecs); null lists the whole tree. One git process.
- *  A ref that does not resolve: HEAD (no commit yet) = empty tree; any other ref fails closed. */
-function lsTree(root: string, ref: string, paths: string[] | null): Entries {
-  const out: Entries = new Map()
+ *  A ref that does not resolve: HEAD in a repository without a commit = empty tree; HEAD without a commit in a repository
+ *  with one = empty tree marked headWithoutCommit (a second git process, on this path only); any other ref fails closed. */
+function lsTree(root: string, ref: string, paths: string[] | null): RefEntries {
+  const out: RefEntries = new Map()
   let raw: string
   try {
     raw = git(root, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-tree', '-r', '-z', '--full-tree', ref, ...(paths ? ['--', ...paths] : [])])
   } catch {
-    if (ref === 'HEAD') return out
-    throw refFailed(ref)
+    if (ref !== 'HEAD') throw refFailed(ref)
+    if (hasCommit(root)) out.headWithoutCommit = true
+    return out
   }
   for (const rec of raw.split('\0')) {
     const m = /^(\d+) \w+ ([0-9a-f]+)\t(.*)$/s.exec(rec)
@@ -531,7 +553,7 @@ function lsTree(root: string, ref: string, paths: string[] | null): Entries {
 
 /** The entries of `paths` in `ref` (path -> "<mode> <oid>"; a path missing from the map is not in `ref`).
  *  One git process, called only when test files or test config changed. Non-HEAD ref that does not resolve: FailClosed. */
-export function refEntries(root: string, ref: string, paths: string[]): Entries {
+export function refEntries(root: string, ref: string, paths: string[]): RefEntries {
   return paths.length ? lsTree(root, ref, paths) : new Map()
 }
 

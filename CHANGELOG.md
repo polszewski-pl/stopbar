@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.3.0] (2026-12-04)
+## [1.3.0] (2026-12-05)
 
 The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c...`): a human `CLEAR_SECRET` step, and
 `approve-tests` approves the current suspicious revision (the count of suspicious edits) instead of a tree revision.
@@ -44,8 +44,8 @@ client's schema, binaries or documentation that no live session has confirmed: a
   and `--stdin`), `git branch -f|--force|-C|-M`, `git checkout -B`, `git switch -C`, `git symbolic-ref` and a
   `git reset` to another commit could point a branch at a commit that never passed the commit gate. `git reset
   --soft HEAD~N|HEAD^`, a reset to `HEAD`, index and path resets and `-p` stay allowed. Without `--base-ref`, a test
-  file added in the commits that a `git reset --soft` takes back is a new test for Stopbar (SECURITY.md, Known
-  limits).
+  file that is not in the commit `HEAD` moves to (`git reset --soft HEAD~N`, `git switch -c <branch> HEAD~N`, a
+  checkout of an older commit) is a new test for Stopbar (SECURITY.md, Known limits).
 - **Security fix: `$(git rev-parse --git-dir)` and similar substitutions read as `.git` (affected: 1.0.0–1.2.3).**
   `rm -rf "$(git rev-parse --git-dir)/stopbar"` passed the self-protection; it is blocked like `rm -rf .git/stopbar`.
 - **Security fix: a commit that reads a secret file is blocked (affected: 1.0.0–1.2.3).** `git commit -F|--file|-t|
@@ -74,6 +74,31 @@ client's schema, binaries or documentation that no live session has confirmed: a
   times out, exits with a code other than 0 and 2 or prints invalid JSON counts as exit 2 (read from the hook schema in
   the binaries, to be confirmed in a live session). Claude Code ignores the field on Stop, so the Stop hook does not
   carry it. Other entries of the settings file stay as they are. `claude-hooks.example.json` carries the field too.
+- **Security fix: a secret read at the budget is refused (affected: 1.0.0–1.2.3).** When the call of a secret read
+  (Read, Grep, Glob, LS) reached the budget, the kernel did not record the read, but the hook let it run; after
+  `stopbar resume` risky and outbound calls did not pause. Such a read is now refused with exit 2 when "a secret was
+  read" is still off after its step, and the message names `stopbar resume --extra <n>`. A shell command that reads a
+  secret at the budget was paused before too, with the general budget message. Seen by running 1.2.3; SECURITY.md,
+  Fixed vulnerabilities.
+- **Security fix: a gate command counts only from the repository root (affected: 1.0.0–1.2.3; [teza]).** A build or
+  full test command in a subdirectory passed the gate of the repository. The directory comes from the tool's
+  arguments (Codex CLI `workdir`, Cursor `working_directory`, Gemini CLI `dir_path`, Antigravity CLI `Cwd`), else the
+  event's `cwd` (Cursor: else `workspace_roots[0]`; Antigravity CLI: else `workspacePaths[0]`), else the hook
+  process. **[teza]** That the shell runs in that directory, also in the `cwd` of a Claude Code event, is not
+  confirmed by a live session. Outside the root the command passes no gate and counts no failure. The note to run it
+  from the root or to use `stopbar run build|test` reaches the agent in a result event that shows the directory
+  (not through Antigravity CLI); in `PreToolUse` it comes with exit 0, which the other adapters drop and which Claude
+  Code does not show to the agent (**[teza]**; SECURITY.md, Known limits).
+  Seen by running 1.2.3 with Claude Code payloads.
+- **Security fix: a test changed on an orphan branch taints (affected: 1.0.0–1.2.3).** Without `--base-ref`, after
+  `git checkout --orphan` every test counted as new, so a weakened test did not taint. When `HEAD` has no commit but
+  the repository has one, every changed test is now suspicious; `git checkout --orphan` and `git switch --orphan` are
+  blocked. A repository without any commit behaves as before. Seen by running 1.2.3. The block checks the text of the
+  command: an `--orphan` in a variable or a script, followed by the removal of every branch and reflog, still makes a
+  changed test new; `--base-ref` with a commit SHA closes this (SECURITY.md, Known limits).
+- **Security fix: a failed partial test run at the budget leaves the test gate unconfirmed (affected: 1.0.0–1.2.3).**
+  A failure of another test command that arrived while the session was halted or at its budget was not counted, and
+  after `stopbar resume` the earlier full pass allowed the commit. Seen by running 1.2.3.
 - **Redacted secret trigger in `events.jsonl`.** A `READ_SECRET` entry carries `taintTrigger` (`pattern` from
   `config.json` or `env:*`, `target`, `tool`, `via` file/command/env, the input `field`). The target, also in the
   `secret` field read by `status` and `attest`, is redacted: a path in the repository relative to it, any other path or
@@ -120,6 +145,9 @@ client's schema, binaries or documentation that no live session has confirmed: a
   recorded.
 - **Cursor `postToolUse` needs an exit code.** A gate passes only with exit code 0 in `tool_output`; a result without
   one is not recorded and keeps the run open, as for Codex CLI.
+- **Exit code fields that disagree.** When several number fields of a result carry an exit code (`exitCode`,
+  `exit_code`, `returnCode`, `code`, and in the adapters also `status_code` and the `metadata` object), any non-zero
+  one is the exit code: a field with 0 cannot hide a failure in another.
 - **`stopbar run` after an interrupt.** Ctrl+C (SIGINT, on Windows `STATUS_CONTROL_C_EXIT`) records no result and no
   failure, and the CLI exits 130: the gate is as it was before the run (unconfirmed if it was unconfirmed then). It
   exits 2 when the hook call that should set the interrupt aside fails; the gate then stays unconfirmed. A command
@@ -161,8 +189,10 @@ client's schema, binaries or documentation that no live session has confirmed: a
 
 ### Tests
 
-- The suite is rebuilt by behaviour. 21 wrapper mutants (W01–W21) each re-create a bug found in an earlier review,
+- The suite is rebuilt by behaviour. 27 wrapper mutants (W01–W27) each re-create a bug found in an earlier review,
   and the test each one names must fail on it (`tests/wrapper-mutants.ts`).
+- A unit test checks that for `COMMIT` the kernel output `decision` is `ALLOW` exactly when `commitExecuted` is true
+  (`tests/unit/kernel-v3.test.ts`): the laws L1 and L2.1 speak of `commitExecuted`, the hooks act on `decision`.
 - GuardFall regression suite (`tests/unit/guardfall.test.ts`): quote splicing, global options, one-off aliases,
   dynamic subcommands, chains and substitutions, the no-commit flags, and git commands that only name `merge` or
   `cherry-pick` as data.

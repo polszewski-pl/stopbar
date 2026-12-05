@@ -3,7 +3,8 @@
 // invalid JSON on stdout counts as "allow". Stopbar exits 2 for every block and fail-closed error.
 // Run id: none known in BeforeTool and AfterTool, so none is passed: gate results of the agent's shell stay unconfirmed and
 // `stopbar run build|test` records them.
-import {type Adapter, str, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, outbound, pathsOf, read, shell, type ToolClass, withExitCode} from './types.ts'
+// Shell directory (since 1.3.0): tool_input.dir_path, relative to cwd; that the shell runs there is [teza].
+import {type Adapter, str, byName, commandText, edit, errorFlagOf, exitInfoIn, json, make, outbound, pathsOf, read, shell, shellDirIn, type ToolClass, withExitCode} from './types.ts'
 
 const UNIQUE = new Set(['BeforeTool', 'AfterTool', 'BeforeAgent', 'AfterAgent', 'BeforeModel', 'AfterModel', 'BeforeToolSelection', 'PreCompress', 'Notification'])
 
@@ -26,7 +27,7 @@ export const gemini: Adapter = {
   detect: (i) => typeof i.hook_event_name === 'string' && (UNIQUE.has(i.hook_event_name) || (typeof i.timestamp === 'string' && /^Session(Start|End)$/.test(i.hook_event_name))),
   normalize(i) {
     const ev = String(i.hook_event_name), ti = (i.tool_input && typeof i.tool_input === 'object' ? i.tool_input : {}) as Record<string, unknown>
-    if (ev === 'BeforeTool') return {kind: 'pre-tool', event: make('gemini', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...tool(String(i.tool_name ?? ''), ti)}, {tool: str(i.tool_name)})}
+    if (ev === 'BeforeTool') return {kind: 'pre-tool', event: make('gemini', i, ev, {hook_event_name: 'PreToolUse', cwd: str(i.cwd), ...tool(String(i.tool_name ?? ''), ti)}, {tool: str(i.tool_name), shellDir: shellDirIn(ti.dir_path)})}
     if (ev === 'AfterTool') {
       // a failure: the error field, or a non-zero number field of the result (exitInfoIn); since 1.3.0 the "Exit Code:"
       // line in llmContent or returnDisplay is text the command can write, so it is neither a failure nor a pass
@@ -34,7 +35,7 @@ export const gemini: Adapter = {
       const x = exitInfoIn(r), code = x?.code
       const failed = !!r.error || (code !== undefined && code !== 0)
       return {kind: failed ? 'post-tool-failure' : 'post-tool', event: make('gemini', i, ev, {hook_event_name: failed ? 'PostToolUseFailure' : 'PostToolUse', cwd: str(i.cwd),
-        ...tool(String(i.tool_name ?? ''), ti), ...errorFlagOf(i), tool_response: x === undefined ? r : withExitCode(x)}, {tool: str(i.tool_name)})}
+        ...tool(String(i.tool_name ?? ''), ti), ...errorFlagOf(i), tool_response: x === undefined ? r : withExitCode(x)}, {tool: str(i.tool_name), shellDir: shellDirIn(ti.dir_path)})}
     }
     if (ev === 'AfterAgent') return {kind: 'stop', event: make('gemini', i, ev, {hook_event_name: 'Stop', cwd: str(i.cwd), stop_hook_active: i.stop_hook_active === true})}
     return {kind: 'other', event: null}

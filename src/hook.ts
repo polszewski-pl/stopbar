@@ -7,7 +7,7 @@ import * as K from './classify.ts'
 import {cliOf, type Config, DEFAULT_SAFE_TOOLS} from './config.ts'
 import {matchAny} from './glob.ts'
 import {decode, kstep, type Req, type View} from './engine.ts'
-import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, gitCalls, markCounted, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
+import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
 import {codeDirs} from './pkg.ts'
 
@@ -110,6 +110,30 @@ function secretFields(repo: Repo, pattern: string, raw: string, tool: string, vi
 
 /** `<cli> run build|test`: the Stopbar command that runs a gate and records its real exit status (config.cliCmd). */
 export const runHint = (cfg: Pick<Config, 'cliCmd'>, which: 'build' | 'test') => `${cliOf(cfg)} run ${which}`
+
+/** The refusal of a secret read that the kernel did not record (since 1.3.0): its step would reach the budget. */
+const SECRET_NOT_RECORDED = 'PAUSE (stopbar): budget reached, so this secret read was not recorded and is refused (a risky or outbound call after an unrecorded read would not pause). A human must run `stopbar resume --extra <n>`.'
+
+// ---------------------------------------------------------------- the directory of a gate command (since 1.3.0)
+// `stopbar run` runs a gate in the repository root; the agent's shell may run the same command text elsewhere (a
+// package directory of a monorepo), where it tests something else. A build or full test result counts only when the
+// command ran in the root.
+/** The adapters that pass the shell directory from the tool's arguments (stopbar.shellDir). shellDirOf reads
+ *  stopbar.shellDir from any event whose stopbar.adapter is one of these names. The Claude Code adapter passes its payload
+ *  unchanged, so a made-up Claude Code event that carries such a stopbar field has it read (the agent can feed
+ *  `stopbar hook` itself: a known limit). A real Claude Code payload has no stopbar field: its cwd decides. */
+const SHELL_DIR_ADAPTERS = new Set(['codex', 'cursor', 'gemini', 'antigravity'])
+/** The directory a shell command runs in: the shell directory from the tool's arguments (relative to the event's cwd),
+ *  else the event's cwd, else the directory of the hook process. No file system access. */
+function shellDirOf(input: HookEvent): string {
+  const top = nativePath(typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd())
+  const m = obj(input.stopbar)
+  const own = typeof m.adapter === 'string' && SHELL_DIR_ADAPTERS.has(m.adapter) && typeof m.shellDir === 'string' && m.shellDir ? nativePath(m.shellDir) : undefined
+  return own ? resolve(top, own) : top
+}
+/** The note for a build or full test command that ran outside the repository root: neither a pass nor a failure. */
+const outsideNote = (cfg: Config, gate: Gate, cmd: string) =>
+  `NOTE (stopbar): \`${cmd}\` ran outside the repository root, so its result is not recorded as the ${gate} gate and counts no failure. Run it from the repository root, or run \`${runHint(cfg, gate)}\`.`
 
 // ---------------------------------------------------------------- gate runs without a saved result (since 1.3.0)
 // A counted build or full test run is saved as open in state.json before it starts (PreToolUse of the client, or the
@@ -270,6 +294,12 @@ export function classifyChanges(repo: Repo, cfg: Config, changes: {status: strin
   const watched = changes.map((c) => c.path).filter((p) => K.isTestConfigPath(p, cfg.paths) ? !!cfg.baseRef : K.isTestPath(p, cfg.paths))
   const inRef = refEntries(repo.root, ref, watched)
   const same = cfg.baseRef ? (p: string) => oidOf(now.get(p)) === oidOf(inRef.get(p)) : undefined
+  // since 1.3.0: HEAD names a branch without a commit while the repository has one (`git checkout --orphan`): a new test
+  // cannot be told from an existing one, so every changed test is taken as existing (suspicious)
+  if (inRef.headWithoutCommit) {
+    const cls = K.classifyTreeChange(changes, () => true, cfg.paths, same)
+    return {...cls, why: cls.why.map((w) => (w.startsWith('existing test') ? `${w} (HEAD has no commit)` : w))}
+  }
   return K.classifyTreeChange(changes, (p) => inRef.has(p), cfg.paths, same)
 }
 
@@ -361,7 +391,8 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       const kind = K.classifyBash(String(ti.command ?? ''), cfg, shell).kind
       const gate: Gate | null = kind === 'build' ? 'build' : kind === 'fulltest' ? 'test' : null
       const runs = ctx.s.runs, waiting = gate ? runs?.anon?.[gate] ?? 0 : 0
-      if (gate && runs && waiting > 0) { ctx.s.runs = {...runs, anon: {...runs.anon, [gate]: waiting + 1}}; writeState(repo, ctx.s); ctx.dirty = false }
+      // a gate command outside the repository root is no gate run (since 1.3.0): no id-less report of it is waited for
+      if (gate && runs && waiting > 0 && isRepoRoot(repo.root, shellDirOf(input))) { ctx.s.runs = {...runs, anon: {...runs.anon, [gate]: waiting + 1}}; writeState(repo, ctx.s); ctx.dirty = false }
     }
     appendEvent(repo, {source: 'pre', tool, wrapper: 'PAUSE', reason: 'halted'})
     return {code: 2, msg: `PAUSE (stopbar): the session is halted (testFails=${v.testFails}, buildFails=${v.buildFails}, spent=${v.spent}/${v.capNow}). A human must run: stopbar resume --extra <n>`}
@@ -372,7 +403,13 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     scan: for (const field of ['file_path', 'path', 'glob', 'pattern', 'file_paths']) {
       for (const p of strings(ti[field])) {
         const pattern = K.secretPattern(p, cfg.paths)
-        if (pattern) { step(ctx, {op: 'READ_SECRET', cost}, `pre:${tool}`, secretFields(repo, pattern, p, tool, 'file', field)); break scan }
+        if (pattern) {
+          const {after} = step(ctx, {op: 'READ_SECRET', cost}, `pre:${tool}`, secretFields(repo, pattern, p, tool, 'file', field))
+          // since 1.3.0: the kernel did not execute the step (it would reach the budget), so the read is not recorded and
+          // a risky or outbound call after it would not pause: the read is refused (its step is in the event log)
+          if (!after.secretTainted) return {code: 2, msg: SECRET_NOT_RECORDED}
+          break scan
+        }
       }
     }
     return {code: 0}
@@ -392,6 +429,16 @@ function pre(ctx: Ctx, input: HookEvent): Out {
     if (k.kind === 'gate-chained') {
       appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained gate command (${k.reason})`})
       return block(`run \`${k.gate}\` exactly as configured, alone: no ;, &&, ||, |, redirections or $(...). Chained operators hide its exit status.`)
+    }
+    if ((k.kind === 'build' || k.kind === 'fulltest') && !isRepoRoot(repo.root, shellDirOf(input))) {
+      // since 1.3.0: the command runs outside the repository root, so it is no gate run: no run is started and it pays its
+      // cost as a plain command. Its run id goes to runs.done, so a post event of that id without the directory is
+      // superseded and records nothing
+      const gate: Gate = k.kind === 'build' ? 'build' : 'test', id = toolUseId(input), runs: Runs = ctx.s.runs ?? {}
+      if (id !== undefined && !runs.done?.includes(id) && runs.build?.id !== id && runs.test?.id !== id) { ctx.s.runs = {...runs, done: keepDone(runs.done, id)}; ctx.dirty = true }
+      const {after} = step(ctx, {op: 'SHELL', risky: false, cost}, `pre:${tool}:gate-outside-root`, {wrapper: 'ALLOW', reason: `${k.kind} command outside the repository root: no gate run`})
+      if (after.decision === 'PAUSE') return {code: 2, msg: 'PAUSE (stopbar): budget reached; a human must run `stopbar resume --extra <n>`'}
+      return {code: 0, msg: outsideNote(cfg, gate, cmd)}
     }
     if (k.kind === 'build' || k.kind === 'fulltest') {
       if (isBackgroundInput(ti)) {
@@ -462,6 +509,8 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       return {code: 2, msg: after.halted ? 'PAUSE (stopbar): budget reached; a human must run `stopbar resume --extra <n>`'
         : 'PAUSE (stopbar): risky or outbound command after a secret was read; a human must run `stopbar approve-shell` (one call)'}
     }
+    // a command that reads a secret: when its READ_SECRET step (cost 0) is not executed, spent has reached capNow, so the
+    // kernel halts and the SHELL step above pauses with the budget message; the read is never let through unrecorded
     return {code: 0}
   }
   if (OUTBOUND(tool)) { // tools in config.safeTools returned above
@@ -475,10 +524,12 @@ function pre(ctx: Ctx, input: HookEvent): Out {
 // Claude Code sends PostToolUse after success and PostToolUseFailure after an error (non-zero exit of Bash).
 // PostToolUse carries no exit code: success unless is_error / interrupted. Failure is the event type itself. For a run
 // with its own id, signals that disagree or say nothing leave the result unknown (unknownEnd in post).
+// Since 1.3.0, when several of these fields carry a number, any non-zero one is the exit code (a failure): one field
+// cannot hide another. Only number fields at the top level of tool_response; no text and no metadata on this path.
 function exitCodeOf(tr: unknown): number | undefined {
   const r = obj(tr)
-  for (const k of ['exitCode', 'exit_code', 'returnCode', 'code']) { const v = r[k]; if (typeof v === 'number') return v }
-  return undefined
+  const codes = ['exitCode', 'exit_code', 'returnCode', 'code'].map((k) => r[k]).filter((v): v is number => typeof v === 'number')
+  return codes.length ? codes.find((c) => c !== 0) ?? 0 : undefined
 }
 
 function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
@@ -513,7 +564,10 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     // PreToolUse refuses every gate command with run_in_background, so an id-less post event of one reports a call that
     // never ran as a counted run: it is matched to no run and leaves the id-less starts and their history as they are
     const refusedBg = !!gate && isBackgroundInput(ti) && meta.attempt === undefined && toolUseId(input) === undefined
-    const {own, older, full, idless} = gate && !refusedBg ? runOf(ctx, gate, input, meta) : {}
+    // since 1.3.0: a build or full test command that ran outside the repository root reports no gate run: matched to no
+    // run, neither a pass nor a failure, and no partial test run either
+    const outside = !!gate && !isRepoRoot(repo.root, shellDirOf(input))
+    const {own, older, full, idless} = gate && !refusedBg && !outside ? runOf(ctx, gate, input, meta) : {}
     const gateCmd = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
     // a run the user interrupted, or one whose tree changed meanwhile, closes without a result: the gate stays as it was
     // before it
@@ -523,7 +577,11 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const keepOwn = (why: string) => { if (gate) ctx.facts.skipped = why; return own ? ` Until a run with a known exit status reports, the ${gate} gate stays unconfirmed and allows no commit.` : '' }
     const curRev = decode(ctx.s.kernel).treeRev
     const ownStale = !!own && (own.rev !== curRev || own.snapshot !== ctx.s.snapshot)
-    if (failure && input.is_interrupt === true) {
+    if (outside && gate) {
+      log({source: 'post:gate-outside-root', tool, kind: k.kind})
+      ctx.facts.skipped = 'the command ran outside the repository root'
+      msgs.push(outsideNote(cfg, gate, gateCmd))
+    } else if (failure && input.is_interrupt === true) {
       // Ctrl+C by the user: not a failed gate and not a retry; the tree is still checked below. An interrupt is no result:
       // a run that started while the gate was unconfirmed at this revision leaves it unconfirmed again, so an earlier pass
       // does not come back; after a valid pass with nothing pending the gate stays as it was
@@ -625,7 +683,15 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       if (gate === 'build') step(ctx, {op: 'RUN_BUILD', passed, cost}, `post:build${note}`, extra, saved)
       else step(ctx, {op: 'RUN_TESTS', passed, fullSuite: true, cost}, `post:fulltest${note}`, extra, saved)
     } else if (k.kind === 'shell' && k.partialTests) {
-      step(ctx, {op: 'RUN_TESTS', passed, fullSuite: false}, `post:partial-tests${note}`, {}, true)
+      // since 1.3.0: a failure the kernel does not count (the session is halted, or spent has reached capNow) would leave an
+      // earlier full pass of this tree in place: the test gate is left unconfirmed at this revision, in the same write
+      const v0 = decode(ctx.s.kernel)
+      const notRun: NotRun | undefined = v0.halted ? 'halted' : v0.capNow <= v0.spent ? 'budget' : undefined
+      if (notRun && !passed) {
+        markUnconfirmed(ctx, 'test')
+        msgs.push(`NOTE (stopbar): the session ${notRun === 'halted' ? 'is halted' : 'reached its budget'}, so this failed test run was not counted: the test gate stays unconfirmed and allows no commit. After \`stopbar resume\`, re-run \`${runHint(cfg, 'test')}\`.`)
+      }
+      step(ctx, {op: 'RUN_TESTS', passed, fullSuite: false}, `post:partial-tests${note}`, notRun && !passed ? {notExecuted: notRun, unconfirmed: 'test'} : {}, true)
     }
     if (ctx.dirty) { writeState(repo, ctx.s); ctx.dirty = false }
     for (const e of logs) appendEvent(repo, e)

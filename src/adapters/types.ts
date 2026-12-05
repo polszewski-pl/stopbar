@@ -19,7 +19,8 @@ export type Internal = {
   is_error?: boolean
   is_interrupt?: boolean
   stop_hook_active?: boolean
-  stopbar: {adapter: AdapterName; rawKeys: string[]; requireExitCode?: boolean; event: string; tool?: string}
+  /** shellDir (since 1.3.0): the directory of the shell from the tool's arguments, '' when the client gives none. */
+  stopbar: {adapter: AdapterName; rawKeys: string[]; requireExitCode?: boolean; event: string; tool?: string; shellDir?: string}
 }
 export type Normalized = {kind: Kind; event: Internal | null}
 /** What the CLI writes and returns. */
@@ -82,9 +83,12 @@ export function byName(name: string, args: Record<string, unknown> | undefined, 
   return other(name)
 }
 
+/** `shellDir` is always set ('' when the client gives none), so the hook reads the adapter's value only. */
 export function make(adapter: AdapterName, raw: Record<string, unknown>, event: string, base: Partial<Internal> & {hook_event_name: Internal['hook_event_name']}, extra: Partial<Internal['stopbar']> = {}): Internal {
-  return {...base, stopbar: {adapter, rawKeys: Object.keys(raw), event, ...extra}} as Internal
+  return {...base, stopbar: {adapter, rawKeys: Object.keys(raw), event, shellDir: '', ...extra}} as Internal
 }
+/** The shell directory from the tool's arguments (a non-empty string, maybe relative to the event's cwd), else ''. */
+export const shellDirIn = (x: unknown): string => (typeof x === 'string' ? x : '')
 
 /** The exit code of a tool result, and the flags the hook reads beside it (interrupted, is_error === true) of the result
  *  object and of its metadata object (also a JSON text: a flag can only turn a pass into an unknown result; since stage
@@ -92,7 +96,8 @@ export function make(adapter: AdapterName, raw: Record<string, unknown>, event: 
  *  hook payload after its one JSON.parse; Cursor's tool_output after the one parse in its adapter), or of its metadata
  *  object. The gate command writes the text of its result itself, so no text gives a code: no phrase such as "exit code
  *  0", no JSON in a string value, no code below result, output, llmContent or returnDisplay. Without a code the gate
- *  result is not recorded (requireExitCode) and no failure is counted. */
+ *  result is not recorded (requireExitCode) and no failure is counted. When several fields (own or in metadata) carry a
+ *  number, any non-zero one is the code: one field cannot hide a failure in another. */
 export type ExitInfo = {code: number; interrupted: boolean; isError: boolean}
 const flagsOf = (x: unknown): {interrupted: boolean; isError: boolean} => {
   let v = x
@@ -102,15 +107,13 @@ const flagsOf = (x: unknown): {interrupted: boolean; isError: boolean} => {
 }
 const isObject = (x: unknown): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x)
 const CODE_FIELDS = ['exitCode', 'exit_code', 'returnCode', 'code', 'status_code']
-const codeField = (o: Record<string, unknown>): number | undefined => {
-  for (const k of CODE_FIELDS) if (typeof o[k] === 'number') return o[k] as number
-  return undefined
-}
+const codesOf = (o: Record<string, unknown>): number[] => CODE_FIELDS.map((k) => o[k]).filter((v): v is number => typeof v === 'number')
 export function exitInfoIn(r: unknown): ExitInfo | undefined {
   if (!isObject(r)) return undefined
   const own = flagsOf(r), meta = flagsOf(r.metadata)
-  const code = codeField(r) ?? (isObject(r.metadata) ? codeField(r.metadata) : undefined)
-  return code === undefined ? undefined : {code, interrupted: own.interrupted || meta.interrupted, isError: own.isError || meta.isError}
+  const codes = [...codesOf(r), ...(isObject(r.metadata) ? codesOf(r.metadata) : [])]
+  if (!codes.length) return undefined
+  return {code: codes.find((c) => c !== 0) ?? 0, interrupted: own.interrupted || meta.interrupted, isError: own.isError || meta.isError}
 }
 /** Exit code of a tool result: a number field of the result object or of its metadata object, never text. */
 export const exitCodeIn = (r: unknown): number | undefined => exitInfoIn(r)?.code

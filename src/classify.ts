@@ -652,7 +652,8 @@ export const normGitDir = (cmd: string, shell: 'bash' | 'powershell' = 'bash') =
 
 // ---------------------------------------------------------------- branch refs moved without `git commit` (since 1.3.0)
 // `git update-ref`, a forced branch operation, `git reset` to another commit and `git symbolic-ref` put a branch tip or
-// HEAD on a commit the commit gate never checked (`git stash` + `git update-ref refs/heads/main 'stash@{0}'`). Text
+// HEAD on a commit the commit gate never checked (`git stash` + `git update-ref refs/heads/main 'stash@{0}'`); `git
+// checkout --orphan` and `git switch --orphan` leave HEAD without a commit, so new and existing tests look alike. Text
 // only, no git process: an expansion in the arguments, an abbreviated or clustered flag and a target that may be a
 // commit fail closed.
 const REF_RE_G = new RegExp(String.raw`\bgit(?:\.exe)?${GIT_GLOBALS}\s+(update-ref|branch|checkout|switch|reset|symbolic-ref)(?![\w.\-/\\])`, 'gi')
@@ -694,6 +695,16 @@ function forcedBranch(sub: string, args: string[] | null): boolean {
     if (sub === 'branch' && (clusterHas(a, 'fCM', 'u') || longIs(a, '--force', 6))) return true
     if (sub === 'checkout' && clusterHas(a, 'B', 'b')) return true
     if (sub === 'switch' && (clusterHas(a, 'C', 'c') || longIs(a, '--force-create', 9))) return true
+  }
+  return false
+}
+/** `git checkout --orphan` / `git switch --orphan` (also `--orphan=<name>` and an abbreviation down to `--or`), before a
+ *  `--`. With an expansion in the arguments (`rest` cannot be read word by word) the text decides: any `--or`. */
+function orphanBranch(args: string[] | null, rest: string): boolean {
+  if (!args) return /--or/i.test(rest)
+  for (const a of args) {
+    if (a === '--') break
+    if (longIs(a, '--orphan', 4)) return true
   }
   return false
 }
@@ -741,14 +752,16 @@ const REF_WHY = {
   branch: '`git branch -f|--force|-C|-M`, `git checkout -B` and `git switch -C` move an existing branch to another commit without `git commit`, so the commit gate never checks it; create a new branch with `git branch <name> [<start>]` or `git switch -c <name>`',
   reset: '`git reset` to this target moves the branch to a commit without `git commit`, so the commit gate never checks it (allowed: `git reset --soft HEAD~N` or `HEAD^`, a reset to HEAD, and index or path resets written as `git reset -- <path>`)',
   'symbolic-ref': '`git symbolic-ref` that writes HEAD or a branch points it at another ref without `git commit`, so the commit gate never checks it',
+  orphan: '`git checkout --orphan` and `git switch --orphan` leave HEAD without a commit, so Stopbar cannot tell an existing test from a new one; create a branch with `git switch -c <name>` or `git checkout -b <name>`',
 }
 /** The reason a command moves a branch tip or HEAD outside `git commit`, or null. */
 export function branchRefMove(t: string): string | null {
   for (const m of t.matchAll(REF_RE_G)) {
     const sub = m[1].toLowerCase()
-    const args = simpleWords(t.slice(m.index + m[0].length))
+    const rest = t.slice(m.index + m[0].length), args = simpleWords(rest)
     if (sub === 'update-ref' && updateRefMoves(args)) return REF_WHY['update-ref']
     if ((sub === 'branch' || sub === 'checkout' || sub === 'switch') && forcedBranch(sub, args)) return REF_WHY.branch
+    if ((sub === 'checkout' || sub === 'switch') && orphanBranch(args, rest)) return REF_WHY.orphan
     if (sub === 'reset' && resetMoves(args)) return REF_WHY.reset
     if (sub === 'symbolic-ref' && symbolicRefWrites(args)) return REF_WHY['symbolic-ref']
   }
