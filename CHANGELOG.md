@@ -19,14 +19,14 @@ The hooks run the runtime pinned in `.git/stopbar/runtime`. The fixes below reac
 pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x"). **[teza]** marks a statement read from a
 client's schema, binaries or documentation that no live session has confirmed: a thesis, not a verified behaviour.
 
-- **Security fix: a gate result counts only for its own run (affected: 1.0.0–1.2.3).** In the code of 1.0.0–1.2.3 a
-  pass from the event alone set the gate, also when it belonged to a run of an older tree (read from the code, not
-  reproduced on those versions). Since 1.3.0 `PreToolUse` saves the start
-  of each build or full test run with its revision and snapshot, after it synced the tree; the result counts only when
-  it pairs with that start by the client's run id or the `stopbar run` attempt. A build or full test result without a
-  run id is never recorded, neither as a pass nor as a failure; a failed partial test run needs no run id and counts
-  toward `testFails`. A result Stopbar cannot place keeps the gate unconfirmed, and an open
-  run blocks the commit. The state is written before the log and the tree sync. Details in SECURITY.md.
+- **Security fix: a gate result counts only for its own run (affected: 1.0.0–1.2.3).** In the code of 1.0.0–1.2.3 a pass
+  from the event alone set the gate, also when it belonged to a run of an older tree (read from the code, not reproduced
+  on those versions). Since 1.3.0 `PreToolUse` saves the start of each build or full test run with its revision and
+  snapshot, after it synced the tree; the result counts only when it pairs with that start by the client's run id or the
+  `stopbar run` attempt. A build or full test result without a run id is never recorded, neither as a pass nor as a
+  failure; a failed partial test run (a test runner of a fixed list) needs no run id and counts toward `testFails` when
+  the client reports the failure (SECURITY.md, Known limits). A result Stopbar cannot place keeps the gate unconfirmed,
+  and an open run blocks the commit. The state is written before the log and the tree sync. Details in SECURITY.md.
 - **Security fix: an exit code in the text of a result is no exit code (affected: 1.1.0–1.2.3).** The Codex CLI,
   Cursor and Gemini CLI adapters searched a tool result for an exit code: a phrase such as `exited with code 0` or
   `exit status 0` anywhere in a text, a text that as a whole was a JSON object, and the fields `metadata`, `result`,
@@ -49,10 +49,12 @@ client's schema, binaries or documentation that no live session has confirmed: a
   change made only in the index does not taint, also with `--base-ref` (SECURITY.md, Known limits).
 - **Security fix: `$(git rev-parse --git-dir)` and similar substitutions read as `.git` (affected: 1.0.0–1.2.3).**
   `rm -rf "$(git rev-parse --git-dir)/stopbar"` passed the self-protection; it is blocked like `rm -rf .git/stopbar`.
-- **Security fix: a commit that reads a secret file is blocked (affected: 1.0.0–1.2.3).** `git commit -F|--file|-t|
+- **Security fix: a commit that reads a secret file as its message or pathspec list is blocked (affected:
+  1.0.0–1.2.3).** `git commit -F|--file|-t|
   --template|--pathspec-from-file` and `git commit-tree -F` with a secret file passed as ordinary commits. They are
   refused before the file is read, so no secret read is recorded. `git merge -F` and `git am` with a secret file, which
-  up to 1.2.3 counted as a secret read, are commits now and refused the same way.
+  up to 1.2.3 counted as a secret read, are commits now and refused the same way. A secret file that a commit takes
+  in another way (a pathspec, `-a`, `-c commit.template=`) is not refused (SECURITY.md, Known limits).
 - **Security fix: a quoted git option value with a space no longer hides the subcommand (affected: 1.0.0–1.2.3).**
   `git -c user.name="A B" commit -m x` was an ordinary shell command for the agent hooks; it is a commit now (also for
   push, config and `-c alias.`).
@@ -153,8 +155,9 @@ client's schema, binaries or documentation that no live session has confirmed: a
   refused (`refused: revision N is not the current suspicious revision M`), so a tree revision from 1.2.x no longer
   works.
 - **Gate results need a run id.** Claude Code (`tool_use_id`), Codex CLI and the Cursor `preToolUse`/`postToolUse`
-  events pass one. Gemini CLI, Antigravity CLI and older Cursor shell events pass none, so their build and full test
-  gates pass only through `stopbar run`. The `stopbar doctor` dry run says so: a pass without a start is not
+  events pass one. Gemini CLI and older Cursor shell events pass none, and the Antigravity CLI adapter passes none
+  (its `toolCall.id` is not known to be unique across turns), so their build and full test gates pass only through
+  `stopbar run`. The `stopbar doctor` dry run says so: a pass without a start is not
   recorded.
 - **Cursor `postToolUse` needs an exit code.** A gate passes only with exit code 0 in `tool_output`; a result without
   one is not recorded and keeps the run open, as for Codex CLI.

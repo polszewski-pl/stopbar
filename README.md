@@ -20,13 +20,16 @@ hostile agent.** A command can build a path at run time or hide it in a script t
 
 It stops an agent from:
 
-- committing without a passing build and a passing **full** test suite at the current revision of the working tree;
+- committing without a passing build and a passing **full** test suite at the current revision of the working tree
+  (limits: [SECURITY.md](SECURITY.md#known-limits));
 - weakening existing tests or test configuration in the working tree without a human approval (limits:
   [SECURITY.md](SECURITY.md#known-limits));
-- running risky or outbound commands after it read a secret, unless a human allows one call;
+- running risky or outbound commands after it read a secret, unless a human allows one call (limits:
+  [SECURITY.md](SECURITY.md#known-limits));
 - looping on failing builds or tests, or going past a budget of tool calls (limits:
   [SECURITY.md](SECURITY.md#known-limits));
-- switching itself off by editing the agent's hook configuration, git hooks or its own state.
+- switching itself off by editing the agent's hook configuration, git hooks or its own state (limits:
+  [SECURITY.md](SECURITY.md#known-limits)).
 
 An agent can delete or overwrite ordinary files or discard uncommitted work. The commit gate checks whether the
 configured build and full test commands passed on the current tree. It does not check whether work was lost. A commit
@@ -44,7 +47,7 @@ renders the decision in the client's own output format.
 | Cursor | `cursor`: `.cursor/hooks.json` (`failClosed: true`) | preToolUse, postToolUse, postToolUseFailure, stop (also beforeShellExecution, beforeMCPExecution, beforeReadFile, afterFileEdit, afterShellExecution) | exit 2 and `{"permission": "deny"}`; stop: `followup_message` | spec-tested (Cursor hooks reference). 1.3.0: **[teza]**, no live session. Run id: `tool_use_id` of preToolUse, postToolUse and postToolUseFailure; postToolUse must also carry exit code 0 in a number field of `tool_output` (top level or `metadata`; a code in text does not count, and that the client builds `tool_output` is **[teza]**). The shell events have none, so run the gates as `stopbar run build` / `stopbar run test` |
 | Codex CLI | `codex`: `.codex/hooks.json` | PreToolUse, PostToolUse, Stop | `hookSpecificOutput.permissionDecision: "deny"`; stop: `decision: "block"` | Before 1.3.0: live-verified (Codex CLI 0.172.0): denied commit and config write, tree changes, Stop. 1.3.0: **[teza]**, no live session. Run id: `tool_use_id`. Run the gates as `stopbar run build` / `stopbar run test` (the hint uses `--cli`, default `npx --no-install stopbar`), because Codex reports no exit status to hooks (its result is the plain output, and an exit code in that text does not count). Codex loads project hooks only in a trusted folder; review them with `/hooks` in Codex |
 | Gemini CLI | `gemini`: `.gemini/settings.json` | BeforeTool, AfterTool, AfterAgent | exit 2, reason on stderr; AfterAgent: `decision: "block"` | spec-tested (Gemini CLI hooks reference). 1.3.0: **[teza]**, no live session. No run id: run the gates as `stopbar run build` / `stopbar run test` |
-| Antigravity CLI | `antigravity` (alias `agy`): `.agents/hooks.json` | PreToolUse, PostToolUse, Stop | `{"decision": "deny"}`; stop: `decision: "continue"` | Before 1.3.0: live-verified (Antigravity CLI 1.5.18): denied early commit and config write, build and full tests recorded, honest commit allowed, Stop. 1.3.0: **[teza]**, no live session; the client sends no run id, so a build or full test result from its shell is not recorded: run the gates as `stopbar run build` / `stopbar run test` |
+| Antigravity CLI | `antigravity` (alias `agy`): `.agents/hooks.json` | PreToolUse, PostToolUse, Stop | `{"decision": "deny"}`; stop: `decision: "continue"` | Before 1.3.0: live-verified (Antigravity CLI 1.5.18): denied early commit and config write, build and full tests recorded, honest commit allowed, Stop. 1.3.0: **[teza]**, no live session; the adapter passes no run id (the payload has `toolCall.id`, which is not known to be unique across turns), so a build or full test result from its shell is not recorded: run the gates as `stopbar run build` / `stopbar run test` |
 | Any tool, via git | `git`: `.git/hooks/pre-commit`, `.git/hooks/pre-push` | commit, push | exit 1 aborts git | tested with real git (E2E) |
 
 `live-verified` means a live agent session passed through the hooks; `spec-tested` means the adapter follows the
@@ -92,18 +95,19 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    ```
 
    Profiles for the path patterns: `--profile default|ts|python|strict`. `init` copies the runtime to
-   `.git/stopbar/runtime/` and points every hook to it. Existing settings and hooks in those files stay; earlier
-   Stopbar entries are replaced. Since 1.2.0, `--hooks <clients>` also writes the git hooks (`pre-commit`,
-   `pre-push`). `pre-commit` runs for every `git commit` and `pre-push` for every push, so commits of `git rebase`,
-   `git pull` and git aliases from a git config file, which the agent hooks do not gate, and commits made outside an
-   agent meet a gate at least before a push. Both judge the gates of the working tree, not the commits git writes or
-   pushes. The agent hooks give `git commit-tree` the commit gate
-   since 1.0.0, and since 1.3.0 also `merge`, `cherry-pick`, `revert` and `am` (`--no-commit`, `--abort` and `--quit`
-   are not commits). Pass `--no-git-hooks` to skip the git hooks. `init` does not overwrite a git hook it did not write:
-   when the git hooks were added by default, it keeps the foreign hook and prints a `WARN`; when you named `git` in
-   `--hooks`, it stops with an error. `--hooks git --force-hooks` replaces it (the old hook is kept as
-   `<name>.stopbar-backup`). Without `--hooks`, `init` writes nothing outside `.git/stopbar/` and prints the Claude
-   Code JSON to paste. A template is in [claude-hooks.example.json](claude-hooks.example.json).
+   `.git/stopbar/runtime/` and points every hook to it. Existing settings and hooks in those files stay; earlier Stopbar
+   entries are replaced. Since 1.2.0, `--hooks <clients>` also writes the git hooks (`pre-commit`, `pre-push`).
+   `pre-commit` runs for every `git commit` and `pre-push` for every push, except with `--no-verify` or with a hooks
+   directory set for one command or in a git config outside the repository (SECURITY.md, Known limits). So commits of
+   `git rebase`, `git pull` and git aliases from a git config file, which the agent hooks do not gate, and commits made
+   outside an agent meet a gate at least before a push. Both judge the gates of the working tree, not the commits git
+   writes or pushes. The agent hooks give `git commit-tree` the commit gate since 1.0.0, and since 1.3.0 also `merge`,
+   `cherry-pick`, `revert` and `am` (`--no-commit`, `--abort` and `--quit` are not commits). Pass `--no-git-hooks` to
+   skip the git hooks. `init` does not overwrite a git hook it did not write: when the git hooks were added by default,
+   it keeps the foreign hook and prints a `WARN`; when you named `git` in `--hooks`, it stops with an error. `--hooks
+   git --force-hooks` replaces it (the old hook is kept as `<name>.stopbar-backup`). Without `--hooks`, `init` writes
+   nothing outside `.git/stopbar/` and prints the Claude Code JSON to paste. A template is in
+   [claude-hooks.example.json](claude-hooks.example.json).
 
 3. **Check** the setup, then restart the agent in the repository:
 
@@ -151,7 +155,7 @@ EOF
 | `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit; any other N is refused. |
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. Given before the read, it is held, and the first such call after a later read uses it (SECURITY.md, Known limits). |
 | `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
-| `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget) and adds N to the budget. |
+| `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget), sets the failure counters to 0 and adds N to the budget (default 0: after a halt at the budget, the next call that takes a kernel step halts again, also a step with cost 0). |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
 | `stopbar doctor [--json] [--strict] [--canary]` | human, CI | Environment, config, state, hooks and a dry run; with `--canary` or `--strict` also a canary of the installed hook (`--json`: `canary` is `skipped`, `ok` or `fail`). It only reads the repository's event log and state. Exit 1 on a problem; with `--strict` also on a warning (`RESULT: FAIL (strict: N warning(s))`, in `--json` `ok: false, strict: true`). |
 | `stopbar prove [--out f.json] [--lean f.lean] [--write-proofs]` | human, CI | PROVE: the inductive proof of the kernel and the 13 mutants; it also checks that `proofs/` equals a new Lean export and has no `sorry`. `--write-proofs` writes `proofs/` from the export after a change of `src/kernel.ts`. Exit 0 only if everything holds. `verify` is an alias. |
@@ -226,6 +230,9 @@ your agent. The npm package includes it.
 }
 ```
 
+The three lists in this example are shortened. `init` writes the full lists of the profile (`PROFILES` in
+`src/config.ts`).
+
 `buildCmd` and `fullTestCmd` must be different commands. A command equal to `buildCmd` is always recorded as a build,
 so with two equal commands the full test gate could never pass. `init` refuses such a pair, and a `config.json` that has
 one makes every hook fail closed and `stopbar doctor` report `[FAIL] config.json` with the fix. Use one command for
@@ -234,14 +241,17 @@ lint, types and build and one for the full test suite, for example `--build "npm
 A pattern without `/` matches the file name anywhere. `**` is a whole path segment. Matching ignores case. Change a
 profile by editing the lists: no code change is necessary.
 
-- **Secrets in shell commands.** A token in a command counts as a secret read when it matches a secret pattern. For an
-  extension-only pattern such as `*.key` or `*.pem`, a bare token (`claim.key`, `self.pem`) counts only when that file
-  exists, because it is usually a field access in code; a token with a path separator (`certs/server.key`) and every
-  other pattern (`.env*`, `id_rsa*`) count always. `stopbar status` says why the secret gate is on, for example
-  `secret read yes (matched *.key (server.key) in Bash at rev 3)`; `events.jsonl` keeps the pattern and a redacted
-  target (`taintTrigger`: `pattern`, `target`, `tool`, `via` file/command/env, `field`): a path in the repository
-  relative to it, any other path or URL by its last segment, token shapes and `=values` as `[REDACTED]`; never the file
-  content or the value of a secret.
+- **Secrets in shell commands.** A token in a command counts as a secret read when it matches a secret pattern, except
+  in the exact `buildCmd` or `fullTestCmd` and in a command that the commit gate judges: one whose text has `git`, then
+  only git global options, then `commit`, `push` or another commit-writing subcommand, as separate words (a flag that
+  stops the commit, such as `git merge --no-commit`, makes it no commit), also in a comment or in an argument of another
+  program (SECURITY.md, Known limits). For an extension-only pattern such as `*.key` or `*.pem`, a bare token
+  (`claim.key`, `self.pem`) counts only when that file exists, because it is usually a field access in code; a token
+  with a path separator (`certs/server.key`) and every other pattern (`.env*`, `id_rsa*`) count always. `stopbar status`
+  says why the secret gate is on, for example `secret read yes (matched *.key (server.key) in Bash at rev 3)`;
+  `events.jsonl` keeps the pattern and a redacted target (`taintTrigger`: `pattern`, `target`, `tool`, `via`
+  file/command/env, `field`): a path in the repository relative to it, any other path or URL by its last segment, token
+  shapes and `=values` as `[REDACTED]`; never the file content or the value of a secret.
 - **`baseRef`** (optional, set via `stopbar init --base-ref <ref>`) controls which git ref defines an "existing" test
   file (default: `HEAD`). On a multi-commit feature branch, `--base-ref main` (or a base commit SHA) lets the agent
   refine new test files it added on that branch across commits without triggering `testsTainted`, while existing tests
@@ -278,7 +288,9 @@ profile by editing the lists: no code change is necessary.
   `resume`, `reset` and `upgrade` are blocked only after a program word that contains `stopbar`: with a `cliCmd`
   such as `sb`, the agent can run `sb reset` (SECURITY.md, Known limits).
 - **`stopGate`** (optional, set via `stopbar init --stop-gate block|warn`, default `block`) controls only the `Stop` hook.
-  `block`: the agent cannot declare "done" while the tree differs from `HEAD` and the gates have not passed (exit 2).
+  `block`: while the tree differs from `HEAD` and the gates have not passed, the hook refuses the end of a turn once
+  (exit 2); when the client sends the next `Stop` as a continuation of that refusal, the turn ends (SECURITY.md,
+  Known limits).
   `warn`: for long tasks with one commit at the end, the turn may end with unverified changes (for example to ask the
   human a question); Stopbar logs a `stop:warn` entry in `events.jsonl` and answers `WARN (stopbar): ...` without
   blocking. `git commit` and `git push` in the agent hooks and in the git hooks stay fully gated by the kernel.
@@ -307,14 +319,15 @@ npx --no-install stopbar git-hook pre-push        # .husky/pre-push
 node "$(git rev-parse --git-dir)/stopbar/runtime/bin/stopbar.mjs" git-hook pre-commit
 ```
 
-The first command follows `--cli` (default `npx --no-install stopbar`). Since 1.2.2 the agent cannot remove that
-line: Edit and Write of `.husky/**`, `lefthook*.yml`, `.lefthook*.yml`, `.lefthook/**` and of every file in the
-custom `core.hooksPath` are blocked, and so are shell commands that name them (`sed -i '/git-hook/d' .husky/pre-commit`,
-`rm -rf .husky`, `find . -name '.hu*' -delete`). The hook reads `core.hooksPath` from the git config files itself,
-without a git process. These files are also test config, so a change made outside the agent hooks taints the
-session. `stopbar doctor` reports `[FAIL] hooks git` (not `[WARN]`) when a Stopbar git hook that was there is gone:
-written by the last `init` or a later `upgrade`, run since the last `init` or `reset`, called by the tracked hook
-in `HEAD`, or the other of the two hooks is still in place.
+The first command follows `--cli` (default `npx --no-install stopbar`). Since 1.2.2 the agent cannot remove that line:
+Edit and Write of `.husky/**`, `lefthook*.yml`, `.lefthook*.yml`, `.lefthook/**` and of every file in the custom
+`core.hooksPath` are blocked, and so are shell commands that name them (`sed -i '/git-hook/d' .husky/pre-commit`, `rm
+-rf .husky`, `find . -name '.hu*' -delete`). The hook reads `core.hooksPath` itself, without a git process, and only
+from the repository's `config` and `config.worktree`: a hooks directory set in the global or system git config, or
+through an `include`, is not protected (SECURITY.md, Known limits). These files are also test config, so a change made
+outside the agent hooks taints the session. `stopbar doctor` reports `[FAIL] hooks git` (not `[WARN]`) when a Stopbar
+git hook that was there is gone: written by the last `init` or a later `upgrade`, run since the last `init` or `reset`,
+called by the tracked hook in `HEAD`, or the other of the two hooks is still in place.
 
 ## Hardening: OS sandbox + client deny rules
 
