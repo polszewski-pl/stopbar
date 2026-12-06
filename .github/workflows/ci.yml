@@ -38,6 +38,9 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
+      - name: Record macOS case-only rename and Git index timestamps
+        if: ${{ runner.os == 'macOS' && !cancelled() }}
+        run: node --test --test-reporter=spec --test-name-pattern="a case-only rename" tests/unit/repo-snapshot.test.ts
       - run: node bin/stopbar.mjs probe --target examples/bounded-queue.probe.ts --runs 50 --check-mutants --no-record --jobs 2
 
   prove:

@@ -138,10 +138,54 @@ test('changes no hook reported: edit, new file, new directory, deletion, rename,
   W(h, 'empty/dir/late.ts', 'late\n'); h.check('new file in a directory that was empty')
   rmSync(join(h.d, 'src', 'b.ts')); h.check('deleted file')
   renameSync(join(h.d, 'src', 'new.ts'), join(h.d, 'src', 'renamed.ts')); h.check('renamed file')
-  renameSync(join(h.d, 'src', 'renamed.ts'), join(h.d, 'src', 'Renamed.ts')); h.check('case-only rename')
   rmSync(join(h.d, 'README.md')); W(h, 'README.md/inner.md', 'i\n'); h.check('file replaced by a directory of the same name')
   rmSync(join(h.d, 'src', 'x'), {recursive: true}); h.check('deleted directory tree')
   W(h, 'src/a.ts', ''); h.check('emptied file')
+})
+
+test('a case-only rename matches Git and uses the cache only when the index still matches the file', (t) => {
+  const h = harness('case-only', {'README.md': 'base\n'})
+  const before = 'src/renamed.ts', after = 'src/Renamed.ts', file = join(h.d, after)
+  W(h, before, 'n\n')
+  h.check('original spelling')
+  renameSync(join(h.d, before), file)
+  settle()
+  const first = h.snap(), reference = oldSnapshot(h.d, h.old)
+  assert.equal(first.calls, 1, 'changed directory spelling requires a full refresh')
+  assert.deepEqual([...first.entries], [...reference.entries])
+  assert.equal(first.id, reference.id)
+
+  // On a case-insensitive volume Git can retain the original spelling and ctime in its index.
+  // Read the reference index after git add -A, independently of the snapshot and its watch.
+  const indexInfo = execFileSync('git', ['ls-files', '--debug', '-z', '--', ':(icase,literal)' + before], {
+    cwd: h.d, env: {...process.env, GIT_INDEX_FILE: join(h.old, 'snapshot.index')}, encoding: 'utf8',
+  }).split('\0')
+  assert.equal(indexInfo.length, 2, 'Git reports exactly one index entry for both spellings')
+  const [storedPath, fields] = indexInfo
+  assert.ok(storedPath === before || storedPath === after)
+  const ctime = /^  ctime: (\d+):(\d+)\r?$/m.exec(fields)
+  assert.ok(ctime, 'git ls-files --debug reports the ctime of the reference entry')
+  assert.deepEqual(readdirSync(join(h.d, 'src')), ['Renamed.ts'])
+  const ignoreCase = g(h.d, 'config', '--type=bool', '--default=false', '--get', 'core.ignoreCase').trim() === 'true'
+  const st = lstatSync(file, {bigint: true})
+  const fileCtime = process.platform === 'win32' ? st.birthtimeNs : st.ctimeNs
+  const indexCtime = BigInt(ctime[1]) * 1_000_000_000n + BigInt(ctime[2])
+  const alias = existsSync(join(h.d, before))
+  const staleCtime = ignoreCase && alias && storedPath === before && indexCtime !== fileCtime
+  const watch = JSON.parse(readFileSync(join(h.r.stateDir, 'snapshot.watch.json'), 'utf8'))
+  const second = h.snap()
+  assert.deepEqual([...second.entries], [...reference.entries])
+  assert.equal(second.id, reference.id)
+  const detail = `calls=${second.calls}, ignoreCase=${ignoreCase}, alias=${alias}, index=${storedPath}, disk=${after}, ctime(index/file)=${indexCtime}/${fileCtime}, watch=${watch.pending ? 'pending' : watch.mark}`
+  assert.equal(second.calls, staleCtime ? 1 : 0, detail)
+  t.diagnostic(detail)
+  if (second.calls === 0) assertNoGitChange(h.d, h.r, second.entries, 'case-only rename')
+
+  W(h, after, 'different content\n')
+  const edited = h.check('content edited after case-only rename')
+  const editedPath = edited.entries.has(after) ? after : before
+  assert.equal(edited.entries.get(editedPath)?.split(' ')[1], blobId(file))
+  assert.notEqual(edited.id, first.id)
 })
 
 test('same size and same mtime: the result equals git add -A of the old implementation (racy git)', () => {
