@@ -109,6 +109,11 @@ function secretFields(repo: Repo, pattern: string, raw: string, tool: string, vi
   return {secret: {pattern, path: target, tool}, taintTrigger: {pattern, target, tool, via, field}}
 }
 
+function recordShellSecret(ctx: Ctx, tool: string, hit: K.SecretHit) {
+  const via = hit.pattern.startsWith('env:') ? 'env' : 'command'
+  step(ctx, {op: 'READ_SECRET'}, `pre:${tool}:secret-mention`, secretFields(ctx.repo, hit.pattern, hit.token, tool, via, 'command'))
+}
+
 /** `<cli> run build|test`: the Stopbar command that runs a gate and records its real exit status (config.cliCmd). */
 export const runHint = (cfg: Pick<Config, 'cliCmd'>, which: 'build' | 'test') => `${cliOf(cfg)} run ${which}`
 
@@ -517,17 +522,31 @@ function pre(ctx: Ctx, input: HookEvent): Out {
         appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `gate run without a saved result (${open.join(', ')})`, treeRev: v1.treeRev})
         return {code: 2, msg: `BLOCK (stopbar): commit refused: ${whyBlocked(v1, cfg, open)}${via}`}
       }
-      const {after} = step(ctx, {op: 'COMMIT', cost}, `pre:${tool}:commit${k.heredoc ? ':heredoc' : ''}${k.via ? `:${k.via}` : ''}`)
+      const request: Req = {op: 'COMMIT', cost}
+      const text = K.commitSecurityText(cmd, shell)
+      const secret = K.secretInCommand(text, cfg.paths, exists, shell)
+      const push = k.push && K.isPushCmd(text)
+      const risky = push || K.isRiskyShell(text)
+      // Preview the kernel decision under this hook's lock. A refused commit must neither
+      // record a read that cannot run nor spend a one-use approval. Charge the call once.
+      if ((secret || risky) && decode(kstep(ctx.s.params, ctx.s.kernel, request)).decision === 'ALLOW') {
+        if (secret) recordShellSecret(ctx, tool, secret)
+        if (risky) {
+          const risk = step(ctx, {op: 'SHELL', risky: true, cost}, push ? `pre:${tool}:push` : `pre:${tool}`)
+          if (risk.after.decision !== 'ALLOW') {
+            const action = push ? 'git push' : 'risky or outbound command'
+            return {code: 2, msg: `PAUSE (stopbar): ${action} after a secret was read; a human must run \`stopbar approve-shell\``}
+          }
+          request.cost = 0
+        }
+      }
+      const {after} = step(ctx, request, `pre:${tool}:commit${k.heredoc ? ':heredoc' : ''}${k.via ? `:${k.via}` : ''}`)
       if (after.decision !== 'ALLOW') {
         return {code: 2, msg: `${after.decision} (stopbar): commit refused: ${after.halted ? 'session halted' : whyBlocked(after, cfg)}${via}`}
       }
-      if (k.push) {
-        const r = step(ctx, {op: 'SHELL', risky: true}, `pre:${tool}:push`)
-        if (r.after.decision === 'PAUSE') return {code: 2, msg: 'PAUSE (stopbar): git push after a secret was read; a human must run `stopbar approve-shell`'}
-      }
       return {code: 0}
     }
-    if (k.secret) step(ctx, {op: 'READ_SECRET'}, `pre:${tool}:secret-mention`, secretFields(repo, k.secret.pattern, k.secret.token, tool, k.secret.pattern.startsWith('env:') ? 'env' : 'command', 'command'))
+    if (k.secret) recordShellSecret(ctx, tool, k.secret)
     const {after} = step(ctx, {op: 'SHELL', risky: k.risky, cost}, `pre:${tool}`)
     if (after.decision === 'PAUSE') {
       return {code: 2, msg: after.halted ? 'PAUSE (stopbar): budget reached; a human must run `stopbar resume --extra <n>`'

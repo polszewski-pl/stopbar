@@ -241,11 +241,10 @@ lint, types and build and one for the full test suite, for example `--build "npm
 A pattern without `/` matches the file name anywhere. `**` is a whole path segment. Matching ignores case. Change a
 profile by editing the lists: no code change is necessary.
 
-- **Secrets in shell commands.** A token in a command counts as a secret read when it matches a secret pattern, except
-  in the exact `buildCmd` or `fullTestCmd` and in a command that the commit gate judges: one whose text has `git`, then
-  only git global options, then `commit`, `push` or another commit-writing subcommand, as separate words (a flag that
-  stops the commit, such as `git merge --no-commit`, makes it no commit), also in a comment or in an argument of another
-  program (SECURITY.md, Known limits). For an extension-only pattern such as `*.key` or `*.pem`, a bare token
+- **Secrets in shell commands.** A matching path in an ordinary shell command counts as a secret read. When the commit
+  gate permits a command, the hook also checks its text for secret paths and risky operations. An exact build or full
+  test command handled as a gate skips these checks. See SECURITY.md for the treatment of commit messages.
+  For an extension-only pattern such as `*.key` or `*.pem`, a bare token
   (`claim.key`, `self.pem`) counts only when that file exists, because it is usually a field access in code; a token
   with a path separator (`certs/server.key`) and every other pattern (`.env*`, `id_rsa*`) count always. `stopbar status`
   says why the secret gate is on, for example `secret read yes (matched *.key (server.key) in Bash at rev 3)`;

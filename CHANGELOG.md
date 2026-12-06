@@ -19,6 +19,10 @@ The hooks run the runtime pinned in `.git/stopbar/runtime`. The fixes below reac
 pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x"). **[teza]** marks a statement read from a
 client's schema, binaries or documentation that no live session has confirmed: a thesis, not a verified behaviour.
 
+- **Secret checks also apply to commands that pass the commit gate.** The hook records recognized secret paths and
+  checks whether a risky action has the required one-time approval. A commit refused by its build or test gate keeps
+  the approval. The hook charges the usual cost once.
+
 - **Security fix: a gate result counts only for its own run (affected: 1.0.0–1.2.3).** In the code of 1.0.0–1.2.3 a pass
   from the event alone set the gate, also when it belonged to a run of an older tree (read from the code, not reproduced
   on those versions). Since 1.3.0 `PreToolUse` saves the start of each build or full test run with its revision and

@@ -201,6 +201,24 @@ function makerIn(t: string): CommitMaker | null {
 /** Text a commit/push decision is made on: for a safe heredoc commit only the prefix (the message is data); as written
  *  and with the quotes of each word removed (`gi"t" commit` is `git commit`). */
 const commandPart = (cmd: string) => parseSafeHeredocCommit(cmd)?.prefix ?? cmd
+// Only discard leading, literal Git message arguments. Keep later pathspecs, expansions
+// and unfamiliar option layouts in the text inspected by the secret and risk rules.
+const LOCAL_COMMIT = /^git(?:\.exe)?[ \t]+commit(?=[ \t]|$)/i
+const SIMPLE_COMMIT_FLAG = /^[ \t]+(?:-[aqv]+|--amend|--allow-empty|--no-edit)(?=[ \t]|$)/
+// Accept literals in both Bash and PowerShell. Leave escapes, double-quoted expansions
+// and PowerShell's typographic quote delimiters in the scan if their meaning is uncertain.
+const LITERAL_MESSAGE = /^[ \t]+(?:-[aqv]*m[ \t]*|--message(?:=|[ \t]+))(?:'[^'‘’“”]*'|"[^"$`\\‘’“”]*")(?=[ \t]|$)/
+export function commitSecurityText(cmd: string, shell: 'bash' | 'powershell'): string {
+  const text = shell === 'bash' ? commandPart(cmd.trim()) : cmd.trim()
+  const prefix = LOCAL_COMMIT.exec(text)
+  if (!prefix) return text
+  let rest = text.slice(prefix[0].length)
+  for (;;) {
+    const option = SIMPLE_COMMIT_FLAG.exec(rest) ?? LITERAL_MESSAGE.exec(rest)
+    if (!option) return prefix[0] + rest
+    rest = rest.slice(option[0].length)
+  }
+}
 const gitTexts = (part: string) => [part, unquoteShellWords(part)]
 /** The subcommand that writes a commit outside `git commit` (see MAKER_FLAGS), on any of the texts, or null. */
 const commitMaker = (part: string) => gitTexts(part).map(makerIn).find((s) => s !== null) ?? null
