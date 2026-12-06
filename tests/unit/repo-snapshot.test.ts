@@ -5,7 +5,7 @@
 // missing or damaged private index or watch file, a repository without a commit, and racy changes (same size and mtime).
 import assert from 'node:assert/strict'
 import cp, {execFileSync} from 'node:child_process'
-import fs, {chmodSync, copyFileSync, type Dirent, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs'
+import fs, {chmodSync, type Dirent, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs'
 import {syncBuiltinESMExports} from 'node:module'
 import {basename, join, relative, resolve, sep} from 'node:path'
 import {after, test} from 'node:test'
@@ -53,9 +53,19 @@ function oldDiffers(root: string, stateDir: string, now: Entries): boolean {
 }
 
 // ---------------------------------------------------------------- harness
-type H = {d: string; r: Repo; old: string; snap: () => {id: string; entries: Entries; calls: number}; check: (what: string, opts?: {fast?: boolean; head?: boolean}) => {id: string; entries: Entries; calls: number}}
+type CheckOptions = {fast?: boolean; head?: boolean; sameIndex?: boolean}
+type H = {d: string; r: Repo; old: string; snap: () => {id: string; entries: Entries; calls: number}; check: (what: string, opts?: CheckOptions) => {id: string; entries: Entries; calls: number}}
+/** Git uses the index file's mtime to decide whether to re-read a file. A hard link preserves its exact time and bytes.
+ *  Each Git invocation locks and replaces its own pathname, so updating the reference index leaves the live index alone. */
+function linkIndexInput(live: string, reference: string): bigint {
+  rmSync(reference, {force: true})
+  linkSync(live, reference)
+  const mtime = statSync(live, {bigint: true}).mtimeNs
+  assert.equal(statSync(reference, {bigint: true}).mtimeNs, mtime, 'both input indexes have the same timestamp')
+  return mtime
+}
 /** A repository with `files`, optionally committed. `check(what)` compares the new snapshot with the old
- *  implementation (own private index); after a fast-path snapshot also with `git add -A` run on a copy of the new
+ *  implementation (own private index, starting at the live input for `sameIndex`); after a fast-path snapshot also with `git add -A` run on a copy of the new
  *  private index (the fast path must not skip a change git would record); with `head` also `differsFromHead` with
  *  the old one. Then a second snapshot without a change must start no git process (unless `fast: false`) and give the
  *  same result. */
@@ -70,11 +80,13 @@ function harness(name: string, files: Record<string, string>, commit = true): H 
   const old = join(r.gitDir, 'old-snapshot')
   mkdirSync(old, {recursive: true})
   const snap = () => { const c0 = gitCalls; const s = snapshot(r); return {...s, calls: gitCalls - c0} }
-  const check = (what: string, opts: {fast?: boolean; head?: boolean} = {}) => {
+  const check = (what: string, opts: CheckOptions = {}) => {
     settle()
+    const inputMtime = opts.sameIndex ? linkIndexInput(join(r.stateDir, 'snapshot.index'), join(old, 'snapshot.index')) : undefined
     const n = snap()
     const o = oldSnapshot(d, old)
-    assert.deepEqual([...n.entries], [...o.entries], `${what}: entries equal the old implementation`)
+    const comparison = inputMtime === undefined ? what : `${what} (index mtimeNs=${inputMtime}, Git calls=${n.calls}, snapshot=${n.id}, reference=${o.id})`
+    assert.deepEqual([...n.entries], [...o.entries], `${comparison}: entries equal the old implementation`)
     assert.equal(n.id, o.id, `${what}: id equals the old implementation`)
     if (n.calls === 0) assertNoGitChange(d, r, n.entries, what)
     if (opts.head) assert.equal(differsFromHead(r, n.entries), oldDiffers(d, old, o.entries), `${what}: differsFromHead equals the old implementation`)
@@ -89,7 +101,7 @@ function harness(name: string, files: Record<string, string>, commit = true): H 
 /** `git add -A` on a copy of the private index changes no entry. */
 function assertNoGitChange(d: string, r: Repo, entries: Entries, what: string) {
   const copy = join(r.gitDir, 'copy.index')
-  copyFileSync(join(r.stateDir, 'snapshot.index'), copy)
+  linkIndexInput(join(r.stateDir, 'snapshot.index'), copy)
   execFileSync('git', [...GIT_FLAGS, 'add', '-A'], {cwd: d, env: {...process.env, GIT_INDEX_FILE: copy}, stdio: 'ignore'})
   assert.deepEqual([...indexEntries(copy)], [...entries], `${what}: git add -A on the private index changes nothing`)
 }
@@ -206,11 +218,11 @@ test('same size and same mtime: the result equals git add -A of the old implemen
   // git for Windows compares the creation time, which a write does not change: the stat-clean entry stays (stale); on
   // Linux and macOS the write changed ctime, so git reads the file again
   if (process.platform === 'win32') assert.notEqual(h.snap().entries.get('src/a.ts')!.split(' ')[1], blobId(f), 'stale as git add -A leaves it')
-  // utimes with a millisecond Date cannot restore a nanosecond mtime: git for Windows compares mtimes without
-  // nanoseconds and keeps the entry; the watch compares nanoseconds, so it keeps running git here
+  // Restoring a Date loses sub-millisecond precision. Git for Windows can decide whether to re-read this entry
+  // using the whole second of the index's mtime. Two separately written indexes can straddle that boundary.
   const g2 = join(h.d, 'src', 'b.ts'), st = statSync(g2)
   writeFileSync(g2, 'export const b = 8\n'); utimesSync(g2, st.atime, st.mtime)
-  h.check('same size, mtime set back to the millisecond', {fast: false})
+  h.check('same size, mtime set back to the millisecond', {fast: false, sameIndex: true})
   // an mtime in the future (later than the marker): never trusted, git re-reads the file
   const future = new Date(Date.now() + 3600_000)
   writeFileSync(f, 'export const a = 7\n'); utimesSync(f, future, future)
