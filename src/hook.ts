@@ -7,7 +7,9 @@ import * as K from './classify.ts'
 import {cliOf, type Config, DEFAULT_SAFE_TOOLS} from './config.ts'
 import {matchAny} from './glob.ts'
 import {decode, kstep, type Req, type View} from './engine.ts'
-import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
+import {hasInstalledPushHook, hasManagedPushHook} from './integrations.ts'
+import {makePushClaim, ownsPushClaim, pushOwnerAlive, takePushClaim, validPushRemote, validPushTarget, type PushScope} from './push-claim.ts'
+import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, git, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
 import {codeDirs} from './pkg.ts'
 
@@ -58,6 +60,7 @@ const OUTBOUND = (t: string) => t === 'WebFetch' || t === 'WebSearch' || t.start
  *  entry goes to facts.logFailed. */
 function step(ctx: Ctx, req: Req, source: string, extra: Record<string, unknown> = {}, save: boolean | (() => void) = false): {before: View; after: View} {
   const before = decode(ctx.s.kernel)
+  if (req.op === 'READ_SECRET' && ctx.s.pushClaim && !ctx.s.pushClaim.confirmed) delete ctx.s.pushClaim
   ctx.s.kernel = kstep(ctx.s.params, ctx.s.kernel, req)
   ctx.dirty = true
   if (save) { writeState(ctx.repo, ctx.s); ctx.dirty = false; if (save !== true) save() }
@@ -136,6 +139,11 @@ function shellDirOf(input: HookEvent): string {
   const m = obj(input.stopbar)
   const own = typeof m.adapter === 'string' && SHELL_DIR_ADAPTERS.has(m.adapter) && typeof m.shellDir === 'string' && m.shellDir ? nativePath(m.shellDir) : undefined
   return own ? resolve(top, own) : top
+}
+/** Resolve file names for shell and commit classification in the directory the command runs in. */
+export function shellFileLookup(input: HookEvent): (name: string) => boolean {
+  const dir = shellDirOf(input)
+  return name => existsSync(resolve(dir, name))
 }
 /** The note for a build or full test command that ran outside the repository root: neither a pass nor a failure. */
 const outsideNote = (cfg: Config, gate: Gate, cmd: string) =>
@@ -373,7 +381,7 @@ function isBackgroundResponse(tr: unknown): boolean {
 }
 
 // ---------------------------------------------------------------- PreToolUse
-function pre(ctx: Ctx, input: HookEvent): Out {
+function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
   const tool = String(input.tool_name ?? ''), ti = obj(input.tool_input)
   const {repo, cfg} = ctx
   const shell = tool === 'PowerShell' ? 'powershell' as const : 'bash' as const
@@ -446,9 +454,10 @@ function pre(ctx: Ctx, input: HookEvent): Out {
   }
   if (SHELL_TOOLS.has(tool)) {
     const cmd = String(ti.command ?? '')
-    const base = typeof input.cwd === 'string' && input.cwd ? input.cwd : repo.root
-    const exists = (t: string) => existsSync(resolve(base, t)) || existsSync(resolve(repo.root, t))
+    const exists = shellFileLookup(input)
     const k = K.classifyBash(cmd, cfg, shell, exists)
+    const scoped = clientPush(ctx, input, k.kind === 'commit' ? K.commitSecurityText(cmd, shell) : cmd)
+    if (scoped) return scoped
     if (k.kind === 'commit-chained') {
       appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained commit (${k.reason})${k.via ? ` via git ${k.via}` : ''}`})
       if (k.via) return block(`\`git ${k.via}\` writes a commit outside \`git commit\`: run it as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${makerHint(k.via)}`)
@@ -527,6 +536,12 @@ function pre(ctx: Ctx, input: HookEvent): Out {
       const secret = K.secretInCommand(text, cfg.paths, exists, shell)
       const push = k.push && K.isPushCmd(text)
       const risky = push || K.isRiskyShell(text)
+      // Only a native CLI entry can set fromGit. Client metadata cannot claim this provenance.
+      // Refuse the ambiguous two-hook path before it spends the approval.
+      if (push && !fromGit && v1.secretTainted && v1.shellToken && hasInstalledPushHook(repo)) {
+        appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: 'approved push requires a scoped invocation'})
+        return block(`use \`${cliOf(cfg)} push [<remote> [<branch>]]\` for this approved push; the approval is still available`)
+      }
       // Preview the kernel decision under this hook's lock. A refused commit must neither
       // record a read that cannot run nor spend a one-use approval. Charge the call once.
       if ((secret || risky) && decode(kstep(ctx.s.params, ctx.s.kernel, request)).decision === 'ALLOW') {
@@ -796,8 +811,111 @@ export function runHook(raw: string, t0 = performance.now()): Out {
  *  config files (no git process). */
 export const protectOf = (repo: Repo): K.Protect => ({gitDir: repo.gitDir, stateDir: repo.stateDir, codeDirs: codeDirs(), ...K.hooksProtect(repo.root, readHooksPath(repo))})
 
+/** Only a standalone literal invocation in the same worktree can defer the debit to the runner. */
+function clientPush(ctx: Ctx, input: HookEvent, command: string): Out | undefined {
+  const args = K.scopedPushArgs(command.trim(), cliOf(ctx.cfg))
+  if (args === undefined) return
+  const literal = args !== null && args.length <= 2 &&
+    args.every(arg => /^[a-zA-Z0-9._/-]+$/.test(arg)) && (!args.length || validPushRemote(args[0])) &&
+    (args.length < 2 || validPushTarget('refs/heads/' + args[1]))
+  if (!literal || isBackgroundInput(String(input.tool_name), obj(input.tool_input))) {
+    return block('run stopbar push by itself, in the foreground, with a literal remote and optional branch')
+  }
+  if (!isRepoRoot(ctx.repo.root, findRepo(shellDirOf(input)).root)) return block('start stopbar push in this worktree')
+  if (!hasManagedPushHook(ctx.repo)) return block('stopbar push needs the current Stopbar-managed pre-push hook')
+  const preview = decode(kstep(ctx.s.params, ctx.s.kernel, {op: 'SHELL', risky: true, cost: ctx.cfg.costPerCall}))
+  if (preview.decision !== 'ALLOW') return block('the push requires human approval or more budget; check stopbar status')
+  // The actual runner rechecks both gates and spends the approval under the repository lock before starting Git.
+  return {code: 0}
+}
+
+function pushDecision(cwd: string, decide: (ctx: Ctx) => Out): Out {
+  try {
+    const repo = findRepo(cwd)
+    return withLock(repo, () => {
+      const ctx: Ctx = {repo, cfg: readConfig(repo), s: readState(repo), protect: protectOf(repo), dirty: false, facts: {}}
+      const result = decide(ctx)
+      if (ctx.dirty) writeState(repo, ctx.s)
+      return result
+    })
+  } catch (e) { return {code: 2, msg: failMsg(e)} }
+}
+
+/** Recheck the working tree, open runs, budget and HEAD while holding the repository lock. */
+function pushGates(ctx: Ctx, oid: string, cost: number): Out | undefined {
+  syncTree(ctx, 0, 'pre:commit-sync')
+  const verdict = commitVerdict(ctx.s, ctx.cfg, ctx.now!.id)
+  if (!verdict.allowed) return block(`push refused: ${verdict.why}`)
+  if (git(ctx.repo.root, ['rev-parse', '--verify', 'HEAD']) !== oid) return block('HEAD changed before the push')
+  const req: Req = {op: 'COMMIT', cost}
+  if (decode(kstep(ctx.s.params, ctx.s.kernel, req)).decision !== 'ALLOW') {
+    step(ctx, req, 'push:commit-refused')
+    return block('push refused by the commit gate or budget')
+  }
+}
+
+/** Only the runner calls this entry before it starts a transport. The policy spends consent and publishes the
+ *  bound reservation in the same state write. The owner keeps the proof in process memory. */
+export function authorizePush(cwd: string, scope: PushScope, nonce: string): Out {
+  return pushDecision(cwd, ctx => {
+    if (ctx.s.pushClaim && pushOwnerAlive(ctx.s.pushClaim)) return block('another scoped push is in progress')
+    const cost = ctx.cfg.costPerCall
+    const refused = pushGates(ctx, scope.oid, cost)
+    if (refused) return refused
+    const claim = makePushClaim(scope, nonce, ctx.s.snapshot, decode(ctx.s.kernel).treeRev)
+    const {after} = step(ctx, {op: 'SHELL', risky: true, cost}, 'push:authorize')
+    if (after.decision !== 'ALLOW') return block('push needs a human approval or more budget; check stopbar status')
+    ctx.s.pushClaim = claim
+    return {code: 0}
+  })
+}
+
+/** Git reports no ref lines for an up-to-date destination. The same remote, HEAD and gate checks still apply. */
+type ObservedPush = Pick<PushScope, 'remote' | 'locationHash'> & Partial<Pick<PushScope, 'target' | 'oid'>>
+export function nativePush(cwd: string, observed: ObservedPush, nonce: string): Out {
+  return pushDecision(cwd, ctx => {
+    const claim = ctx.s.pushClaim
+    if (!claim || claim.confirmed || !ownsPushClaim(claim, nonce)) return block('no matching pending push authorization')
+    const refused = pushGates(ctx, claim.oid, 0)
+    const noop = observed.target === undefined && observed.oid === undefined
+    const target = noop ? claim.target : observed.target, oid = noop ? claim.oid : observed.oid
+    if (refused || !target || !oid || !takePushClaim(ctx.s, {...observed, target, oid}, nonce)) {
+      delete ctx.s.pushClaim
+      ctx.dirty = true
+      return refused ?? block('the push no longer matches the authorized operation')
+    }
+    const {after} = step(ctx, {op: 'COMMIT', cost: 0}, 'push:native', {upToDate: noop})
+    if (after.decision !== 'ALLOW') {
+      delete ctx.s.pushClaim
+      return block('push refused by the native commit gate')
+    }
+    return {code: 0}
+  })
+}
+
+/** Cleanup after Git exits, including transport errors. A failed attempt never restores spent approval. */
+export function finishPush(cwd: string, nonce: string): boolean {
+  const repo = findRepo(cwd)
+  return withLock(repo, () => {
+    const s = readState(repo), claim = s.pushClaim
+    if (!claim || claim.ownerPid !== process.pid || !ownsPushClaim(claim, nonce)) return false
+    delete s.pushClaim
+    writeState(repo, s)
+    return claim.confirmed === true
+  })
+}
+
 /** One normalised hook event (Claude Code's shape; adapters translate other clients into it). Never throws. */
 export function runEvent(input: HookEvent, t0 = performance.now()): Out {
+  return dispatch(input, t0, false)
+}
+
+/** Entry from the native git-hook command. Provenance is never taken from the client's input. */
+export function runGitEvent(input: HookEvent): Out {
+  return dispatch(input, performance.now(), true)
+}
+
+function dispatch(input: HookEvent, t0: number, fromGit: boolean): Out {
   // what the handler saved, also when a later step throws (`stopbar run` reads it, never the message)
   const facts: Facts = {}
   try {
@@ -807,7 +925,7 @@ export function runEvent(input: HookEvent, t0 = performance.now()): Out {
       const cfg = readConfig(repo)
       const ctx: Ctx = {repo, cfg, s: readState(repo), protect: protectOf(repo), dirty: false, facts}
       const ev = input.hook_event_name, meta = metaOf(input.stopbar)
-      const res = ev === 'PreToolUse' ? pre(ctx, input)
+      const res = ev === 'PreToolUse' ? pre(ctx, input, fromGit)
         : ev === 'PostToolUse' ? post(ctx, input, false)
           : ev === 'PostToolUseFailure' ? post(ctx, input, true)
             : ev === 'Stop' ? stop(ctx, input) : {code: 0}

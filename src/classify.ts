@@ -958,6 +958,44 @@ function shellWords(cmd: string): string[] {
   flush()
   return out
 }
+
+/** Literal push arguments, null for a recognized but unsupported invocation, undefined for ordinary shell data. */
+export function scopedPushArgs(command: string, cli: string): string[] | null | undefined {
+  const launchers = ['stopbar', 'npx --no-install stopbar', cli]
+  const view = (s: string) => unquoteShellWords(s).replace(/[ \t]+/g, ' ')
+  const mentions = (s: string) => /\bstopbar(?:\.(?:cmd|exe|mjs))?\s+push\b/i.test(s) ||
+    launchers.some(name => s.includes(view(name) + ' push'))
+  if (!mentions(view(command))) return
+
+  const words = shellWords(command)
+  const prefixes = launchers.map(shellWords)
+  const literalWord = /^(?:[a-zA-Z0-9._:/\\-]+|"[a-zA-Z0-9._:/\\ -]+"|'[a-zA-Z0-9._:/\\ -]+')$/
+  const prefix = prefixes.find(parts => parts.every((word, i) => words[i] === word) && words[parts.length] === 'push')
+  if (prefix) return !hasChain(command) && prefix.every(word => literalWord.test(word)) ? words.slice(prefix.length + 1) : null
+
+  // Each operator starts a new command. Quoted arguments stay single words, including embedded operators.
+  // Dispatchers and shell expansions can themselves execute commands, so an ambiguous mention there stays blocked.
+  const segments: string[][] = [[]]
+  for (const word of words) {
+    if (/^[;&|()\n]$/.test(word)) segments.push([])
+    else segments[segments.length - 1].push(word)
+  }
+  for (const part of segments) {
+    const raw = part.join(' ')
+    if (!part.length || !mentions(view(raw))) continue
+    const argv = part.map(unquoteShellWords)
+    const base = (word: string) => norm(word).split('/').pop()!.toLowerCase().replace(/\.exe$/, '')
+    const head = base(argv[0])
+    const stopbar = /^stopbar(?:\.cmd|\.mjs)?$/
+    if ((stopbar.test(head) && /^push\b/i.test(argv[1] ?? '')) ||
+        prefixes.some(parts => parts.every((word, i) => view(word) === view(part[i] ?? '')) && /^push\b/i.test(view(part[parts.length] ?? '')))) return null
+    if (/^(?:env|command|exec|time|nice|nohup|sudo|xargs|eval|npx|npm|if|then|else|elif|while|until|do|!)$/.test(head) ||
+        (head === 'find' && argv.some(word => /^-(?:exec|ok)(?:dir)?$/.test(word))) ||
+        (/^(?:sh|bash|dash|zsh|cmd|powershell|pwsh|node)$/.test(head) &&
+          argv.slice(1).some(word => /^(?:-c|-command|\/c|-e|--eval)$/i.test(word) || stopbar.test(base(word)))) ||
+        /^\w+=|^[<>]/.test(part[0]) || /\$\(|`/.test(raw.replace(/'[^']*'/g, ''))) return null
+  }
+}
 // `git $f -m x`, `p=push; git $p`, `git "${cmd}"`, git `echo push`: the subcommand comes from an expansion, so the commit
 // and push gates cannot see it. A `git` inside a quoted string is one word with its quotes, so it is no command here.
 const GIT_OPT_ARG = /^(?:-[cC]|--(?:git-dir|work-tree|namespace|exec-path|config-env|attr-source|super-prefix))$/

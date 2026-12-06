@@ -71,12 +71,31 @@ exits with a code other than 0 and 2 or prints invalid JSON is read from the hoo
 Claude Code session has confirmed it yet; until one does, treat it as a thesis, not as a verified gate.
 
 `stopbar hook --adapter auto` (the default) detects the client from the payload, so the v1.0 Claude Code settings keep
-working. An unknown or damaged payload fails closed (exit 2). The configs that `init` writes for Cursor, Codex CLI,
+working. Invalid JSON and an unrecognized client fail closed (exit 2). Claude tool events must include a tool name and a
+`tool_input` object. The `Stop` event needs neither field. Stopbar ignores unrelated Claude lifecycle events.
+The configs that `init` writes for Cursor, Codex CLI,
 Gemini CLI and Antigravity CLI pass `--adapter` explicitly; the Claude Code config passes none, so it uses `auto`.
 
 **Git fallback.** For a tool without hooks, run the gates through Stopbar so their real exit status counts:
 `stopbar run build` and `stopbar run test`. The git hooks then allow a commit only after both passed at the
 current tree, block it after an unapproved test change, and block a push after a secret read without approval.
+
+**Pushing after a secret read.** With both default hooks installed, the human runs `stopbar approve-shell` and the
+agent runs `stopbar push` as a single command. For example, `stopbar push origin release/v1.3.0` sends HEAD to that
+branch. A plain `git push` from the agent leaves the approval available and prompts for `stopbar push`. Outside the
+agent, a plain `git push` still goes through the native hook.
+
+The command defaults to `origin` and the current branch. With detached HEAD, supply both the remote and the
+destination branch. Use a configured remote with one push location and a short branch name such as `release/v1.3.0`.
+Git enforces its fast-forward check. The runner charges one call before starting the transfer. A transfer failure
+spends the approval. The agent runs `stopbar`, `npx --no-install stopbar` or the literal launcher in `cliCmd`
+in the foreground from this worktree. Its arguments can contain
+ASCII letters, digits, dots, underscores or hyphens, and branch names can also contain slashes. The agent hook
+refuses flags, redirections and commands joined on the same line.
+
+For an older managed hook, a human runs `stopbar upgrade --hooks git`. This points the Git hooks at the updated
+pinned runtime. A current hook installed with `init --no-pin` also works when the command runs from the same
+Stopbar installation. Custom hook chains keep their existing Git workflow.
 
 ## Set up in 3 steps
 
@@ -150,10 +169,11 @@ EOF
 | `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. After every `upgrade`, run the build and the full test suite again: the kept passes were recorded under the rules of the old runtime. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
 | `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. |
+| `stopbar push [<remote> [<branch>]]` | agent or human | Pushes HEAD to one branch through the managed pre-push hook. Defaults to `origin` and the current branch. Direct CLI callers can select the worktree with `--repo <dir>`. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
 | `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit; any other N is refused. |
-| `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. Given before the read, it is held, and the first such call after a later read uses it (SECURITY.md, Known limits). |
+| `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. With both the agent hook and the managed Git hook, the agent then uses `stopbar push`. Given before the read, the approval is held until the first risky call after a later read. |
 | `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget), sets the failure counters to 0 and adds N to the budget (default 0: after a halt at the budget, the next call that takes a kernel step halts again, also a step with cost 0). |
 | `stopbar reset` | human | Fresh kernel state. Config and event log stay. Also repairs a damaged `state.json`. Uncommitted changes of existing tests or test config (against `baseRef`, else `HEAD`) are not forgotten: the session starts tainted, with a `WARN`, until `approve-tests`. `init --force` does the same. |
@@ -197,7 +217,7 @@ The gate (GATE, with PROVE and ATTEST) is the product. PROBE is a test tool that
 |---|---|---|
 | PROVE | `stopbar prove`, `npm run verify:lean` | The inductive proof of the kernel, 13 mutants that must fall with a counterexample, and (release gate) `lake build` of the Lean export in a pinned Lean 4.34.0 container without network. |
 | PROBE | `stopbar probe` | Stateful probing: at least 200 random multi-step sequences of hook events, human commands and damaged files on real git repositories, compared step by step with the proven kernel (target `wrapper`, Stopbar itself). Since 1.2.0 also your own project: a TS/JS model written with `defineModel` from `stopbar/probe`, or a program in any language (Python, Go, Rust, ...) that speaks NDJSON on stdin/stdout (`--cmd`), with mutants that must be caught. Guide: [docs/probe.md](docs/probe.md). |
-| GATE | `stopbar init`, `upgrade`, `hook`, `git-hook`, `run`, `status`, `approve-tests`, `approve-shell`, `clear-secret`, `resume`, `reset`, `doctor` | The agent hooks, the git fallback and the human commands. |
+| GATE | `stopbar init`, `upgrade`, `hook`, `git-hook`, `push`, `run`, `status`, `approve-tests`, `approve-shell`, `clear-secret`, `resume`, `reset`, `doctor` | The agent hooks, the Git fallback, the approved push and the human commands. |
 | ATTEST | `stopbar attest` | A deterministic attestation of the session: HEAD, tree, gates, human actions, probe evidence, the sha256 of the event log and the check of its hash chain. |
 
 **Probe evidence** in `stopbar attest` is the recorded result of one probe run, tied to the tree snapshot and to the
@@ -245,7 +265,7 @@ profile by editing the lists: no code change is necessary.
   gate permits a command, the hook also checks its text for secret paths and risky operations. An exact build or full
   test command handled as a gate skips these checks. See SECURITY.md for the treatment of commit messages.
   For an extension-only pattern such as `*.key` or `*.pem`, a bare token
-  (`claim.key`, `self.pem`) counts only when that file exists, because it is usually a field access in code; a token
+  (`claim.key`, `self.pem`) counts only when that file exists in the shell's working directory. A token
   with a path separator (`certs/server.key`) and every other pattern (`.env*`, `id_rsa*`) count always. `stopbar status`
   says why the secret gate is on, for example `secret read yes (matched *.key (server.key) in Bash at rev 3)`;
   `events.jsonl` keeps the pattern and a redacted target (`taintTrigger`: `pattern`, `target`, `tool`, `via`
@@ -427,9 +447,11 @@ in every hook measured p50 981 ms and p95 1613 ms. `npm run bench` repeats the m
 compares with another build).
 
 The hook latency of 1.3.0 is not measured. In 1.3.0 a gate command in `PreToolUse` syncs the tree before its run
-starts: 0 git processes when the watch file of the snapshot matches, else `git add -A`. The `COMMIT` path always runs
-`git add -A`. The first snapshot in a new environment also runs `git var GIT_CONFIG_SYSTEM` once (SECURITY.md
-section 2).
+starts: 0 git processes when the watch file of the snapshot matches, else `git add -A`. A commit check syncs the
+tree with `git add -A`. An agent's plain `git push` after a secret read with an available approval also runs
+`git rev-parse --git-path hooks` to locate the active pre-push hook. The agent hook for a valid literal
+`stopbar push` runs the same lookup before the runner starts. The first snapshot in a new environment also
+runs `git var GIT_CONFIG_SYSTEM` once (SECURITY.md section 2).
 
 ## Tested platforms
 

@@ -25,6 +25,7 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    the agent hook (JSON on stdin); auto detects the client from the payload
   stopbar git-hook pre-commit|pre-push   fallback gate run by git (installed by init --hooks git)
   stopbar run build|test           runs the configured gate command and records its exit status
+  stopbar push [<remote> [<branch>]]   pushes HEAD to one branch through the managed pre-push hook (default: origin and the current branch)
   stopbar status [--json]          gates, taint, budget, why a commit is blocked
   stopbar approve-tests [--rev N]  a human reviewed the changed tests/config up to suspicious revision N (default: the
                                    current one; status shows it): valid after code edits, void after the next test change
@@ -82,6 +83,9 @@ const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retrie
 const wantsHelp = (a: string[]) => a.some((x, i) => (x === '--help' || x === '-h') && !VALUE_FLAGS.has(a[i - 1] ?? ''))
 
 async function main(): Promise<{code: number; msg?: string}> {
+  if (cmd === 'git-hook' && argv[1] === 'pre-push' && (argv[2] === '--' || process.env.STOPBAR_PUSH_INVOCATION !== undefined)) {
+    return (await import('./githook.ts')).gitHook('pre-push', opts([]), argv[2] === '--' ? argv.slice(3) : [])
+  }
   if (wantsHelp(argv.slice(1))) return {code: 0, msg: HELP}
   if (cmd === 'hook') {
     const {handle} = await import('./adapters/index.ts')
@@ -96,6 +100,7 @@ async function main(): Promise<{code: number; msg?: string}> {
   }
   if (cmd === 'git-hook') return (await import('./githook.ts')).gitHook(argv[1] ?? '', opts(argv.slice(2)))
   if (cmd === 'run') return (await import('./run.ts')).runGate(argv[1] ?? '', opts(argv.slice(2)))
+  if (cmd === 'push') return (await import('./push.ts')).pushCommand(argv.slice(1))
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return {code: 0, msg: HELP}
   if (cmd === '--version' || cmd === 'version') return {code: 0, msg: VERSION}
   const o = opts(argv.slice(1))

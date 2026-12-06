@@ -1,9 +1,10 @@
 // `stopbar init --hooks <targets>`: writes the hook configuration of each client, merging into existing files (other keys
 // and other hooks stay; earlier Stopbar entries are replaced). Targets: claude (alias local), claude-project (alias
 // project), cursor, codex, gemini, antigravity (alias agy), git; several at once, comma separated.
-import {chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs'
+import {accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs'
 import {dirname, isAbsolute, join, relative, resolve} from 'node:path'
 import {DEFAULT_CLI} from './config.ts'
+import {PKG_ROOT} from './pkg.ts'
 import {FailClosed, git, type Repo} from './repo.ts'
 
 export const TARGETS = ['claude', 'claude-project', 'cursor', 'codex', 'gemini', 'antigravity', 'git'] as const
@@ -138,8 +139,55 @@ export function gitHooksDir(repo: Repo): {dir: string; customHooksPath: string |
 }
 type HooksDir = ReturnType<typeof gitHooksDir>
 
-const hookBin = (runtimeRoot: string) => join(runtimeRoot, 'bin', 'stopbar.mjs').replace(/\\/g, '/')
 const GIT_HOOK_NAMES = ['pre-commit', 'pre-push'] as const
+type GitHookName = (typeof GIT_HOOK_NAMES)[number]
+
+function gitHookBody(runtimeRoot: string, name: GitHookName, legacy = false): string {
+  const path = join(runtimeRoot, 'bin', 'stopbar.mjs')
+  const bin = legacy || process.platform === 'win32' ? path.replace(/\\/g, '/') : path
+  const quoted = legacy ? bin : bin.replace(/[\\"$`]/g, '\\$&')
+  const args = name === 'pre-push' && !legacy ? ' -- "$@"' : ''
+  return `#!/bin/sh\n# Stopbar fallback gate, written by \`stopbar init --hooks git\`.\nexec node "${quoted}" git-hook ${name}${args}\n`
+}
+
+/** Match only the effective, executable shim generated for this package or this worktree's pinned runtime. */
+function installedPushRuntime(repo: Repo, allowLegacy: boolean): string | undefined {
+  const dir = git(repo.root, ['rev-parse', '--git-path', 'hooks'])
+  const file = resolve(repo.root, dir, 'pre-push')
+  if (!lstatSync(file).isFile()) return
+  accessSync(file, constants.X_OK)
+  const body = readFileSync(file, 'utf8')
+  return [PKG_ROOT, join(repo.stateDir, 'runtime')].find((runtime) =>
+    body === gitHookBody(runtime, 'pre-push') || (allowLegacy && body === gitHookBody(runtime, 'pre-push', true)))
+}
+
+/** Ordinary pushes must account for the original shim too. It cannot confirm a scoped push. */
+export function hasInstalledPushHook(repo: Repo): boolean {
+  try { return installedPushRuntime(repo, true) !== undefined } catch { return false }
+}
+
+function sameRuntimeFile(current: string, pinned: string): boolean {
+  const expected = lstatSync(current)
+  const candidate = lstatSync(pinned)
+  if (expected.isFile()) return candidate.isFile() && expected.size === candidate.size &&
+    readFileSync(current).equals(readFileSync(pinned))
+  if (!expected.isDirectory() || !candidate.isDirectory()) return false
+  // pinRuntime intentionally omits declaration files. Check all other names, including nested package.json files.
+  const names = (dir: string) => readdirSync(dir).filter((name) => !name.endsWith('.d.ts')).sort()
+  const left = names(current), right = names(pinned)
+  return left.length === right.length && left.every((name, i) => name === right[i] && sameRuntimeFile(join(current, name), join(pinned, name)))
+}
+
+/** A scoped push requires the argument-forwarding shim and the exact code that implements its claim protocol. */
+export function hasManagedPushHook(repo: Repo): boolean {
+  try {
+    const runtime = installedPushRuntime(repo, false)
+    if (!runtime) return false
+    if (runtime === PKG_ROOT) return true
+    return lstatSync(runtime).isDirectory() &&
+      ['bin', 'dist', 'package.json'].every((name) => sameRuntimeFile(join(PKG_ROOT, name), join(runtime, name)))
+  } catch { return false }
+}
 
 /** The lines a human adds to a shared or tracked hook (Husky, Lefthook, a custom core.hooksPath): first `<cli> git-hook
  *  <name>` (works on every machine with Stopbar in node_modules), then, without a local node_modules, the pinned runtime
@@ -172,7 +220,6 @@ function customHooksRefusal(hd: HooksDir, o: HookOpts) {
 type Foreign = 'fail' | 'backup' | 'keep'
 function gitHooks(repo: Repo, runtimeRoot: string, foreign: Foreign, warn: (s: string) => void, hd: HooksDir, ho: HookOpts, written: string[]): string[] {
   const {dir} = hd
-  const bin = hookBin(runtimeRoot)
   if (hd.customHooksPath !== null && foreign !== 'backup') {
     if (foreign === 'fail') throw customHooksRefusal(hd, ho)
     warn(`WARN: this repository uses a custom core.hooksPath (${hd.customHooksPath} -> ${dir}); Stopbar did not touch those shared or tracked hooks, so git commit and git push are not gated by Stopbar here. To chain them by hand, ${manualHooks(hd, ho)}; to write them there directly (a foreign hook is kept as <name>.stopbar-backup): stopbar upgrade --hooks git --force-hooks`)
@@ -182,7 +229,7 @@ function gitHooks(repo: Repo, runtimeRoot: string, foreign: Foreign, warn: (s: s
   const out: string[] = []
   for (const name of GIT_HOOK_NAMES) {
     const f = join(dir, name)
-    const body = `#!/bin/sh\n# Stopbar fallback gate, written by \`stopbar init --hooks git\`.\nexec node "${bin}" git-hook ${name}\n`
+    const body = gitHookBody(runtimeRoot, name)
     if (existsSync(f) && !readFileSync(f, 'utf8').includes('stopbar.mjs" git-hook')) {
       if (foreign === 'keep') {
         warn(`WARN: ${f} exists and is not a Stopbar hook; kept it, so git ${name === 'pre-commit' ? 'commit' : 'push'} is not gated by Stopbar here. To replace it (the old hook is kept as ${name}.stopbar-backup): stopbar upgrade --hooks git --force-hooks`)

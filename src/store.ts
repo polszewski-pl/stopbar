@@ -4,6 +4,7 @@ import {closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, rea
 import {join} from 'node:path'
 import {type Config, ConfigError, validateConfig} from './config.ts'
 import {CODEC} from './kernel.gen.js'
+import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
 export const VERSION = '1.3.0'
@@ -32,7 +33,7 @@ const RUN_VIA: readonly string[] = ['client', 'anon', 'run', 'uncertain']
 const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous', 'unconfirmed']
 /** `journalHead` (since 1.3.0, optional: a state.json written before it has none): the hash of the last entry of
  *  events.jsonl this state knows. A field of the wrapper, no kernel field: writeState sets it, no caller does. */
-export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string}
+export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim}
 /** The kernel fields of a state.json of 1.2.x (version 2): no suspRev, gSuspRev; gMaxSusp, gone since version 3. */
 export const V2_FIELDS: readonly string[] = ['treeRev', 'buildOkRev', 'testsOkRev', 'testsTainted', 'secretTainted', 'shellToken', 'buildFails', 'testFails', 'spent', 'capNow',
   'halted', 'decision', 'commitExecuted', 'gRev', 'gBuildOk', 'gTestsOk', 'gMaxSusp', 'gMaxAppr', 'gBuildFails', 'gTestFails']
@@ -174,6 +175,7 @@ function validate(s: unknown, version: 2 | 3): Saved | SavedV2 {
   if (typeof o.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(o.snapshot)) bad('snapshot must be a git tree id')
   if (!o.params || !isNat(o.params.maxRetries) || !isNat(o.params.cap) || o.params.maxRetries < 1 || o.params.cap < 1) bad('params.maxRetries and params.cap must be integers >= 1')
   if (o.journalHead !== undefined && !isHash(o.journalHead)) bad('journalHead must be a sha256 in lower-case hex')
+  if (Object.hasOwn(o, 'pushClaim') && (version !== 3 || !validPushClaim(o.pushClaim))) bad('invalid pushClaim')
   const k = o.kernel
   if (!k || typeof k !== 'object' || !k.scalars || typeof k.scalars !== 'object' || !k.maps || typeof k.maps !== 'object') bad('kernel must hold scalars and maps')
   // version 2 has the fields of 1.2.x; its bool and oneOf fields are those of version 3 (same names, same kinds)

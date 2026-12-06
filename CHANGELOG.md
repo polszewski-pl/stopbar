@@ -7,18 +7,29 @@ The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c..
 Laws L2.1, L3.1, L4.2 and L4.4 and lemma I4 changed, and L2.3 is new (SECURITY.md section 1); `stopbar prove` kills
 13 mutants (10 in 1.2.x). `proofs/` keeps three files of the Lean project of the kernel (`StopbarKernel.lean`,
 `lean-toolchain`, `lakefile.lean`) and `PROJECT.sha256` with the sha256 of every file of the export, gdp-wired's
-library included. No new dependency. Git processes in `PreToolUse` (SECURITY.md section 2): 0 in the classification
-and on every path without a commit or a gate command; for a gate command 0 when the watch file of the snapshot
-matches, else `git add -A`; 1 (`git add -A` into the private index) on the `COMMIT` path. Finding a change that no
-hook reported, rebuilding the private index, or the first snapshot in a new environment (`git var
+library included. No new dependency. The command and path classifiers start no Git processes (SECURITY.md section 2).
+A gate command uses the snapshot watch file if it matches and otherwise runs `git add -A`. A commit check runs
+`git add -A` into the private index. The agent hook looks up the active pre-push hook with `git rev-parse --git-path hooks`
+for a valid literal `stopbar push` or for a plain `git push` after a secret read with an available approval.
+Finding a change that no hook reported, rebuilding the private index, or the first snapshot in a new environment (`git var
 GIT_CONFIG_SYSTEM`) can take more git calls.
 
 ### Security
 
-The hooks run the runtime pinned in `.git/stopbar/runtime`. The fixes below reach a repository whose hooks run a
+By default the hooks run the runtime pinned in `.git/stopbar/runtime`. Hooks installed with `--no-pin` run the
+Stopbar package selected at installation. The fixes below reach a repository whose hooks run a
 pinned 1.2.x runtime only after `stopbar upgrade` (see "Upgrade from 1.2.x"). **[teza]** marks a statement read from a
 client's schema, binaries or documentation that no live session has confirmed: a thesis, not a verified behaviour.
 
+- **One approval for a push through both default hooks.** After a secret read, use `stopbar push` to send HEAD to
+  one branch of a named remote. A plain `git push` from the agent preserves the available approval. The runner
+  charges one call and spends the approval before starting the Git transport. The native hook checks HEAD,
+  the destination and the current build and test results before Git transfers the update.
+  Update older managed Git hooks with `stopbar upgrade --hooks git`.
+- **Session initialization.** The first state saved by `init --force` and `reset` includes pending changes to
+  existing tests. The change remains recorded if copying the runtime or installing a hook fails.
+- **Client hooks.** Claude tool events require a tool name and a `tool_input` object. Shell file checks resolve
+  names in the command's working directory supplied by the adapter.
 - **Secret checks also apply to commands that pass the commit gate.** The hook records recognized secret paths and
   checks whether a risky action has the required one-time approval. A commit refused by its build or test gate keeps
   the approval. The hook charges the usual cost once.

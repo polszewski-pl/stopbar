@@ -1,15 +1,25 @@
-// Claude Code: the payload already is the internal event (v1.0 behaviour, unchanged).
+// Claude Code uses the internal event shape. Check required fields before dispatching it.
 // Output: exit 0 allows, exit 2 blocks; the reason goes to stderr (stdout for exit 0 messages).
 import type {Adapter, Internal, Kind} from './types.ts'
 
 const KIND: Record<string, Kind> = {PreToolUse: 'pre-tool', PostToolUse: 'post-tool', PostToolUseFailure: 'post-tool-failure', Stop: 'stop'}
 
+function validName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value
+}
+
 export const claude: Adapter = {
   name: 'claude',
   detect: (i) => typeof i.hook_event_name === 'string',
   normalize(i) {
-    const kind = KIND[String(i.hook_event_name)] ?? 'other'
-    return {kind, event: kind === 'other' ? null : (i as Internal)}
+    if (!validName(i.hook_event_name)) throw new Error('invalid hook_event_name')
+    if (!Object.hasOwn(KIND, i.hook_event_name)) return {kind: 'other', event: null}
+    const kind = KIND[i.hook_event_name]
+    if (kind !== 'stop') {
+      if (!validName(i.tool_name)) throw new Error('invalid tool_name')
+      if (!i.tool_input || typeof i.tool_input !== 'object' || Array.isArray(i.tool_input)) throw new Error('invalid tool_input')
+    }
+    return {kind, event: i as Internal}
   },
   render(_kind, out) {
     if (!out.msg) return {code: out.code}

@@ -26,22 +26,26 @@ export const fresh = (r: Repo, c: Config): Saved => freshWithSnap(r, c).s
 /** `init --force` and `reset` start a fresh kernel on the current working tree. Uncommitted changes of existing tests or
  *  of test config (against baseRef, else HEAD) must not vanish with the old state: they are counted as one suspicious
  *  EDIT_TEST step of the kernel (testsTainted until `stopbar approve-tests`), written to state.json and to events.jsonl
- *  with every kernel field, so `stopbar attest` stays consistent.
- *  `dirtyTests` only reads (it fails closed on a broken baseRef before anything is written); `countDirtyTests` runs under
- *  the lock, after the human:init / human:reset entry. */
+ *  with every kernel field, so `stopbar attest` stays consistent. The first state written under the lock already counts
+ *  this step. Its journal entry follows the human:init / human:reset boundary in that same call. */
 type Dirty = {ref: string; suspicious: boolean; files: string[]}
+const DIRTY_TEST_STEP: Req = {op: 'EDIT_TEST', suspicious: true, cost: 0}
 function dirtyTests(r: Repo, cfg: Config, snap: Snap): Dirty {
   const ref = cfg.baseRef ?? 'HEAD'
   const cls = classifyChanges(r, cfg, changesSinceRef(r, ref, snap.entries), snap.entries)
   return {ref, suspicious: cls.suspicious, files: cls.why.filter((w) => !w.startsWith('new test') && !w.endsWith('(same as base ref)'))}
 }
-function countDirtyTests(r: Repo, s: Saved, d: Dirty, source: string): string[] {
+function prepareSession(r: Repo, cfg: Config) {
+  const {s, snap} = freshWithSnap(r, cfg)
+  const dirty = dirtyTests(r, cfg, snap)
+  if (dirty.suspicious) s.kernel = kstep(s.params, s.kernel, DIRTY_TEST_STEP)
+  return {s, dirty}
+}
+function recordDirtyTests(r: Repo, s: Saved, d: Dirty, source: string): string[] {
   if (!d.suspicious) return []
-  const req: Req = {op: 'EDIT_TEST', suspicious: true, cost: 0}
-  s.kernel = kstep(s.params, s.kernel, req)
-  writeState(r, s)
+  writeState(r, s) // checkpoint the new chain's boundary before appending its first kernel step
   const a = decode(s.kernel)
-  appendEvent(r, {source, req, decision: a.decision, halted: a.halted, testsTainted: a.testsTainted,
+  appendEvent(r, {source, req: DIRTY_TEST_STEP, decision: a.decision, halted: a.halted, testsTainted: a.testsTainted,
     secretTainted: a.secretTainted, shellToken: a.shellToken, treeRev: a.treeRev, suspRev: a.suspRev, buildOkRev: a.buildOkRev, testsOkRev: a.testsOkRev,
     spent: a.spent, capNow: a.capNow, testFails: a.testFails, buildFails: a.buildFails, commitExecuted: a.commitExecuted, ref: d.ref, changes: d.files})
   return [`WARN: uncommitted test or test-config changes against ${d.ref}: ${d.files.join(', ')}`,
@@ -108,10 +112,10 @@ export function init(o: Opts): Out {
   } catch (e) { if (e instanceof ConfigError) return {code: 1, msg: e.message}; throw e }
   if (existsSync(paths(repo).config) && !o.has('force')) return {code: 1, msg: `already initialised (${paths(repo).config}); use --force to replace config and state`}
   const pin = !o.has('no-pin')
+  const runtime = pin ? join(repo.stateDir, 'runtime') : PKG_ROOT
   if (cfg.cliCmd) {
     // the hint `<cli> run test` must pass self-protection with the runtime the hooks will use
-    const rt = pin ? join(repo.stateDir, 'runtime') : PKG_ROOT
-    const protect = {gitDir: repo.gitDir, stateDir: repo.stateDir, codeDirs: CODE_PARTS.map((n) => join(rt, n))}
+    const protect = {gitDir: repo.gitDir, stateDir: repo.stateDir, codeDirs: CODE_PARTS.map((n) => join(runtime, n))}
     const why = protectedCommand(`${cfg.cliCmd} run test`, protect)
     if (why) return {code: 1, msg: `--cli ${JSON.stringify(cfg.cliCmd)}: the agent could not run \`${cfg.cliCmd} run test\` (${why}); point --cli at a Stopbar install outside the hook runtime`}
   }
@@ -126,23 +130,23 @@ export function init(o: Opts): Out {
   const gitByDefault = named.length > 0 && !named.includes('git') && !o.has('no-git-hooks')
   const targets: Target[] = gitByDefault ? [...named, 'git'] : named
   mkdirSync(repo.stateDir, {recursive: true})
-  return withLock(repo, () => {
-    const {s, snap} = freshWithSnap(repo, cfg)
-    const dirty = dirtyTests(repo, cfg, snap)
+  const result = withLock(repo, () => {
+    const {s, dirty} = prepareSession(repo, cfg)
     writeConfig(repo, cfg)
     writeState(repo, s)
-    const runtime = pin ? pinRuntime(repo) : PKG_ROOT
     const command = hookCommand(runtime)
     const warns: string[] = [], gitHooksWritten: string[] = []
-    let written: string[] = [], failed: unknown
-    if (targets.length) {
-      try { written = installHooks(repo, targets, runtime, o.has('force-hooks'), {gitByDefault, warn: (w) => warns.push(w), cli: cliOf(cfg), gitHooksWritten}) } catch (e) { failed = e }
-    }
+    let written: string[] = [], failure: {error: unknown} | undefined
+    try {
+      if (pin) pinRuntime(repo)
+      if (targets.length) written = installHooks(repo, targets, runtime, o.has('force-hooks'), {gitByDefault, warn: (w) => warns.push(w), cli: cliOf(cfg), gitHooksWritten})
+    } catch (error) { failure = {error} }
     // the log names the git hooks Stopbar wrote: `stopbar doctor` reports [FAIL] when one of them disappears later.
     // With --force on a journal that has a chain: a new chain, whose first entry names the head before it.
-    appendEvent(repo, {source: 'human:init', cfg, runtime, version: VERSION, kernel: MACHINE, ...(targets.length ? {hooks: targets, gitHooksWritten} : {})}, {newChain: true})
-    if (failed !== undefined) throw failed
-    const warn = countDirtyTests(repo, s, dirty, 'init:dirty-tests')
+    appendEvent(repo, {source: 'human:init', cfg, runtime, version: VERSION, kernel: MACHINE, ...(targets.length ? {hooks: targets, gitHooksWritten} : {}),
+      ...(failure ? {setupFailed: true} : {})}, {newChain: true})
+    const warn = recordDirtyTests(repo, s, dirty, 'init:dirty-tests')
+    if (failure) return failure // let withLock persist the journal head before propagating the setup error
     const lines = [`Stopbar ${VERSION} initialised in ${repo.stateDir}`, `  profile ${cfg.profile}; build: ${cfg.buildCmd}; full tests: ${cfg.fullTestCmd}${cfg.baseRef ? `; base ref: ${cfg.baseRef}` : ''}`,
       `  stop gate: ${cfg.stopGate ?? 'block'}; gate hints use: ${cliOf(cfg)} run build|test${cfg.requireRun ? '; requireRun: true (gates count only through stopbar run build|test)' : ''}`,
       `  hooks run: ${command}`]
@@ -159,6 +163,8 @@ export function init(o: Opts): Out {
     lines.push(...warns.map((w) => `  ${w}`), ...warn, 'Next: restart the agent in this repository and run `stopbar doctor`.')
     return {code: 0, msg: lines.join('\n')}
   })
+  if ('error' in result) throw result.error
+  return result
 }
 
 /** `stopbar upgrade`: re-pins the hook runtime (<git-dir>/stopbar/runtime) from this package and, with --hooks, rewrites
@@ -245,23 +251,22 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
 
 export function human(cmd: string, o: Opts): Out {
   const repo = findRepo(o.get('repo') ?? process.cwd())
-  const cfg = readConfig(repo)
   return withLock(repo, () => {
+    const cfg = readConfig(repo)
     if (cmd === 'reset') {
-      const {s, snap} = freshWithSnap(repo, cfg)
+      const {s, dirty} = prepareSession(repo, cfg)
       // a run started before the reset is no run of the fresh state: its late result must not pass it (runsAfterReset).
       // A damaged state.json has nothing to keep; a state of 1.2.x (version 2) is read for its runs and its taint.
       let old: Saved | SavedV2 | undefined
       try { old = readAnyState(repo) } catch { /* the reset repairs it */ }
       const runs = runsAfterReset(old?.runs)
       if (runs) s.runs = runs
-      const dirty = dirtyTests(repo, cfg, snap)
       writeState(repo, s)
       // the log is append-only: the boundary entry names the kernel and whether the old state had tainted tests (null: unreadable).
       // It starts a new hash chain and names the head before it, so a reset also repairs a broken or headless chain.
       appendEvent(repo, {source: 'human:reset', version: VERSION, kernel: MACHINE, prevTestsTainted: old ? old.kernel.scalars.testsTainted === 1 : null,
         ...(old?.version === 2 ? {fromKernelVersion: 2} : {})}, {newChain: true})
-      const warn = countDirtyTests(repo, s, dirty, 'reset:dirty-tests')
+      const warn = recordDirtyTests(repo, s, dirty, 'reset:dirty-tests')
       return {code: 0, msg: ['Stopbar state reset: run the build and the full test suite again before a commit', ...warn].join('\n')}
     }
     const s = readState(repo)
@@ -295,7 +300,13 @@ export function human(cmd: string, o: Opts): Out {
         : {code: 1, msg: 'refused: the session is halted; run `stopbar resume` first'}
     } else if (cmd === 'approve-shell') {
       const after = humanStep(repo, s, {op: 'APPROVE_SHELL'}, 'human:approve-shell')
-      res = after.shellToken ? {code: 0, msg: 'approved: one risky or outbound call'} : {code: 1, msg: 'refused: the session is halted; run `stopbar resume` first'}
+      const refused = {code: 1, msg: 'refused: the session is halted; run `stopbar resume` first'}
+      res = after.shellToken ? {code: 0, msg: 'approved: one risky or outbound call'} : refused
+      if (after.halted && after.shellToken) res.msg = 'an earlier shell approval is held; the session is halted and no new approval was granted'
+      if (!after.halted && res.code === 0 && s.pushClaim) {
+        delete s.pushClaim
+        res.msg += '; replaced the previous push reservation'
+      }
     } else if (cmd === 'resume') {
       const after = humanStep(repo, s, {op: 'RESUME', extra: o.int('extra', 0)}, 'human:resume')
       res = {code: 0, msg: `resumed: budget ${after.spent}/${after.capNow}, failure counters reset`}

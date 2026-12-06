@@ -181,7 +181,8 @@ There is no proof for them.
   commit decision always runs `git add -A` and never uses the watch.
 - **Fresh state on a dirty tree.** `stopbar init --force` and `stopbar reset` classify the uncommitted changes against
   `baseRef` (else `HEAD`) by the same rule. A suspicious change is one kernel step `EDIT_TEST` (`suspicious: true`,
-  `cost: 0`), logged with every kernel field: the session starts tainted until `approve-tests`.
+  `cost: 0`), logged with every kernel field. The first state written to disk includes the taint. It therefore
+  survives an error while copying the runtime or installing hooks and requires `approve-tests`.
 - **Since 1.3.0, `git cherry-pick`, `git merge`, `git revert` and `git am` are commits** (`git commit-tree` was one
   already in 1.0.0). They write a commit outside `git commit`, so `PreToolUse` gives them the full commit gate of
   `git commit` (green build and full tests on the current tree revision, no unapproved taint), also with git global
@@ -322,20 +323,24 @@ There is no proof for them.
 - **One kernel for every agent.** An adapter per client (Claude Code, Cursor, Codex CLI, Gemini CLI, Antigravity CLI)
   translates the hook payload into one internal event and the decision into the client's output protocol. The
   adapters are wrapper code: the E2E suite runs each with payloads in the client's published schema.
-- **Git processes in `PreToolUse`.** The classification of a command or a path starts 0 git processes, and so does
-  every `PreToolUse` path without a commit or a gate command (self-protection, a secret read, any other shell command:
-  `gitCalls === 0` in the `hook-timing` entry). The `COMMIT` path (`git commit`, `git push`, `commit-tree`, and since
-  1.3.0 `cherry-pick`, `merge`, `revert` and `am`) starts exactly 1: `git add -A` into the private index, to
-  count a tree change that no hook reported before the decision. The E2E suite checks both numbers. Since 1.3.0 a gate
+- **Git processes in `PreToolUse`.** The command and path classifiers start 0 git processes. Self-protection,
+  a secret read and ordinary shell commands record `gitCalls === 0` in the `hook-timing` entry. The agent hook
+  for a valid literal `stopbar push` runs one `git rev-parse --git-path hooks` to find the active hook. It
+  previews permission at zero charge. The runner refreshes the snapshot and charges the call. The `COMMIT`
+  path (`git commit`, `git push`, `commit-tree`, and since
+  1.3.0 `cherry-pick`, `merge`, `revert` and `am`) runs `git add -A` into the private index to count a tree change
+  before the decision. An agent's plain `git push` after a secret read with an available approval also runs
+  `git rev-parse --git-path hooks` to locate the active pre-push hook. Since 1.3.0 a gate
   command counts such a change before its run starts: 0 git processes when the watch file of the snapshot matches,
-  else `git add -A`. More calls follow
-  only when that sync finds a change no hook reported (one `git ls-tree` against `baseRef`, else `HEAD`, when a test
+  else `git add -A`. A snapshot can need more calls when that sync finds a change no hook reported (one
+  `git ls-tree` against `baseRef`, else `HEAD`, when a test
   file, or with `baseRef` a test-config file, changed, and one `git rev-list` after it when `HEAD` has no commit; a
   diff against `HEAD` when the copy of the last counted snapshot is gone) or has to rebuild the private index
   (`git read-tree`). The first snapshot in a new environment also runs `git var GIT_CONFIG_SYSTEM` once, unless
   `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_NOSYSTEM` is set.
-- **Pinned runtime.** `stopbar init` copies the runtime to `.git/stopbar/runtime/` and points the hooks there. An agent
-  that edits or rebuilds a Stopbar checkout cannot change the code that judges it.
+- **Pinned runtime.** By default `stopbar init` copies the runtime to `.git/stopbar/runtime/` and points the hooks
+  there. An agent that edits or rebuilds a Stopbar checkout cannot change that copy. With `--no-pin`, the hooks
+  point at the package used to install them.
 - **Fail closed.** Bad hook input, a missing or damaged `config.json` or `state.json`, a busy lock, or any internal
   error gives exit 2 with a fix on stderr. Every tool call is then blocked until a human repairs the state. A lock
   whose process has ended, or that is older than 60 s, is taken over. 1.3.0 code that reads a `state.json` of 1.2.x
@@ -375,7 +380,8 @@ that tries to defeat it:
    decision only). A command that prints the whole environment counts as a secret read since 1.2.1; one variable in
    a command (`echo $TOKEN`) or a dump through another program (`export -p`, `node -e "console.log(process.env)"`)
    is not seen. The exfiltration gate works on command text only. In a shell command, a bare token that matches only
-   an extension pattern such as `*.key` counts only if that file exists (a field access like `claim.key` is not a
+   an extension pattern such as `*.key` counts only if that file exists in the shell's working directory as reported
+   by the client (a field access like `claim.key` is not a
    file); a command that names a `.key` file which does not exist yet is therefore not a read.
    Tools listed in `config.safeTools` (default: Claude Desktop's `mcp__ccd_turn__*` UI tools and its
    `mcp__ccd_session_mgmt__*` tools for messages between local sessions) are not treated as outbound; a human who adds
@@ -859,6 +865,28 @@ and run by hand through the 1.3.0 classifier; no test in the repository pins the
 
 The next five come from the kernel, the hook and the CLI:
 
+- **Two hooks and one approved push.** With the managed pre-push hook installed, an agent that holds a shell
+  approval after a secret read uses `stopbar push`. For a plain `git push`, the agent hook keeps that approval
+  and directs the caller to the runner. A plain push issued outside the agent still goes through the native hook.
+  The runner checks the gates and requires `spent + costPerCall < capNow`. It charges one risky shell step under
+  the state lock before starting the Git transport. It binds the invocation to the worktree snapshot and revision,
+  the remote name and push location, the destination branch and the HEAD object ID. The native hook reads Git's
+  actual update, checks HEAD and the gates again at cost zero, and confirms the same invocation once. An up-to-date
+  branch still goes through the native check. A new secret read invalidates a pending reservation. A failed transfer
+  does not restore an approval. The state records a digest of a random per-run value. The value itself stays in the runner and its Git
+  process tree. This assumes trusted Git, its configured transport helpers and isolation of the runner's environment.
+  Wait for Git to finish before granting another shell approval. If the runner was interrupted, a human can use
+  `stopbar approve-shell` to replace its reservation without resetting the session, even if the OS has reused its PID.
+  A runner whose reservation was replaced cannot confirm success. In a halted session the command preserves any
+  prior approval and reservation. Exit 0 then reports an existing approval; a new grant requires a running session.
+  A scoped push requires the executable pre-push hook generated by this version. The hook must point to the running
+  package or to a pinned copy with matching `bin/`, runtime files in `dist/`, and `package.json`.
+  The runner accepts a configured remote with one push location and a literal destination branch. Remote names
+  start with an ASCII letter or digit and may also contain dots, underscores and hyphens. The location may be
+  a local path, an SSH address in scp syntax, or a `file`, `git`, `http`, `https` or `ssh` URL.
+  With detached HEAD the caller must supply the destination. The runner refuses mirror remotes, configured push
+  refspecs, custom remote helpers or transport commands, and configured push options. It sends one commit to
+  one branch. Tags, deletions, submodule pushes and custom hook chains are outside its scope.
 - `stopbar clear-secret` clears the secret gate as a whole, not for one call: risky and outbound calls pass until
   the next secret read. It keeps an `approve-shell` approval that is held (`shellToken`), so after a later secret read
   that old approval lets one risky call through (`src/kernel.ts`; the unit test of `CLEAR_SECRET` compares
