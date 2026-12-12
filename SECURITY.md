@@ -996,7 +996,11 @@ Hash chain of the event log (since 1.3.0):
   A waiter can take over only after the owner has exited. A reused PID can delay recovery. Stop older hooks
   before upgrading because earlier versions can take over a live lock after 60 seconds. A timeout signals
   contention and does not authorize removal of a live writer's lock.
-  in the file).
+- Since 1.4.1 a waiter can remove a dead writer's unique marker, but it must then publish its own
+  nonempty directory before updating the PID file. The waiter can reclaim an empty PID file only
+  if it saw that same file while retiring the dead marker. If recovery itself stops after the marker
+  is removed, an empty PID file without that evidence stays busy. Check for active hooks before
+  manually resolving an abandoned lock.
 - A line that is not JSON between chained entries reads as a torn line of an old crash, not as an edit: the
   `journal chain` line stays `[OK]` ("taken in after earlier crashes"), the `events.jsonl` line of `doctor` gives a
   `[WARN]` with the line number, and `attest` lists it in `tornLines` with exit 0. A line with only `\r` is skipped by

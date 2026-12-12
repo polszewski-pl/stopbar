@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.4.1] (2026-12-12)
+
+Let active hooks finish before upgrading the pinned runtime. This update includes the changes from 1.3.1 through 1.4.0. The v1.4.0 tag failed Windows verification before publication.
+
+- Retry temporary Windows file access errors when recovering and releasing journal locks. Recheck ownership before retrying removal. A retry never runs the writer twice. Persistent errors still stop the operation.
+- After a crash, each contender must win a fresh directory claim before changing the PID file. Removing the dead writer’s marker grants no ownership. This prevents two recovering writers from entering the journal at once on Windows.
+- Ship both built-in PROBE regressions and reject missing, empty or malformed sets. Preserve the original input when shrinking failures and keep separate files for colliding seeds.
+- Show the active runtime and inspect Git hook delegation without invoking the hook. Include versioned evidence in `stopbar attest --format json`. PASS requires both gates on the current counted snapshot.
+- Test the installed npm archive and verify its SHA-256 before publication. Include Node 26 in CI.
+
 ## [1.4.0] (2026-12-12)
 
 - Show the active runtime in operator diagnostics and inspect local hook delegation without running the hook.
