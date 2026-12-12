@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.4.0] (2026-12-12)
+
+- Show the active runtime in operator diagnostics and inspect local hook delegation without running the hook.
+- Add a versioned evidence record to attest. PASS requires both gates on the current counted snapshot.
+- Measure build and test hook latency, lock contention and peak memory. Exercise Node 26 and test the npm tarball before publishing it.
+
+## [1.3.2] (2026-12-12)
+
+- Keep the journal writer exclusive until it exits or releases the lock. Serialize recovery, check file ownership and retry transient Windows open failures. Finish active hooks before upgrading the pinned runtime.
+
+## [1.3.1] (2026-12-12)
+
+- Reject missing, empty and malformed regression sets. Ship both built-in wrapper cases in the npm archive.
+- Preserve the original sequence during execution and shrink only reproducible failures. Keep separate files for colliding seeds.
+
 ## [1.3.0] (2026-12-05)
 
 The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c...`): a human `CLEAR_SECRET` step, and

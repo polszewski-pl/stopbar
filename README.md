@@ -453,6 +453,16 @@ tree with `git add -A`. An agent's plain `git push` after a secret read with an 
 `stopbar push` runs the same lookup before the runner starts. The first snapshot in a new environment also
 runs `git var GIT_CONFIG_SYSTEM` once (SECURITY.md section 2).
 
+### Measuring current hooks
+
+Run `node bench/scale.ts --sizes 100,5000 --rounds 20 --hold-ms 100` after building. Compare build and test pre-hooks separately and report p50, p95 and peak RSS. The contention sample includes an imposed wait. Use the same host for comparisons.
+
+### Evidence and diagnostics
+
+`stopbar attest --format json` includes `evidence` version 1. Its operation ID binds the journal digest to the observed tree snapshot. The scope lists the observed HEAD, counted snapshot and revision, and each gate result. A recorded failure is FAIL. Missing evidence, a new uncounted edit, an unfinished run or a legacy event without a snapshot yields UNKNOWN for that gate. PASS requires both recorded successes. Check `decision` separately. Review and budget rules may still block a commit. Keep the report outside the working tree you measure.
+
+The operator hints in `doctor` prefer the pinned runtime. Without a pin they use the configured local command. Diagnostics inspect direct calls and simple local shell delegation without executing hook files. Dynamic commands need manual review. Finish older hooks before upgrading the runtime.
+
 ## Tested platforms
 
 The `ci.yml` jobs on GitHub Actions run the following (section "Use in CI"):
@@ -460,7 +470,7 @@ The `ci.yml` jobs on GitHub Actions run the following (section "Use in CI"):
 | Job | Platform | Node | What runs |
 |---|---|---|---|
 | `test` | Ubuntu, macOS, Windows (`*-latest` runners) | 24 | build, typecheck, `npm test`, PROBE of `examples/bounded-queue.probe.ts` with mutants |
-| `test` | Ubuntu | 22.18 | the same (the lower bound of `engines.node`) |
+| `test` | Ubuntu | 22.18 and 26 | lower bound and current LTS |
 | `prove` | Ubuntu | 24 | `npm run prove` |
 | `lean` | Ubuntu | 24 | `lake build` of the Lean export with Lean 4.34.0 (`node scripts/verify-lean.ts --local`) |
 

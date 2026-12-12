@@ -9,7 +9,7 @@ import {fresh, HOOK_MATCHERS} from './commands.ts'
 import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
-import {CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, portableHookHint} from './integrations.ts'
+import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
 import {chainDetail} from './attest.ts'
@@ -134,28 +134,43 @@ function checkOtherClients(repo: Repo, ev: Ev[], add: (s: Check['status'], n: st
     else if (name === 'cursor' && JSON.stringify(hooksOf(j) ?? {}).includes('"failClosed":false')) add('WARN', `hooks ${name}`, `${f}: failClosed is false, so a crash of the hook lets the action run`)
     else add('OK', `hooks ${name}`, `${need.join(', ')} (${f.replace(/\\/g, '/').split('/').slice(-2).join('/')})`)
   }
-  let hd: {dir: string; customHooksPath: string | null} = {dir: join(repo.gitDir, 'hooks'), customHooksPath: null}
-  try { hd = gitHooksDir(repo) } catch { /* default */ }
+  let hd: ReturnType<typeof gitHooksDir>
+  try { hd = gitHooksDir(repo) } catch {
+    add('FAIL', 'hooks git', 'unresolved: cannot determine the active Git hooks directory')
+    return {clients: found, git: 0}
+  }
   const {dir} = hd
   // a Stopbar line that is not a comment: the hook init writes, or `stopbar git-hook <name>` chained by hand (Husky, Lefthook)
   const calls = (n: string) => new RegExp(`^[^#\\n]*stopbar(\\.mjs)?"?\\s+git-hook\\s+${n}\\b`, 'm')
-  const NAMES = ['pre-commit', 'pre-push']
-  const gh = NAMES.filter((n) => existsSync(join(dir, n)) && calls(n).test(readFileSync(join(dir, n), 'utf8')))
+  let cli = cliOf({})
+  try { cli = cliOf(readConfig(repo)) } catch { /* reported by the config.json check */ }
+  const NAMES = ['pre-commit', 'pre-push'] as const
+  const confirmed: string[] = [], unresolved: string[] = []
+  const gh = NAMES.filter((n) => {
+    const chain = traceGitHook(repo, dir, n, cli)
+    if (chain.state === 'direct' || chain.state === 'delegated') {
+      confirmed.push(chain.detail)
+      return true
+    }
+    if (chain.state === 'unresolved') unresolved.push(n)
+    if (chain.state !== 'absent') add(chain.state === 'broken' ? 'FAIL' : 'WARN', 'git chain', chain.detail)
+    return false
+  })
   const lacking = NAMES.filter((n) => !gh.includes(n))
   const verb = (ns: string[]) => `git ${ns.map((n) => (n === 'pre-commit' ? 'commit' : 'push')).join(' and git ')} ${ns.length > 1 ? 'are' : 'is'}`
   // the git hooks close what an agent hook cannot see (UNGATED_BY_AGENT_HOOKS) and every commit made outside an agent
-  if (!lacking.length) { add('OK', 'hooks git', `pre-commit, pre-push in ${dir}`); return {clients: found, git: gh.length} }
-  let cli = cliOf({})
-  try { cli = cliOf(readConfig(repo)) } catch { /* reported by the config.json check */ }
-  const pinned = existsSync(join(repo.stateDir, 'runtime', 'bin', 'stopbar.mjs'))
+  if (!lacking.length) { add('OK', 'hooks git', `pre-commit, pre-push in ${dir} (${confirmed.join('; ')}, static check)`); return {clients: found, git: gh.length} }
+  const pinned = activePin(repo, ev)
   const hint = portableHookHint(dir, repo.root, cli, pinned, lacking)
+  const verdict = (ns: string[]) => ns.some(n => unresolved.includes(n))
+    ? `${verb(ns)} not confirmed by static inspection` : `${verb(ns)} NOT gated by Stopbar`
   // a git hook that was there and is gone is a FAIL (an agent or a tool removed the gate); never configured is a WARN
   const gone = lacking.map((n) => ({n, why: hookWasThere(repo, dir, n, ev, calls(n), gh.length === 1)})).filter((x) => x.why)
   if (gone.length) {
     add('FAIL', 'hooks git', `the Stopbar ${gone.map((g) => g.n).join(' and ')} hook ${gone.length > 1 ? 'were' : 'was'} configured and ${gone.length > 1 ? 'are' : 'is'} gone from ${dir} ` +
-      `(${gone.map((g) => `${g.n}: ${g.why}`).join('; ')}): ${verb(gone.map((g) => g.n))} NOT gated by Stopbar. A human restores ${hd.customHooksPath !== null ? `the line: ${hint}` : 'it: `stopbar upgrade --hooks git`'}`)
+      `(${gone.map((g) => `${g.n}: ${g.why}`).join('; ')}): ${verdict(gone.map((g) => g.n))}. A human restores ${hd.customHooksPath !== null ? `the line: ${hint}` : 'it: `stopbar upgrade --hooks git`'}`)
   } else if (hd.customHooksPath !== null) {
-    add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook in the custom core.hooksPath (${dir}): ${verb(lacking)} NOT gated by Stopbar in this repository. ` +
+    add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook confirmed in the custom core.hooksPath (${dir}): ${verdict(lacking)} in this repository. ` +
       `Stopbar does not write shared or tracked hooks; a human chains them in the existing hook manager: ${hint}; ` +
       'or runs `stopbar upgrade --hooks git --force-hooks` to write them there, keeping a .stopbar-backup')
   } else add('WARN', 'hooks git', `no Stopbar ${lacking.join(' and ')} hook in ${dir}: the agent hooks do not gate ${UNGATED_BY_AGENT_HOOKS}, which only the git hooks see; a human runs \`stopbar upgrade --hooks git\``)
@@ -356,9 +371,9 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
   let repo: Repo | null = null
   try { repo = findRepo(o.repo ?? process.cwd()); add('OK', 'repository', `${repo.root} (state in ${repo.stateDir})`) } catch (e) { add('FAIL', 'repository', (e as Error).message) }
   if (repo) {
-    let cfgOk = false
+    let cfgOk = false, localCli = cliOf({})
     try {
-      const cfg = readConfig(repo); cfgOk = true
+      const cfg = readConfig(repo); cfgOk = true; localCli = cliOf(cfg)
       add('OK', 'config.json', `profile ${cfg.profile}; build \`${cfg.buildCmd}\`; full tests \`${cfg.fullTestCmd}\`; maxRetries ${cfg.maxRetries}; cap ${cfg.cap}; ` +
         `${cfg.paths.tests.length}/${cfg.paths.testConfig.length}/${cfg.paths.secrets.length} test/config/secret patterns; safeTools ${JSON.stringify(cfg.safeTools ?? DEFAULT_SAFE_TOOLS)}${cfg.baseRef ? `; baseRef ${cfg.baseRef}` : ''}; ` +
         `stopGate ${cfg.stopGate ?? 'block'}; cli ${cliOf(cfg)}${cfg.requireRun ? '; requireRun: true' : ''}; ` +
@@ -386,7 +401,12 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     add(chain.status === 'broken' ? 'FAIL' : unchecked ? 'WARN' : chain.status === 'crash' ? (chain.busy ? 'SKIP' : 'WARN') : 'OK', 'journal chain',
       chainDetail(chain) + (unchecked ? '; state.json is not readable as kernel version 3: the head it names was not checked' : ''))
     const rt = join(repo.stateDir, 'runtime', 'dist', 'kernel.gen.js')
-    if (existsSync(rt)) {
+    const pinned = activePin(repo, ev.events)
+    if (cfgOk) {
+      const launcher = pinned ? PINNED_CLI : localCli
+      add('OK', 'gate commands', `operator: \`${launcher} run build\` and \`${launcher} run test\``)
+    }
+    if (pinned) {
       const same = existsSync(join(PKG_ROOT, 'dist', 'kernel.gen.js')) && sha(rt) === sha(join(PKG_ROOT, 'dist', 'kernel.gen.js'))
       add(same ? 'OK' : 'WARN', 'pinned runtime', `${join(repo.stateDir, 'runtime')}${same ? ' (same kernel as this package)' : ' differs from this package: a human runs `stopbar upgrade` to re-pin (state and gates are kept)'}`)
     } else if (cfgOk) add('WARN', 'pinned runtime', 'none: hooks run an unpinned copy (init --no-pin)')

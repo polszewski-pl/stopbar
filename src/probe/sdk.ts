@@ -218,7 +218,8 @@ export function defineModel<S>(spec: ModelSpec<S>): ProbeTarget<ModelRun> & {mut
           const def = a && typeof a === 'object' ? byName.get(a.t) : undefined
           if (!def) throw new MismatchError('unknown action', [...byName.keys()], a)
           cov[def.name] = (cov[def.name] ?? 0) + 1
-          await def.run(state as S, a.args, check)
+          // A target may pass args to code that consumes or edits them. Keep the saved action intact.
+          await def.run(state as S, structuredClone(a.args), check)
           await checkAll()
         }
         out = {ok: true, steps: run.actions.length, cov}

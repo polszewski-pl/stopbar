@@ -94,7 +94,9 @@ export async function loadCmd(cmd: string, o: {cwd?: string; repo?: string; targ
 /** Every execute starts in an empty scratch directory. */
 async function exec(t: Runnable, run: ProbeRun, dir: string, mutant?: string): Promise<Outcome> {
   rmSync(dir, {recursive: true, force: true, maxRetries: 5}); mkdirSync(dir, {recursive: true})
-  return mutant === undefined ? t.execute(run, dir) : t.execute(run, dir, mutant)
+  // A custom target may mutate its input. Shrinking and replay must see the original data.
+  const input = structuredClone(run)
+  return mutant === undefined ? t.execute(input, dir) : t.execute(input, dir, mutant)
 }
 
 /** Delta debugging: the shortest sequence that still fails the same way (same `what`). Deterministic order.
@@ -104,7 +106,11 @@ export async function shrink<R extends ProbeRun>(t: Runnable, run: R, dir: strin
   let cur = run
   const fails = async (r: R) => { const x = await exec(t, r, dir); return !x.ok && x.mismatch.what === what }
   const end = await exec(t, cur, dir)
-  if (!end.ok) cur = {...cur, actions: cur.actions.slice(0, end.mismatch.step + 1)}
+  if (end.ok || end.mismatch.what !== what) return run
+  if (end.mismatch.step + 1 < cur.actions.length) {
+    const prefix = {...cur, actions: cur.actions.slice(0, end.mismatch.step + 1)}
+    if (await fails(prefix)) cur = prefix
+  }
   phase1: while (cur.actions.length > 2) {
     for (let size = Math.floor(cur.actions.length / 2); size >= 2; size = Math.floor(size / 2)) {
       for (let at = 0; at < cur.actions.length; at += size) {
@@ -155,7 +161,7 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
     return res
   }
   for (const f of p.regs) {
-    const run = JSON.parse(readFileSync(f, 'utf8')).run
+    const run = readRegression(f)
     const dir = join(p.work, `reg-${run.seed}-${process.pid}`)
     const x = await exec(t, run, dir)
     res.push({regression: f, seed: run.seed, ...x, ...(x.ok ? {} : {run})})
@@ -168,7 +174,13 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
     if (!x.ok) {
       const min = await shrink(t, run, dir, x.mismatch.what)
       const again = await exec(t, min, dir)
-      res.push({seed, ...x, minimal: min, minimalMismatch: again.ok ? null : again.mismatch})
+      if (!again.ok && again.mismatch.what === x.mismatch.what) {
+        res.push({seed, ...x, minimal: min, minimalMismatch: again.mismatch})
+      } else {
+        // Keep the failure, but never advertise a passing or unrelated sequence as its reproduction.
+        const original = await exec(t, run, dir)
+        res.push({seed, ...x, run, unconfirmed: original.ok || original.mismatch.what !== x.mismatch.what})
+      }
     } else res.push({seed, ...x})
     rmSync(dir, {recursive: true, force: true, maxRetries: 5})
   }
@@ -189,7 +201,7 @@ function defaultWork(dir: string): string {
  *  line (Windows ~32 KB, Linux 128 KB per argument) at large --runs or --mutant-runs. The file goes when the worker ends. */
 let workerFiles = 0
 /** One result line of a worker (see share): a run or a regression, or a mutant with `mutant` set. */
-type RunResult = Outcome & {seed: number; regression?: string; run?: ProbeRun; minimal?: ProbeRun; minimalMismatch?: Mismatch | null}
+type RunResult = Outcome & {seed: number; regression?: string; run?: ProbeRun; minimal?: ProbeRun; minimalMismatch?: Mismatch; unconfirmed?: boolean}
 type MutantResult = {mutant: string; killed: true; seed: number; tried: number; mismatch: Mismatch} | {mutant: string; killed: false; tried: number}
 
 function spawnWorker<T extends RunResult | MutantResult>(p: Part): Promise<T[]> {
@@ -200,13 +212,13 @@ function spawnWorker<T extends RunResult | MutantResult>(p: Part): Promise<T[]> 
     let s = ''
     ch.stdout.on('data', (d) => { s += d })
     ch.on('error', (e) => { rmSync(file, {force: true}); bad(e) })
-    ch.on('exit', (code) => {
+    ch.on('close', (code) => {
       rmSync(file, {force: true, maxRetries: 5})
       let v: unknown
       try { v = JSON.parse(s.trim().split('\n').pop()!) } catch { return bad(new Error(`probe worker exit ${code}: ${s.slice(0, 500)}`)) }
       const error = v && typeof v === 'object' && !Array.isArray(v) ? (v as {error?: unknown}).error : undefined
       if (typeof error === 'string') bad(new ProbeError(error))
-      else if (Array.isArray(v)) ok(v as T[])
+      else if (code === 0 && Array.isArray(v) && v.length === (p.mutant === undefined ? p.regs.length + p.seeds.length : 1)) ok(v as T[])
       else bad(new Error(`probe worker exit ${code}: not a result list: ${s.slice(0, 500)}`))
     })
   })
@@ -220,9 +232,24 @@ async function pool<T, U>(xs: T[], jobs: number, f: (x: T) => Promise<U>): Promi
   return out
 }
 
-/** A saved reproduction or regression: JSON with a run of actions (summary.json and other files are skipped). */
-function isRegression(f: string): boolean {
-  try { const j = JSON.parse(readFileSync(f, 'utf8')); return !!j?.run && Array.isArray(j.run.actions) && typeof j.run.seed === 'number' } catch { return false }
+function readRegression(f: string): ProbeRun {
+  let run: ProbeRun | undefined
+  try { run = JSON.parse(readFileSync(f, 'utf8'))?.run }
+  catch { throw new ProbeError(`cannot read regression JSON: ${f}`) }
+  if (!run || !Array.isArray(run.actions) || !Number.isSafeInteger(run.seed)) {
+    throw new ProbeError(`invalid regression: ${f} (expected run.seed and run.actions)`)
+  }
+  return run
+}
+
+function regressionFiles(dir: string): string[] {
+  let files: string[]
+  try { files = readdirSync(dir) }
+  catch { throw new ProbeError(`cannot read regression directory: ${dir}`) }
+  const cases = files.filter((f) => f.endsWith('.json') && f !== 'summary.json').sort().map((f) => join(dir, f))
+  if (!cases.length) throw new ProbeError(`no regression cases in ${dir}`)
+  for (const f of cases) readRegression(f)
+  return cases
 }
 
 export async function probe(o: ProbeOptions = {}) {
@@ -246,12 +273,14 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   const work = o.work ?? defaultWork(repoDir), out = o.out ?? join(work, 'out')
   // a file target replays only the regressions the user names; the wrapper also has Stopbar's own
   const regDir = o.regressions ?? (R.file || R.cmd !== undefined ? null : join(PKG_ROOT, 'tests', 'regressions'))
-  const regs = regDir && existsSync(regDir) ? readdirSync(regDir).filter((f) => f.endsWith('.json')).sort().map((f) => join(regDir, f)).filter(isRegression) : []
+  const regs = regDir === null ? [] : regressionFiles(regDir)
   const seeds = o.regressionsOnly ? [] : Array.from({length: runs}, (_, i) => seed0 + i)
+  if (!regs.length && !seeds.length) throw new ProbeError('no probe cases: specify --runs or a nonempty --regressions directory')
   mkdirSync(work, {recursive: true}); mkdirSync(out, {recursive: true})
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
   // old reproductions go, unless they are the regressions of this run
-  if (!regDir || resolve(regDir) !== resolve(out)) for (const f of readdirSync(out)) if (/^repro-\d+\.json$/.test(f)) rmSync(join(out, f))
+  const replayInPlace = regDir !== null && resolve(regDir) === resolve(out)
+  if (!replayInPlace) for (const f of readdirSync(out)) if (/^repro--?\d+(?:-[a-f0-9]{16})?\.json$/.test(f)) rmSync(join(out, f))
   const targetPath = R.file ? relPath(repoDir, R.file) : t.name
   const cmdField = R.cmd !== undefined ? {targetCmd: R.cmd} : {}
   const cmdPart = R.cmd !== undefined ? {cmd: R.cmd, ...(o.cmdTimeoutMs !== undefined ? {timeoutMs: o.cmdTimeoutMs} : {})} : {}
@@ -264,13 +293,24 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   const results = (await Promise.all(parts.filter((p) => p.seeds.length || p.regs.length).map((p) => spawnWorker<RunResult>(p)))).flat()
     .sort((a, b) => (a.regression ? 0 : 1) - (b.regression ? 0 : 1) || a.seed - b.seed)
   const failed = results.filter((r): r is RunResult & {ok: false} => !r.ok)
+  const used = new Set<number>()
   for (const f of failed) {
-    const file = join(out, `repro-${f.seed}.json`)
+    if (f.unconfirmed) {
+      log(`FAIL seed ${f.seed}: ${f.mismatch.what} at step ${f.mismatch.step} (unconfirmed on replay; no reproduction saved)`)
+      continue
+    }
     const run = f.minimal ?? f.run ?? await t.generate(f.seed)
+    if (replayInPlace && f.regression) {
+      log(`FAIL seed ${f.seed}: ${f.mismatch.what} at step ${f.mismatch.step} (regression ${f.regression})`)
+      continue
+    }
+    const suffix = used.has(f.seed) || replayInPlace ? '-' + sha(JSON.stringify([f.regression ?? null, run])).slice(0, 16) : ''
+    const file = join(out, `repro-${f.seed}${suffix}.json`)
+    used.add(f.seed)
     writeFileSync(file, JSON.stringify({target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, found: new Date().toISOString(), mismatch: f.minimalMismatch ?? f.mismatch, run}, null, 1) + '\n')
     log(`FAIL seed ${f.seed}${f.regression ? ' (regression ' + f.regression + ')' : ''}: ${f.mismatch.what} at step ${f.mismatch.step} ${JSON.stringify(f.mismatch.action)}\n  expected ${JSON.stringify(f.mismatch.expected)}\n  actual   ${JSON.stringify(f.mismatch.actual)}\n  ${f.minimal ? 'minimal ' : ''}reproduction (${run.actions.length} steps): ${file}`)
   }
-  const ok = results.filter((r): r is RunResult & {ok: true} => r.ok && !r.regression)
+  const ok = results.filter((r): r is RunResult & {ok: true} => r.ok)
   const coverage: Record<string, number> = {}
   for (const r of ok) for (const [k, v] of Object.entries(r.cov)) coverage[k] = (coverage[k] ?? 0) + v
 
@@ -291,7 +331,7 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
 
   const passOk = failed.length === 0 && (!mutants || mutants.survived.length === 0)
   const summary = {target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, targetSha256: R.sha256, ok: passOk, runs: seeds.length, regressions: regs.length,
-    passed: results.filter((r) => r.ok).length, failed: failed.length,
+    passed: results.filter((r) => r.ok).length, failed: failed.length, unconfirmed: failed.filter((r) => r.unconfirmed).length,
     steps: ok.reduce((s, r) => s + r.steps, 0), hookCalls: ok.reduce((s, r) => s + (r.hooks ?? 0), 0), seeds: seeds.length ? `${seed0}..${seed0 + seeds.length - 1}` : '-',
     jobs, seconds: Math.round((Date.now() - t0) / 1000), coverage, ...(mutants ? {mutants} : {})}
   const summaryFile = join(out, 'summary.json'), summaryText = JSON.stringify(summary, null, 1) + '\n'

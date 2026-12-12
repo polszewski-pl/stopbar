@@ -13,5 +13,5 @@ cp.execFileSync = function (file, ...rest) {
 syncBuiltinESMExports()
 const t0 = performance.now()
 process.on('exit', () => {
-  if (process.env.BENCH_GIT_OUT) appendFileSync(process.env.BENCH_GIT_OUT, JSON.stringify({gitCalls: n, gitMs: Math.round(ms), uptimeMs: Math.round(process.uptime() * 1000), afterPreloadMs: Math.round(performance.now() - t0)}) + '\n')
+  if (process.env.BENCH_GIT_OUT) appendFileSync(process.env.BENCH_GIT_OUT, JSON.stringify({gitCalls: n, gitMs: Math.round(ms), peakRssKiB: process.resourceUsage().maxRSS, uptimeMs: Math.round(process.uptime() * 1000), afterPreloadMs: Math.round(performance.now() - t0)}) + '\n')
 })

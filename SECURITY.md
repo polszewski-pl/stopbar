@@ -343,7 +343,7 @@ There is no proof for them.
   point at the package used to install them.
 - **Fail closed.** Bad hook input, a missing or damaged `config.json` or `state.json`, a busy lock, or any internal
   error gives exit 2 with a fix on stderr. Every tool call is then blocked until a human repairs the state. A lock
-  whose process has ended, or that is older than 60 s, is taken over. 1.3.0 code that reads a `state.json` of 1.2.x
+  whose process has ended can be recovered. An active owner retains the lock regardless of age. 1.3.0 code that reads a `state.json` of 1.2.x
   (kernel version 2) also fails closed: the hooks and `stopbar run` of a 1.3.0 runtime, and `status`, `attest`,
   `approve-tests`, `approve-shell`, `clear-secret` and `resume` of the 1.3.0 CLI; `upgrade` and `reset` read it.
   Hooks that run a pinned 1.2.x runtime are not affected until `stopbar upgrade` re-pins it (CHANGELOG.md, "Upgrade
@@ -992,16 +992,10 @@ Hash chain of the event log (since 1.3.0):
 - Entries appended with a correct link and no change of `state.json` look the same: a crash trace, and after the next
   hook event a valid log. `attest` builds its human actions and probe evidence from log lines, so such entries appear
   there. They change no gate decision, which `state.json` holds.
-- A lock older than 60 s is taken over, also from a live process. Two processes can then fork the chain (a `[FAIL]`
-  that names a removed, added or moved entry). A live call older than 60 s that has appended entries without saving
-  the head is reported as a process that ended mid-call. The same can happen after an owner that died: two processes
-  that wait for its lock can both find it stale, and the second one removes the lock that the first one has just
-  created, so both enter the section under the lock (`withLock` in `src/store.ts`; read from the code, not
-  reproduced). Then the `state.json` that one process writes can overwrite the one that the other wrote, so a step of
-  the other may be lost, for example a gate result, a failure count or a test taint. The chain forks when the entries
-  of both processes interleave; `doctor` and `attest` show the fork after the fact, and it does not bring the lost
-  step back. A step can also be lost without a fork: a process that writes the state it read before the other's write
-  and appends its entries after the other's leaves one linear chain (the first entry of a call links to the last entry
+- Since 1.3.2 a writer publishes a unique owner marker in `lock.owner` before it opens the PID file.
+  A waiter can take over only after the owner has exited. A reused PID can delay recovery. Stop older hooks
+  before upgrading because earlier versions can take over a live lock after 60 seconds. A timeout signals
+  contention and does not authorize removal of a live writer's lock.
   in the file).
 - A line that is not JSON between chained entries reads as a torn line of an old crash, not as an edit: the
   `journal chain` line stays `[OK]` ("taken in after earlier crashes"), the `events.jsonl` line of `doctor` gives a

@@ -6,6 +6,13 @@ on:
   pull_request:
   # release.yml runs the full CI (all jobs below) on the tagged commit before it publishes.
   workflow_call:
+    outputs:
+      package_id:
+        description: Immutable artifact containing the tested npm package
+        value: ${{ jobs.package.outputs.package_id }}
+      package_sha256:
+        description: SHA-256 of the tested tarball
+        value: ${{ jobs.package.outputs.package_sha256 }}
 
 permissions:
   contents: read
@@ -27,6 +34,8 @@ jobs:
         include:
           - os: ubuntu-latest
             node: '22.18'
+          - os: ubuntu-latest
+            node: '26'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -79,3 +88,42 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node scripts/verify-lean.ts --local
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      package_id: ${{ steps.upload.outputs.artifact-id }}
+      package_sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install the tarball and run its bundled regressions
+        id: pack
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+          version="$(node -p "require('./package.json').version")"
+          archive="$RUNNER_TEMP/package/stopbar-$version.tgz"
+          digest="$(sha256sum "$archive")"
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          cd "$(mktemp -d)"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$archive"
+          test "$(npx --no-install stopbar --version)" = "$version"
+          node --input-type=module -e "await import('stopbar/probe')"
+          npx --no-install stopbar probe --target wrapper --regressions-only --jobs 1 --out results --no-record
+          node -e "const r=require('./results/summary.json'); if (!r.ok || r.regressions < 2 || r.passed !== r.regressions) throw Error('missing bundled regressions')"
+          echo "$digest" | sha256sum --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        id: upload
+        with:
+          name: stopbar-npm-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          compression-level: 0
