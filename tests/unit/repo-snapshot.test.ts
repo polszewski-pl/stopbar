@@ -13,6 +13,14 @@ import {removeDir, tempDir} from '../lib.ts'
 import {createHash} from 'node:crypto'
 import {changesSinceRef, differsFromHead, digest, type Entries, findRepo, forgetSnapshots, gitCalls, parseIndex, type Repo, snapshot} from '../../dist/repo.js'
 
+// A parent process can inject git config with GIT_CONFIG_COUNT. envKey() in src/repo.ts then
+// refuses the watch and every later snapshot runs git, so the fast-path assertions below would fail
+// for a reason that is not a tree change. Drop those variables for this file. The test that injects
+// core.quotePath sets them itself.
+for (const key of Object.keys(process.env)) {
+  if (key === 'GIT_CONFIG' || key === 'GIT_CONFIG_COUNT' || key === 'GIT_CONFIG_PARAMETERS' || /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)) delete process.env[key]
+}
+
 const TMP = tempDir('unit-repo-snapshot')
 after(() => removeDir(TMP))
 const ID = ['-c', 'user.name=u', '-c', 'user.email=u@x.invalid', '-c', 'commit.gpgsign=false']
@@ -355,6 +363,27 @@ test('the environment decides: GIT_DIR or GIT_WORK_TREE set means always git; an
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k]
     Object.assign(process.env, keep)
+  }
+})
+
+test('GIT_CONFIG_COUNT disables the watch even for a display-only key', () => {
+  const h = harness('git-config-count', BASE)
+  h.check('initial')
+  // core.quotePath does not change the index. The watch still must not run: the same channel can
+  // inject core.excludesFile, and envKey() does not try to tell those keys apart.
+  process.env.GIT_CONFIG_COUNT = '1'
+  process.env.GIT_CONFIG_KEY_0 = 'core.quotePath'
+  process.env.GIT_CONFIG_VALUE_0 = 'false'
+  try {
+    const n = h.snap()
+    assert.ok(n.calls >= 1, 'injected git config must not trust the watch file')
+    const o = oldSnapshot(h.d, h.old)
+    assert.equal(n.id, o.id)
+    assert.deepEqual([...n.entries], [...o.entries])
+  } finally {
+    delete process.env.GIT_CONFIG_COUNT
+    delete process.env.GIT_CONFIG_KEY_0
+    delete process.env.GIT_CONFIG_VALUE_0
   }
 })
 
