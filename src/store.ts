@@ -1,13 +1,13 @@
 // State, config and event log in <git-dir>/stopbar/. Lock for concurrent hooks. Damaged files fail closed.
-import {createHash} from 'node:crypto'
-import {closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync} from 'node:fs'
+import {createHash, randomUUID} from 'node:crypto'
+import {closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync} from 'node:fs'
 import {join} from 'node:path'
 import {type Config, ConfigError, validateConfig} from './config.ts'
 import {CODEC} from './kernel.gen.js'
 import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.3.1'
+export const VERSION = '1.3.2'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3
@@ -49,32 +49,95 @@ export const paths = files
 
 // ---------------------------------------------------------------- lock
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' }
+const errno = (e: unknown) => (e as NodeJS.ErrnoException).code
+function ended(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return false } catch (e) { return errno(e) === 'ESRCH' }
 }
-/** Exclusive lock file with the owner's pid. A lock whose owner died, or older than 60 s, is stale and taken over. */
-export function withLock<T>(r: Repo, f: () => T, waitMs = 20000): T {
-  const lock = files(r).lock
-  mkdirSync(r.stateDir, {recursive: true})
-  const until = Date.now() + waitMs
-  for (;;) {
-    try {
-      const fd = openSync(lock, 'wx')
-      writeSync(fd, String(process.pid)); closeSync(fd)
-      break
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-      let stale = false
-      try {
-        const pid = Number(readFileSync(lock, 'utf8'))
-        const age = Date.now() - statSync(lock).mtimeMs
-        stale = (Number.isSafeInteger(pid) && pid > 0 && !alive(pid)) || age > 60000
-      } catch { /* lock vanished between calls */ }
-      if (stale) { rmSync(lock, {force: true}); continue }
-      if (Date.now() > until) throw new FailClosed(`lock ${lock} busy for ${waitMs / 1000} s`, 'another Stopbar hook is running; if none is, delete the lock file')
-      sleep(5)
-    }
+
+// A stale lock file cannot be reclaimed with a read followed by unlink: a second waiter could
+// unlink the next writer's lock. Serialize acquisition and recovery with a nonempty directory,
+// published in one rename. After a crash exactly one contender can rename the dead writer's
+// unique marker to its own. rmdir cannot remove a successor's nonempty directory.
+function dropClaim(dir: string, marker: string) {
+  try { unlinkSync(join(dir, marker)) } catch (e) { if (errno(e) !== 'ENOENT') throw e }
+  try { rmdirSync(dir) } catch (e) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errno(e) ?? '')) throw e
   }
+}
+
+function claim(lock: string, until: number) {
+  const marker = `${process.pid}-${randomUUID()}`, ready = `${lock}.${marker}`, dir = lock + '.owner'
+  mkdirSync(ready)
+  let published = false, adopted = false
+  try {
+    writeFileSync(join(ready, marker), '')
+    for (;;) {
+      try { renameSync(ready, dir); published = true; break }
+      catch (e) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(errno(e) ?? '')) throw e
+        try {
+          const names = readdirSync(dir)
+          if (!names.length) rmdirSync(dir)
+          else if (names.length === 1 && /^\d+-[a-f0-9-]{36}$/.test(names[0]) && ended(Number(names[0].split('-')[0]))) {
+            renameSync(join(dir, names[0]), join(dir, marker))
+            adopted = true
+            break
+          }
+        } catch (err) {
+          if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(errno(err) ?? '')) throw err
+        }
+        if (Date.now() >= until) throw new FailClosed(`lock ${lock} busy`, 'wait for the running Stopbar hook')
+        sleep(5)
+      }
+    }
+  } finally { if (!published) dropClaim(ready, marker) }
+  return {adopted, release: () => dropClaim(dir, marker)}
+}
+
+// Preserve the PID file for older hooks and journal readers. A short Windows delete-pending
+// window may give EPERM instead of EEXIST. Never treat a lasting permission error as success.
+function publishPid(lock: string, until: number, adopted: boolean) {
+  for (let retries = 0; ; retries++) {
+    let fd: number
+    try { fd = openSync(lock, 'wx') }
+    catch (e) {
+      if (errno(e) === 'EEXIST') {
+        // A crash between exclusive creation and the write leaves an empty PID. Reclaim it
+        // only after atomically adopting the claim of a dead process.
+        if (!lockHeld(lock) || (adopted && readFileSync(lock, 'utf8') === '')) { rmSync(lock, {force: true}); continue }
+        if (Date.now() >= until) throw new FailClosed(`lock ${lock} busy`, 'wait for the running Stopbar hook')
+      } else if (retries >= 20 || Date.now() >= until || !['EPERM','EACCES','EBUSY'].includes(errno(e) ?? '')) throw e
+      sleep(5)
+      continue
+    }
+    try {
+      writeSync(fd, String(process.pid))
+      return fstatSync(fd,{bigint:true})
+    } finally { closeSync(fd) }
+  }
+}
+
+function acquire(lock: string, until: number) {
+  const {release, adopted} = claim(lock, until)
+  try {
+    const owner = publishPid(lock, until, adopted)
+    return () => {
+      try {
+        const current = statSync(lock, {bigint: true})
+        if (owner.dev !== current.dev || owner.ino !== current.ino || readFileSync(lock, 'utf8') !== String(process.pid)) {
+          throw new FailClosed(`lock ${lock} owner changed`)
+        }
+        rmSync(lock, {force: true})
+      } finally { release() }
+    }
+  } catch(e) { release(); throw e }
+}
+
+/** The wait bounds the contender. The owner keeps exclusivity until release or process exit. */
+export function withLock<T>(r: Repo, f: () => T, waitMs = 20000): T {
+  mkdirSync(r.stateDir, {recursive: true})
+  const release = acquire(files(r).lock, Date.now() + waitMs)
   // the journal head of this call: the first entry reads it from the file, the last one is saved to state.json
   const call = newCall()
   calls.set(r.stateDir, call)
@@ -82,7 +145,7 @@ export function withLock<T>(r: Repo, f: () => T, waitMs = 20000): T {
     const out = f()
     saveHead(r, call)
     return out
-  } finally { calls.delete(r.stateDir); rmSync(lock, {force: true}) }
+  } finally { calls.delete(r.stateDir); release() }
 }
 
 // ---------------------------------------------------------------- the journal head of one call
@@ -515,7 +578,7 @@ function foundIn(cs: Record<string, unknown>): Found | null {
  *  - a journal that has no chained entry yet (1.2.x, early 1.3.0 builds): nothing binds its lines until the first
  *    chained write; lines that are no JSON and blank lines after a chain began are covered only by the chainStart of a
  *    later reset;
- *  - two processes inside the lock at once (a lock older than 60 s is taken over from a live process): their entries can
+ *  - concurrent writes made by older releases or outside the lock: their entries can
  *    link to the same entry, which is reported as a broken link, not told apart from an edit.
  *  `stopbar doctor` and `stopbar attest` give the count of entries after the head state.json names, so a human sees how
  *  much of the journal rests on the chain alone. A check that needs a secret (a signed head, an anchor outside the
@@ -616,8 +679,7 @@ export function verifyJournal(journal: string | Buffer | Iterable<Buffer>, state
             }
           }
         } else if (!prev) bad(no, 'start', `the first chained entry links to ${short(prevHash)}, an entry that is not in the file: the entries before it were removed`)
-        // a known limit: a lock older than 60 s is taken over, also from a live process; the two processes are then
-        // inside the lock at once and their entries can link to the same entry, which is reported here like an edit
+        // A fork in a journal written by an older release is reported here like an edit.
         else if (prevHash !== prev.hash) bad(no, 'link', `prevHash ${short(prevHash)} is not the hash of the chained entry before it (line ${prev.line}, ${short(prev.hash)}): an entry was removed, added or moved here`)
         if (isCall) {
           if (started) seen = p ?? -1 // the command took state.json as it was
@@ -673,12 +735,10 @@ export function verifyJournal(journal: string | Buffer | Iterable<Buffer>, state
     problems: cur.list, problemCount: cur.count, crash, notes: [...notes, ...unconfirmed], lines, linesSha256: digest.digest('hex'), starts, stateBound: stateHead !== undefined, afterStateHead,
     recovered: {tornLines: torn - (tornLast ? 1 : 0), stateBehind}, busy: false}
 }
-/** Whether a call holds the lock now: the lock file of a live process, not older than the age at which it is taken over. */
+/** A live or indeterminate PID stays busy regardless of the marker's age. */
 function lockHeld(lock: string): boolean {
-  try {
-    const pid = Number(readFileSync(lock, 'utf8'))
-    return !(Number.isSafeInteger(pid) && pid > 0 && !alive(pid)) && Date.now() - statSync(lock).mtimeMs <= 60000
-  } catch { return false }
+  try { return !ended(Number(readFileSync(lock, 'utf8'))) }
+  catch (e) { return errno(e) !== 'ENOENT' }
 }
 /** The chain of this repository's events.jsonl against its state.json. Read-only and without the lock, so the two files
  *  are read as one pair: state.json, the journal, then state.json again. A call in progress (the lock is held) or a

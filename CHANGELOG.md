@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.3.2] (2026-12-12)
+
+- Keep the journal writer exclusive until it exits or releases the lock. Serialize recovery, check file ownership and retry transient Windows open failures. Finish active hooks before upgrading the pinned runtime.
+
 ## [1.3.1] (2026-12-12)
 
 - Reject missing, empty and malformed regression sets. Ship both built-in wrapper cases in the npm archive.

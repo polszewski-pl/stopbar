@@ -1,6 +1,6 @@
 {
   "name": "stopbar",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "Execution gate for AI coding agents: a commit needs a passing build and full test suite on the current tree, edits of existing tests or test config need a human approval, and risky or outbound calls pause after a secret read. The decision kernel is proven by induction (Lean export checked); the hooks around it are tested, not proven. Not a security boundary without an OS sandbox.",
   "author": "Paweł Olszewski <kontakt@polszewski.com>",
   "license": "MIT",
