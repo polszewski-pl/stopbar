@@ -7,7 +7,7 @@ import {CODEC} from './kernel.gen.js'
 import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.3.0'
+export const VERSION = '1.3.1'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3

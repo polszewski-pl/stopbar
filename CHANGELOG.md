@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.1] (2026-12-12)
+
+- Reject missing, empty and malformed regression sets. Ship both built-in wrapper cases in the npm archive.
+- Preserve the original sequence during execution and shrink only reproducible failures. Keep separate files for colliding seeds.
+
 ## [1.3.0] (2026-12-05)
 
 The kernel changed (kernel version 3, `src/kernel.ts` sha256 `85935d5738d30a1c...`): a human `CLEAR_SECRET` step, and

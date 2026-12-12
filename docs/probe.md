@@ -34,7 +34,7 @@ export default defineModel<{q: BoundedQueue<number>; model: number[]}>({
   whose `setup` returned, also after a failure.
 - A failure is shrunk (cut after the failing step, then removal of blocks of half, a quarter, ... of the run, then of
   single steps) and written to `repro-<seed>.json` in `--out`. `--regressions <dir>` replays such files on every run.
-  A file target replays only the regressions you name.
+  A file target replays only the regressions you name. A supplied directory must exist and contain at least one valid case. PROBE ignores `summary.json` and reports malformed JSON. A run with no sequences fails. On a seed collision, a 16-digit hexadecimal suffix distinguishes reproductions. Failures that cannot be confirmed count toward `unconfirmed` and fail the run without writing a misleading reproduction.
 - `--check-mutants`: each mutant replaces `setup` with a damaged system under test. The original must pass, and every
   mutant must fail within `--mutant-runs` seeds (default 50). Exit 0 only then. A survivor is named in the output and
   in `summary.json` (`mutants.survived`). A target without mutants is refused.
