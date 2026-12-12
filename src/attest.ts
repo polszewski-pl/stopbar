@@ -104,8 +104,25 @@ export function attestation(repoDir: string) {
     // a commit needs the working tree of the counted snapshot (the same verdict as `stopbar status`)
     const open = openRuns(s)
     const verdict = commitVerdict(s, cfg, now.id), commitNow = verdict.allowed
+    const sha256 = createHash('sha256').update(raw).digest('hex')
+    const outcomeOf = (gate: 'build' | 'test') => {
+      if (s.snapshot !== now.id || open.includes(gate) || chain.status !== 'ok' || checks.some((c) => !c.ok)) return 'UNKNOWN'
+      const op = gate === 'build' ? 'RUN_BUILD' : 'RUN_TESTS'
+      const result = events.slice(since).findLast(({e}) => e.req?.op === op && e.treeRev === v.treeRev && (gate === 'build' || e.req.fullSuite))?.e
+      if (!result || result.notExecuted || result.gateSnapshot !== now.id) return 'UNKNOWN'
+      if (result.req.passed === false) return 'FAIL'
+      const counted = gate === 'build' ? v.buildOkRev : v.testsOkRev
+      return counted === v.treeRev && result.req.passed === true ? 'PASS' : 'UNKNOWN'
+    }
+    const build = outcomeOf('build'), fullTests = outcomeOf('test')
+    const evidence = {
+      version: 1, tool: 'stopbar', toolVersion: VERSION, operationId: `stopbar:${sha256}:${now.id}`, inputHash: now.id,
+      decision: commitNow ? 'ALLOW' : 'BLOCK',
+      outcome: build === 'FAIL' || fullTests === 'FAIL' ? 'FAIL' : build === 'PASS' && fullTests === 'PASS' ? 'PASS' : 'UNKNOWN',
+      scope: {build, fullTests, revision: v.treeRev, head, countedSnapshot: s.snapshot}, evidenceDigest: sha256
+    }
     return {
-      stopbar: VERSION,
+      stopbar: VERSION, evidence,
       kernel: {...MACHINE, version: KERNEL_VERSION},
       repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev, suspiciousRevision: v.suspRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
@@ -117,7 +134,7 @@ export function attestation(repoDir: string) {
         budget: {spent: v.spent, cap: v.capNow}, failures: {tests: v.testFails, builds: v.buildFails}},
       humanActions: approvals,
       probes,
-      log: {file: 'events.jsonl', sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length, entries: events.length, tornLines: torn,
+      log: {file: 'events.jsonl', sha256, bytes: raw.length, entries: events.length, tornLines: torn,
         kernelSteps: steps.length, blocks, commitsAllowed, decisions: Object.fromEntries(Object.entries(decisions).sort()),
         kernelVersions: Object.fromEntries(Object.entries(kernelVersions).sort()),
         // `ok`: false for a broken chain, which exits 1 whatever `consistent` says. `afterStateHead`: the chained entries
@@ -143,6 +160,8 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     ...(a.config.baseRef ? [`| Base ref | \`${a.config.baseRef}\` |`] : []),
     ...(a.config.stopGate === 'warn' ? ['| Stop gate | warn (Stop does not block a turn; git commit and git push stay gated) |'] : []),
     ...(a.config.requireRun ? ['| requireRun | true (the build and full test gates count only through `stopbar run build` and `stopbar run test`) |'] : []),
+    `| Evidence v1 | ${a.evidence.outcome} (build=${a.evidence.scope.build}, fullTests=${a.evidence.scope.fullTests}) |`,
+    `| Evidence input | \`${a.evidence.inputHash}\` |`,
     `| Counted snapshot | \`${a.repository.snapshot}\` (revision ${a.repository.treeRevision}) |`,
     `| Build gate | ${yn(g.build)} (\`${a.config.buildCmd}\`) |`, `| Full test gate | ${yn(g.fullTests)} (\`${a.config.fullTestCmd}\`) |`,
     `| Tests tainted | ${yn(g.tainted)} (suspicious revision ${a.repository.suspiciousRevision}) |`, `| Secret read | ${g.secretRead ? `yes: ${g.secretReadBy}` : 'no'} |`, `| Halted | ${yn(g.halted)} |`,

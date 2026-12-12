@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0] (2026-12-12)
+
+- Show the active runtime in operator diagnostics and inspect local hook delegation without running the hook.
+- Add a versioned evidence record to attest. PASS requires both gates on the current counted snapshot.
+- Measure build and test hook latency, lock contention and peak memory. Exercise Node 26 and test the npm tarball before publishing it.
+
 ## [1.3.2] (2026-12-12)
 
 - Keep the journal writer exclusive until it exits or releases the lock. Serialize recovery, check file ownership and retry transient Windows open failures. Finish active hooks before upgrading the pinned runtime.

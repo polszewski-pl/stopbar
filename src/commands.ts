@@ -3,7 +3,7 @@
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
-import {CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, type Target} from './integrations.ts'
+import {activePin, CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, PINNED_CLI, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
 import {classifyChanges, commitVerdict, openRuns, runsAfterReset, whyBlocked} from './hook.ts'
@@ -149,7 +149,8 @@ export function init(o: Opts): Out {
     if (failure) return failure // let withLock persist the journal head before propagating the setup error
     const lines = [`Stopbar ${VERSION} initialised in ${repo.stateDir}`, `  profile ${cfg.profile}; build: ${cfg.buildCmd}; full tests: ${cfg.fullTestCmd}${cfg.baseRef ? `; base ref: ${cfg.baseRef}` : ''}`,
       `  stop gate: ${cfg.stopGate ?? 'block'}; gate hints use: ${cliOf(cfg)} run build|test${cfg.requireRun ? '; requireRun: true (gates count only through stopbar run build|test)' : ''}`,
-      `  hooks run: ${command}`]
+      `  hooks run: ${command}`,
+      `  operator: ${pin ? PINNED_CLI : cliOf(cfg)} run build|test`]
     const safe = cfg.safeTools ?? DEFAULT_SAFE_TOOLS
     if (JSON.stringify(safe) !== JSON.stringify(DEFAULT_SAFE_TOOLS)) lines.push(`  safeTools ${keptSafe ? 'kept from the previous config.json' : 'from --safe-tools'}: ${JSON.stringify(safe)}`)
     if (targets.length) for (const l of written) lines.push(`  hooks written: ${l}`)
@@ -223,7 +224,7 @@ const commitFields = (s: Saved, cfg: Config, nowId: string) => { const c = commi
 
 /** `now`: the working tree as it is now. A change no hook has counted yet (now.id !== s.snapshot) keeps a commit blocked
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
-function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null): string {
+function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null, torn: number): string {
   const v = decode(s.kernel)
   const open = openRuns(s)
   const yn = (b: boolean) => (b ? 'yes' : 'no')
@@ -232,7 +233,6 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
   const uncounted = now.id !== s.snapshot
   const verdict = commitVerdict(s, cfg, now.id)
   const commit = verdict.allowed ? 'allowed' : `blocked: ${verdict.why}`
-  const torn = readEvents(repo).torn.length
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
     `revision   ${v.treeRev}   (tree ${s.snapshot.slice(0, 12)})${cfg.baseRef ? `   base ref ${cfg.baseRef}` : ''}`,
@@ -271,6 +271,8 @@ export function human(cmd: string, o: Opts): Out {
     }
     const s = readState(repo)
     if (cmd === 'status') {
+      const events = readEvents(repo)
+      const hints = activePin(repo, events.events) ? {...cfg, cliCmd: PINNED_CLI} : cfg
       // the working tree now (read-only for state.json, as in attest: only the private snapshot index is refreshed)
       const now = snapshot(repo)
       // testsTainted with a baseRef: does the tree still change an existing test or test config against it? A hint for
@@ -281,7 +283,7 @@ export function human(cmd: string, o: Opts): Out {
         secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
         // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
         // so its pass in `kernel` allows no commit. commitAllowedNow: the same verdict as the status text and attest.
-        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(s, cfg, now.id)}, null, 1) : statusText(repo, cfg, s, now, differs)}
+        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(s, hints, now.id)}, null, 1) : statusText(repo, hints, s, now, differs, events.torn.length)}
     }
     let res: Out
     if (cmd === 'approve-tests') {

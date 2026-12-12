@@ -737,7 +737,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
         msgs.push(`NOTE (stopbar): the session ${notRun === 'halted' ? 'is halted' : 'reached its budget'}, so this result of \`${gateCmd}\` was not counted: the ${gate} gate stays unconfirmed and allows no commit. After \`stopbar resume\`, re-run \`${runHint(cfg, gate)}\`.`)
       }
       const saved = notRun ? () => { ctx.facts.unconfirmed = {gate, why: notRun} } : () => { ctx.facts.saved = {gate, passed} }
-      const extra = notRun ? {notExecuted: notRun, unconfirmed: gate} : {}
+      const extra = notRun ? {notExecuted: notRun, unconfirmed: gate} : {gateSnapshot: ctx.s.snapshot}
       if (gate === 'build') step(ctx, {op: 'RUN_BUILD', passed, cost}, `post:build${note}`, extra, saved)
       else step(ctx, {op: 'RUN_TESTS', passed, fullSuite: true, cost}, `post:fulltest${note}`, extra, saved)
     } else if (k.kind === 'shell' && k.partialTests) {

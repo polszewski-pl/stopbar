@@ -1,7 +1,7 @@
 // `stopbar init --hooks <targets>`: writes the hook configuration of each client, merging into existing files (other keys
 // and other hooks stay; earlier Stopbar entries are replaced). Targets: claude (alias local), claude-project (alias
 // project), cursor, codex, gemini, antigravity (alias agy), git; several at once, comma separated.
-import {accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync} from 'node:fs'
+import {accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync} from 'node:fs'
 import {dirname, isAbsolute, join, relative, resolve} from 'node:path'
 import {DEFAULT_CLI} from './config.ts'
 import {PKG_ROOT} from './pkg.ts'
@@ -189,22 +189,77 @@ export function hasManagedPushHook(repo: Repo): boolean {
   } catch { return false }
 }
 
-/** The lines a human adds to a shared or tracked hook (Husky, Lefthook, a custom core.hooksPath): first `<cli> git-hook
- *  <name>` (works on every machine with Stopbar in node_modules), then, without a local node_modules, the pinned runtime
+export const PINNED_CLI = 'node "$(git rev-parse --git-dir)/stopbar/runtime/bin/stopbar.mjs"'
+
+/** Operator hints only. Agent commands must use cliOf(cfg) outside the protected runtime.
+ *  A previous pin can still be on disk after init --force --no-pin. */
+export function activePin(repo: Repo, events: readonly {source?: string; runtime?: unknown}[]): boolean {
+  const dir = join(repo.stateDir, 'runtime')
+  const last = events.findLast((e) => e.source === 'human:init' || e.source === 'human:upgrade')
+  if (typeof last?.runtime === 'string' && resolve(last.runtime) !== resolve(dir)) return false
+  return existsSync(join(dir, 'bin', 'stopbar.mjs')) && existsSync(join(dir, 'dist', 'kernel.gen.js'))
+}
+
+type HookChain = {state: 'direct' | 'delegated' | 'unresolved' | 'broken' | 'absent'; detail: string}
+
+/** Read the active Git hook, never run it. Follow only literal local shell delegation, with
+ *  a bounded depth and no shell evaluation. A reference in a string or a comment is not a call. */
+export function traceGitHook(repo: Repo, dir: string, name: GitHookName, cli: string): HookChain {
+  const chain: string[] = []
+  const result = (state: HookChain['state'], why = ''): HookChain =>
+    ({state, detail: `${state}: ${chain.join(' -> ')}${why ? ' (' + why + ')' : ''}`})
+  const known = [cli, 'stopbar', DEFAULT_CLI, PINNED_CLI]
+  const pin = join(repo.stateDir, 'runtime')
+  let file = join(dir, name)
+  for (;;) {
+    const rel = relative(dir, file).replace(/\\/g, '/')
+    if (chain.includes(rel)) return result('broken', 'delegation cycle')
+    chain.push(rel)
+    if (chain.length > 8) return result('unresolved', 'delegation depth')
+    if (rel.startsWith('..') || isAbsolute(rel) || !/^(?:[\w-]+\/)*[\w-]+(?:\.sh)?$/.test(rel)) return result('unresolved', 'unsupported delegate')
+    let lines: string[]
+    try {
+      const st = lstatSync(file)
+      if (!st.isFile() || st.size > 65536 || realpathSync(file) !== join(realpathSync(dir), rel)) return result('unresolved', 'not a local shell script')
+      lines = readFileSync(file, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#') && s !== 'set -e')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return result(chain.length === 1 ? 'absent' : 'broken', 'file missing')
+      return result('unresolved', 'cannot read script')
+    }
+    if (!lines.length) return result(chain.length === 1 ? 'absent' : 'broken', 'no command')
+    if (lines.length !== 1) return result('unresolved', 'multiple commands')
+    const line = lines[0].replace(/^exec\s+/, '')
+    const command = line.replace(/\s+(?:--\s+)?"\$@"$/, '')
+    const shim = [pin, PKG_ROOT].find((runtime) => [false,true].some((legacy) => gitHookBody(runtime,name,legacy).trim().split('\n').at(-1) === lines[0]))
+    if (shim || known.some((c) => command === `${c} git-hook ${name}`)) {
+      const runtime = shim ?? (command.startsWith(PINNED_CLI) ? pin : undefined)
+      if (runtime && !existsSync(join(runtime, 'bin', 'stopbar.mjs'))) return result('broken', 'launcher missing')
+      return result(chain.length === 1 ? 'direct' : 'delegated')
+    }
+    const forward = /^(?:sh|bash|\.)\s+(?:"([\w./ -]+)"|'([\w./ -]+)'|([\w./-]+))$/.exec(command)
+    if (!forward) return result('unresolved', 'unsupported command')
+    const path = forward[1] ?? forward[2] ?? forward[3]
+    if (!path.includes('/') || isAbsolute(path) || path.split('/').includes('..')) return result('unresolved', 'unsupported path')
+    file = resolve(repo.root, path)
+  }
+}
+
+/** The lines a human adds to a shared or tracked hook (Husky, Lefthook, a custom core.hooksPath): `<cli> git-hook
+ *  <name>` (works on every machine with Stopbar in node_modules) and, when available, the pinned runtime
  *  named relative to the repository's git dir (the state dir is <git-dir>/stopbar, also in a linked worktree), never an
  *  absolute path into .git. `pinned`: the hooks run the pinned runtime (init without --no-pin). */
 export function portableHookLines(cli: string, pinned: boolean): {primary: (n: string) => string; alt: ((n: string) => string) | null} {
   return {
     primary: (n) => `${cli} git-hook ${n}`,
-    alt: pinned ? (n) => `node "$(git rev-parse --git-dir)/stopbar/runtime/bin/stopbar.mjs" git-hook ${n}` : null,
+    alt: pinned ? (n) => `${PINNED_CLI} git-hook ${n}` : null,
   }
 }
 /** One sentence: which line goes into which hook file. `names`: the hooks that lack it. */
 export function portableHookHint(dir: string, root: string, cli: string, pinned: boolean, names: readonly string[] = GIT_HOOK_NAMES): string {
   const l = portableHookLines(cli, pinned)
   const rel = (n: string) => { const p = relative(root, join(dir, n)); return (p && !p.startsWith('..') && !isAbsolute(p) ? p : join(dir, n)).replace(/\\/g, '/') }
-  return `add the line \`${l.primary(names[0])}\` to ${rel(names[0])}` + names.slice(1).map((n) => ` and \`${l.primary(n)}\` to ${rel(n)}`).join('') +
-    (l.alt ? `; without Stopbar in the local node_modules use \`${l.alt(names[0])}\`${names.length > 1 ? ` (and ${names.slice(1).join(', ')})` : ''} instead` : '')
+  const lines = (launcher: (n: string) => string) => names.map((n) => `\`${launcher(n)}\` to ${rel(n)}`).join(' and ')
+  return l.alt ? `for a pinned installation add ${lines(l.alt)}; for a local installation add ${lines(l.primary)}` : `add ${lines(l.primary)}`
 }
 type HookOpts = {cli: string; root: string; pinned: boolean}
 const manualHooks = (hd: HooksDir, o: HookOpts) => portableHookHint(hd.dir, o.root, o.cli, o.pinned)

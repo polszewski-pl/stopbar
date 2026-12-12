@@ -56,8 +56,17 @@ jobs:
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
-      - run: npm ci
-      - run: npm publish --provenance --access public
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ci.outputs.package_id }}
+          path: ${{ runner.temp }}/package
+      - name: Publish the tested tarball
+        env:
+          EXPECTED_SHA256: ${{ needs.ci.outputs.package_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/package/stopbar-${GITHUB_REF_NAME#v}.tgz"
+          echo "$EXPECTED_SHA256  $archive" | sha256sum --check
+          npm publish "$archive" --ignore-scripts --provenance --access public
 
   github-release:
     needs: publish
