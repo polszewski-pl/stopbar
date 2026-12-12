@@ -1,12 +1,18 @@
 name: stability
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   lock:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/stopbar-'))
     # 10 independent Windows shards of 100 recoveries, including two crashed
     # writers in each round. Keep every failure even if a later round passes.
     runs-on: windows-latest
@@ -23,7 +29,18 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: node bench/lock-stress.ts --rounds 100 | Tee-Object -FilePath lock-results.jsonl
+      - name: Check 100 recoveries and the unresolved ownership control
+        shell: pwsh
+        run: |
+          node bench/lock-stress.ts --rounds 100 | Tee-Object -FilePath lock-results.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $results = @(Get-Content -LiteralPath lock-results.jsonl | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($results.Count -ne 102 -or $results[0].status -ne 'unresolved' -or $results[0].calls -ne 0) { throw 'Missing control or incomplete lock report' }
+          foreach ($n in 1..100) {
+            if ($results[$n].round -ne $n -or $results[$n].ok -ne $true) { throw "Unverified lock round $n" }
+          }
+          $summary = $results[-1]
+          if ($summary.rounds -ne 100 -or $summary.passed -ne 100 -or $summary.failed -ne 0 -or $summary.unresolved -ne 0) { throw 'Unverified lock summary' }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -32,6 +49,10 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/stopbar-'))
     runs-on: macos-latest
     timeout-minutes: 45
     strategy:
