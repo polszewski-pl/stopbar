@@ -7,7 +7,7 @@ import {CODEC} from './kernel.gen.js'
 import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.4.0'
+export const VERSION = '1.4.1'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3
@@ -55,21 +55,37 @@ function ended(pid: number): boolean {
   try { process.kill(pid, 0); return false } catch (e) { return errno(e) === 'ESRCH' }
 }
 
+// Windows may briefly deny access to a file or directory while another handle closes.
+// Retry only lock metadata operations. Never replay a writer or retry a removal without
+// rechecking its ownership. Release gets a bounded retry window even after a long write.
+function retryLockIO<T>(op: () => T, until = Infinity): T {
+  for (let retries = 0; ; retries++) {
+    try { return op() }
+    catch (e) {
+      if (retries >= 20 || Date.now() >= until || !['EPERM', 'EACCES', 'EBUSY'].includes(errno(e) ?? '')) throw e
+      sleep(5)
+    }
+  }
+}
+
 // A stale lock file cannot be reclaimed with a read followed by unlink: a second waiter could
 // unlink the next writer's lock. Serialize acquisition and recovery with a nonempty directory,
-// published in one rename. After a crash exactly one contender can rename the dead writer's
-// unique marker to its own. rmdir cannot remove a successor's nonempty directory.
+// published in one rename. Never transfer ownership by renaming a shared source marker:
+// concurrent Windows renames can operate on handles to the same file. Removing a dead
+// marker only permits another election. Every writer must publish its own nonempty directory.
 function dropClaim(dir: string, marker: string) {
-  try { unlinkSync(join(dir, marker)) } catch (e) { if (errno(e) !== 'ENOENT') throw e }
-  try { rmdirSync(dir) } catch (e) {
+  try { retryLockIO(() => unlinkSync(join(dir, marker))) } catch (e) { if (errno(e) !== 'ENOENT') throw e }
+  // Only remove an empty directory. A successor's marker must survive any retry.
+  try { retryLockIO(() => rmdirSync(dir)) } catch (e) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errno(e) ?? '')) throw e
   }
 }
 
-function claim(lock: string, until: number) {
+type FileId = {dev: bigint, ino: bigint}
+function claim(lock: string, until: number, interrupted: FileId | undefined) {
   const marker = `${process.pid}-${randomUUID()}`, ready = `${lock}.${marker}`, dir = lock + '.owner'
   mkdirSync(ready)
-  let published = false, adopted = false
+  let published = false
   try {
     writeFileSync(join(ready, marker), '')
     for (;;) {
@@ -80,9 +96,18 @@ function claim(lock: string, until: number) {
           const names = readdirSync(dir)
           if (!names.length) rmdirSync(dir)
           else if (names.length === 1 && /^\d+-[a-f0-9-]{36}$/.test(names[0]) && ended(Number(names[0].split('-')[0]))) {
-            renameSync(join(dir, names[0]), join(dir, marker))
-            adopted = true
-            break
+            // Remember only the empty PID file observed before retiring this exact
+            // marker. A different file, even an empty one, needs its own evidence.
+            let empty: FileId | undefined
+            try {
+              const file = statSync(lock, {bigint: true})
+              if (file.size === 0n) empty = file
+            } catch (err) { if (errno(err) !== 'ENOENT') throw err }
+            unlinkSync(join(dir, names[0]))
+            interrupted = empty
+            try { rmdirSync(dir) } catch (err) {
+              if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errno(err) ?? '')) throw err
+            }
           }
         } catch (err) {
           if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(errno(err) ?? '')) throw err
@@ -92,23 +117,31 @@ function claim(lock: string, until: number) {
       }
     }
   } finally { if (!published) dropClaim(ready, marker) }
-  return {adopted, release: () => dropClaim(dir, marker)}
+  return {interrupted, release: () => dropClaim(dir, marker)}
 }
 
 // Preserve the PID file for older hooks and journal readers. A short Windows delete-pending
 // window may give EPERM instead of EEXIST. Never treat a lasting permission error as success.
-function publishPid(lock: string, until: number, adopted: boolean) {
-  for (let retries = 0; ; retries++) {
+function publishPid(lock: string, until: number, interrupted?: FileId) {
+  for (;;) {
     let fd: number
-    try { fd = openSync(lock, 'wx') }
+    try { fd = retryLockIO(() => openSync(lock, 'wx'), until) }
     catch (e) {
-      if (errno(e) === 'EEXIST') {
-        // A crash between exclusive creation and the write leaves an empty PID. Reclaim it
-        // only after atomically adopting the claim of a dead process.
-        if (!lockHeld(lock) || (adopted && readFileSync(lock, 'utf8') === '')) { rmSync(lock, {force: true}); continue }
-        if (Date.now() >= until) throw new FailClosed(`lock ${lock} busy`, 'wait for the running Stopbar hook')
-      } else if (retries >= 20 || Date.now() >= until || !['EPERM','EACCES','EBUSY'].includes(errno(e) ?? '')) throw e
-      sleep(5)
+      if (errno(e) !== 'EEXIST') throw e
+      const available = retryLockIO(() => {
+        let pid: string
+        try { pid = readFileSync(lock, 'utf8') }
+        catch (err) { if (errno(err) === 'ENOENT') return true; throw err }
+        if (pid === '') {
+          if (!interrupted) return false
+          const current = statSync(lock, {bigint: true})
+          if (current.dev !== interrupted.dev || current.ino !== interrupted.ino) return false
+        } else if (!ended(Number(pid))) return false
+        rmSync(lock, {force: true})
+        return true
+      }, until)
+      if (Date.now() >= until) throw new FailClosed(`lock ${lock} busy`, 'wait for the running Stopbar hook')
+      if (!available) return undefined
       continue
     }
     try {
@@ -119,19 +152,32 @@ function publishPid(lock: string, until: number, adopted: boolean) {
 }
 
 function acquire(lock: string, until: number) {
-  const {release, adopted} = claim(lock, until)
-  try {
-    const owner = publishPid(lock, until, adopted)
+  let interrupted: FileId | undefined
+  for (;;) {
+    const claimed = claim(lock, until, interrupted)
+    interrupted = claimed.interrupted
+    const {release} = claimed
+    let owner
+    try { owner = publishPid(lock, until, interrupted) }
+    catch (e) { release(); throw e }
+    if (!owner) {
+      // Another contender may hold the evidence for an interrupted empty PID.
+      release()
+      sleep(5)
+      continue
+    }
     return () => {
       try {
-        const current = statSync(lock, {bigint: true})
-        if (owner.dev !== current.dev || owner.ino !== current.ino || readFileSync(lock, 'utf8') !== String(process.pid)) {
-          throw new FailClosed(`lock ${lock} owner changed`)
-        }
-        rmSync(lock, {force: true})
+        retryLockIO(() => {
+          const current = statSync(lock, {bigint: true})
+          if (owner.dev !== current.dev || owner.ino !== current.ino || readFileSync(lock, 'utf8') !== String(process.pid)) {
+            throw new FailClosed(`lock ${lock} owner changed`)
+          }
+          rmSync(lock, {force: true})
+        })
       } finally { release() }
     }
-  } catch(e) { release(); throw e }
+  }
 }
 
 /** The wait bounds the contender. The owner keeps exclusivity until release or process exit. */
