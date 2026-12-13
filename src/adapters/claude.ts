@@ -19,7 +19,10 @@ export const claude: Adapter = {
       if (!validName(i.tool_name)) throw new Error('invalid tool_name')
       if (!i.tool_input || typeof i.tool_input !== 'object' || Array.isArray(i.tool_input)) throw new Error('invalid tool_input')
     }
-    return {kind, event: i as Internal}
+    // Only the in-process run adapter can supply a start or attempt. An external
+    // Claude event uses the same shape but does not own the internal metadata.
+    const {stopbar: _private, ...event} = i
+    return {kind, event: event as Internal}
   },
   render(_kind, out) {
     if (!out.msg) return {code: out.code}

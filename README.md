@@ -209,6 +209,48 @@ limits).
 State, configuration and the event log are in `<repo>/.git/stopbar/`: `config.json`, `state.json`, `events.jsonl`, the
 private snapshot index and the pinned runtime. They are outside the working tree, so they never change the tree hash.
 
+### Recover after a blocked turn
+
+Use the same runtime as your hooks. `stopbar status --agent` prints one JSON object. It reads a fresh
+working tree under the state lock without spending budget, running a command on your behalf or approving changes.
+Check `commitAllowedNow` for the working-tree gate. The actual command, secret policy, budget and Git hooks
+still apply. `lastBlock` identifies the last recorded refusal since init or reset. It may describe an earlier tree.
+`end_of_turn`, `command_precheck`, `native_git` and `wrapper` distinguish the four entry points.
+Older entries can report `unknown`. No recorded refusal gives `null`.
+
+Read all `blockers` and perform just the indicated `action`. Then read status again.
+
+| Action | Who | What to do |
+|---|---|---|
+| `human_resume` | Human | Inspect the halt and decide whether to resume. |
+| `inspect` | Agent | Check the reference and diagnostics. Keep the commit blocked. |
+| `check_run` | Agent | Check whether the pending command is still running. Repeat it only if its result cannot arrive. |
+| `run_build` or `run_test` | Agent | Run `stopbar run build` or `stopbar run test` at the repository root. |
+| `request_review` | Human | Review the protected changes and decide whether to approve them. |
+| `ready` | Agent | The current working tree satisfies the commit gates. |
+
+`stateId` groups repeated observations of the same gate state. It grants no authority.
+`freshness` describes each required gate. `gateOutcomes` separates build, full suite and partial results, with
+their source and channel. Only a matching wrapper run satisfies strict mode. A partial pass never replaces a
+full pass. Missing, stale, background, conflicting or timed-out evidence can be `UNKNOWN` without using a retry.
+
+For a human review, run `stopbar review-tests --json` locally. Compare the listed test and config paths,
+file modes and blob IDs with the actual changes. A rename appears as deletion and addition. Binary files use the
+same IDs. This report contains paths. Keep it out of public summaries. Once `counted` is true, the reviewer can
+run `stopbar approve-tests --rev N --digest SHA256` using `reviewRevision` and `digest` from that exact report.
+Stopbar rechecks both under the lock and records the human decision and digest. Production-only edits require
+fresh gates but preserve the approval. Moving an explicit base tree requires a fresh review. After a normal
+commit, HEAD can contain the approved protected files. The legacy revision-only command still works without
+the additional digest check.
+
+To publish a short Markdown summary in the same GitHub Actions job, after the gates, use
+`stopbar status --github-summary >> "$GITHUB_STEP_SUMMARY"` in Bash. The summary contains fixed labels and
+enumerated values. It cannot fail a job on a blocked verdict. Keep the gate check in place.
+
+The local `hook-timing` event divides handler time into `lockWaitMs`, `snapshotMs`, `decisionMs`
+and `persistenceMs`. Decision time includes reads and classification. The timing excludes the timing record
+itself, the final journal header write and lock release.
+
 ## Parts of the package
 
 The gate (GATE, with PROVE and ATTEST) is the product. PROBE is a test tool that ships in the same package.

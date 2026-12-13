@@ -26,7 +26,11 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
   stopbar git-hook pre-commit|pre-push   fallback gate run by git (installed by init --hooks git)
   stopbar run build|test           runs the configured gate command and records its exit status
   stopbar push [<remote> [<branch>]]   pushes HEAD to one branch through the managed pre-push hook (default: origin and the current branch)
+  stopbar review-tests [--json]    review the protected path list, before/after blob IDs and digest
+  stopbar approve-tests --rev N --digest SHA256   confirm a counted review (human only)
   stopbar status [--json]          gates, taint, budget, why a commit is blocked
+  stopbar status --agent          compact JSON with blockers and the next action, without paths or commands
+  stopbar status --github-summary   path-free Markdown for GitHub Actions
   stopbar approve-tests [--rev N]  a human reviewed the changed tests/config up to suspicious revision N (default: the
                                    current one; status shows it): valid after code edits, void after the next test change
   stopbar approve-shell            a human allows ONE risky or outbound call after a secret was read
@@ -77,7 +81,7 @@ function opts(a: string[]) {
 }
 
 // flags that take a value: a --help right after one of them is that value (e.g. --cmd --help), not a request for help
-const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retries', 'cap', 'cost', 'hooks', 'repo', 'cli', 'stop-gate', 'safe-tools', 'rev', 'extra', 'reason',
+const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retries', 'cap', 'cost', 'hooks', 'repo', 'cli', 'stop-gate', 'safe-tools', 'rev', 'digest', 'extra', 'reason',
   'target', 'cmd', 'target-file', 'cmd-timeout', 'runs', 'seed', 'jobs', 'work', 'out', 'regressions', 'mutant-runs', 'lang', 'name', 'format', 'lean', 'adapter', 'worker', 'worker-file'].map((f) => `--${f}`))
 /** --help or -h as a word of its own after the subcommand: print the help, run nothing. */
 const wantsHelp = (a: string[]) => a.some((x, i) => (x === '--help' || x === '-h') && !VALUE_FLAGS.has(a[i - 1] ?? ''))
@@ -104,9 +108,18 @@ async function main(): Promise<{code: number; msg?: string}> {
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return {code: 0, msg: HELP}
   if (cmd === '--version' || cmd === 'version') return {code: 0, msg: VERSION}
   const o = opts(argv.slice(1))
+  if (cmd === 'approve-tests') {
+    // Unknown, repeated or valueless options must never silently select the legacy approval path.
+    const remaining = new Set(['--repo', '--rev', '--digest'])
+    for (let i = 1; i < argv.length; i += 2) {
+      if (!remaining.delete(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith('--')) {
+        return {code: 1, msg: 'usage: stopbar approve-tests [--rev N [--digest SHA256]] [--repo path]'}
+      }
+    }
+  }
   if (cmd === 'init') return (await import('./commands.ts')).init(o)
   if (cmd === 'upgrade') return (await import('./commands.ts')).upgrade(o)
-  if (['status', 'approve-tests', 'approve-shell', 'clear-secret', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
+  if (['status', 'review-tests', 'approve-tests', 'approve-shell', 'clear-secret', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
   if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict'), canary: o.has('canary')})
   if (cmd === 'prove' || cmd === 'verify') {
     const r = await (await import('./verify.ts')).verify({out: o.get('out'), lean: o.get('lean'), writeProofs: o.has('write-proofs')})

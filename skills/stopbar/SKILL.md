@@ -17,6 +17,11 @@ set another one with `stopbar init --cli "<cmd>"`.
 
 ### Gate commands
 
+- On Stopbar 1.5 or later, start with `<cli> status --agent`. Follow one `action` at a time and read the state
+  again. If the same `stateId` keeps blocking the turn, inspect the pending run or involve the human indicated
+  by `actor`. Never approve a review or resume a halted session yourself. Keep `review-tests` output local.
+  The last refusal can be historical. A partial test pass never satisfies the full suite.
+
 - Run `buildCmd` and `fullTestCmd` exactly as configured: the same text, alone, in the foreground. Do not add `;`,
   `&&`, `||`, `|`, `>`, `2>&1` or `tail`, and do not run them in the background. A changed or chained command is not
   recorded as a gate.

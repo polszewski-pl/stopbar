@@ -1,6 +1,13 @@
 # Changelog
 
-## [1.4.2] (unreleased)
+## [1.5.0] (unreleased)
+
+- Add `status --agent` with all commit blockers, one next action, its owner and the last observed refusal surface.
+- Add `review-tests` and digest-bound human approval. A changed review or unresolved base blocks the commit.
+- Report gate outcomes and sources separately for builds, full tests and partial tests. Add a path-free GitHub step summary.
+- Break down local hook time into lock wait, snapshot, decision and persistence. The decision kernel is unchanged.
+
+## [1.4.2] (2026-12-13)
 
 - Require a complete set of test reports and preserve diagnostics for failed fixture copies.
 - Add a manual stability workflow for concurrent journal recovery and repeated macOS test runs.

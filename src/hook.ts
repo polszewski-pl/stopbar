@@ -4,13 +4,16 @@ import {createHash, randomUUID} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
 import * as K from './classify.ts'
+import {reviewIssue} from './review-tests.ts'
+import {gateSignals} from './adapters/types.ts'
+import {type GateSource, runRef} from './outcomes.ts'
 import {cliOf, type Config, DEFAULT_SAFE_TOOLS} from './config.ts'
 import {matchAny} from './glob.ts'
 import {decode, kstep, type Req, type View} from './engine.ts'
 import {hasInstalledPushHook, hasManagedPushHook} from './integrations.ts'
 import {makePushClaim, ownsPushClaim, pushOwnerAlive, takePushClaim, validPushRemote, validPushTarget, type PushScope} from './push-claim.ts'
 import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, git, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
-import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
+import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, persistenceMs, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
 import {codeDirs} from './pkg.ts'
 
 /** What one hook call saved in state.json, for `stopbar run` (never read from the event log): `code` the handler's own
@@ -23,7 +26,7 @@ export type Facts = {code?: number; started?: GateRun & {gate: Gate}; saved?: {g
 export type NotRun = 'halted' | 'budget'
 /** `diag`: only the hook-timing entry failed, after the decision and the state were saved. */
 export type Out = {code: number; msg?: string; facts?: Facts; diag?: string}
-type Ctx = {repo: Repo; cfg: Config; s: Saved; protect: K.Protect; dirty: boolean; now?: Snap; facts: Facts}
+type Ctx = {repo: Repo; cfg: Config; s: Saved; protect: K.Protect; dirty: boolean; now?: Snap; facts: Facts; snapshotMs: number; countedMs: number}
 /** A hook event: Claude Code's JSON object (adapters translate other clients into it). Fields are read with guards. */
 export type HookEvent = Record<string, unknown>
 /** Stopbar's own fields on an event: set by the adapters and by `stopbar run`, never by the agent's client. `start`: the
@@ -241,10 +244,10 @@ const toolUseId = (input: HookEvent) => (typeof input.tool_use_id === 'string' &
  *    format of state.json. */
 function runOf(ctx: Ctx, gate: Gate, input: HookEvent, meta: Meta): {own?: GateRun; older?: 'superseded' | 'uncertain'; full?: true; idless?: true} {
   const runs: Runs = ctx.s.runs ?? {}, open = runs[gate]
-  if (meta.attempt !== undefined) return open?.id === meta.attempt ? {own: open} : {older: 'superseded'}
+  if (meta.attempt !== undefined) return meta.adapter === 'run' && open?.via === 'run' && open.id === meta.attempt ? {own: open} : {older: 'superseded'}
   const id = toolUseId(input)
   if (id !== undefined) {
-    if (open?.id === id) return {own: open}
+    if (open?.id === id && open.via !== 'run' && open.via !== 'uncertain') return {own: open}
     // since revision 7 (N2): an id with no saved start is uncertain also while another run is open; superseded only
     // when the id names a run that was replaced or closed (runs.done)
     return runs.done?.includes(id) ? {older: 'superseded'} : {older: 'uncertain'}
@@ -291,11 +294,12 @@ export const UNCOUNTED = 'uncommitted working-tree changes not yet counted (run 
 /** The commit decision as `status` and `attest` report it, from the saved state and the working tree now (`nowId`): the
  *  gates of the counted revision, no gate run without a saved result, and no change since the counted snapshot (the
  *  hooks count such a change before the COMMIT step, so a pass of the earlier snapshot allows nothing). */
-export function commitVerdict(s: Saved, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd'>, nowId: string): {allowed: boolean; why?: string} {
+export function commitVerdict(s: Saved, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd'>, nowId: string, review?: string): {allowed: boolean; why?: string} {
   const v = decode(s.kernel), open = openRuns(s)
   if (v.halted) return {allowed: false, why: 'session halted'}
   if (v.buildOkRev !== v.treeRev || v.testsOkRev !== v.treeRev || v.testsTainted || open.length) return {allowed: false, why: whyBlocked(v, cfg, open)}
   if (nowId !== s.snapshot) return {allowed: false, why: UNCOUNTED}
+  if (review) return {allowed: false, why: review}
   return {allowed: true}
 }
 
@@ -320,7 +324,9 @@ export function classifyChanges(repo: Repo, cfg: Config, changes: {status: strin
 /** Counts a working-tree change the kernel has not seen yet. */
 function syncTree(ctx: Ctx, cost: number, source: string) {
   const {repo, s, cfg} = ctx
+  const start = performance.now()
   const snap = snapshot(repo, {fresh: source === 'pre:commit-sync'}) // the commit decision never trusts the watch file
+  ctx.snapshotMs += performance.now() - start
   ctx.now = snap
   if (snap.id === s.snapshot) return null
   const base = countedEntries(repo, s.snapshot)
@@ -334,7 +340,14 @@ function syncTree(ctx: Ctx, cost: number, source: string) {
   const cls = classifyChanges(repo, cfg, changes, snap.entries)
   const {before, after} = step(ctx, {op: cls.op, suspicious: cls.suspicious, cost}, `${source}:tree ${cls.why.join(', ') || `${changes.length} file(s)`}`)
   // not executed (halted or over budget): the change stays pending and is counted later
-  if (after.treeRev > before.treeRev) { s.snapshot = snap.id; markCounted(repo); ctx.dirty = true }
+  if (after.treeRev > before.treeRev) {
+    if (after.testsTainted) delete s.review
+    s.snapshot = snap.id
+    const save = performance.now()
+    markCounted(repo)
+    ctx.countedMs += performance.now() - save
+    ctx.dirty = true
+  }
   return {cls, after}
 }
 
@@ -373,12 +386,6 @@ function monitorOutbound(ti: Record<string, unknown>): boolean {
 }
 /** The words of a refusal that say how the command was put in the background. */
 const bgHow = (tool: string) => (tool === 'Monitor' ? 'Monitor runs every command in the background' : 'run_in_background')
-function isBackgroundResponse(tr: unknown): boolean {
-  const r = obj(tr)
-  return (typeof r.backgroundTaskId === 'string' && r.backgroundTaskId.length > 0) ||
-    (typeof r.background_task_id === 'string' && r.background_task_id.length > 0) ||
-    r.isAsync === true || r.background === true
-}
 
 // ---------------------------------------------------------------- PreToolUse
 function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
@@ -524,6 +531,11 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
     if (k.kind === 'commit') {
       if (k.input) { const r = commitInputRefusal(k, repo.root); appendEvent(repo, {...r.event, tool}); return {code: 2, msg: r.msg} }
       syncTree(ctx, 0, 'pre:commit-sync') // a change nobody reported (background job, human edit) is counted first
+      const issue = reviewIssue(repo, cfg, ctx.s, ctx.now!)
+      if (issue) {
+        appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: issue})
+        return block(issue + '. Check the base and run stopbar review-tests again.')
+      }
       const via = k.via ? ` \`git ${k.via}\` writes a commit outside \`git commit\`, so the commit gate applies. ${makerHint(k.via)}` : ''
       const open = openRuns(ctx.s), v1 = decode(ctx.s.kernel)
       if (open.length && !v1.halted) {
@@ -603,7 +615,8 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const logs: Record<string, unknown>[] = [{source: `payload:${String(input.hook_event_name)}`, tool, ...(meta.adapter ? {adapter: meta.adapter, rawKeys: meta.rawKeys} : {inputKeys: Object.keys(input)}),
       toolResponseKeys: tr && typeof tr === 'object' ? Object.keys(tr) : typeof tr}]
     const log = (e: Record<string, unknown>) => { logs.push(e) }
-    const bg = isBackgroundInput(tool, ti) || isBackgroundResponse(tr)
+    const signals = {...gateSignals(input), ...gateSignals(tr)}
+    const bg = isBackgroundInput(tool, ti) || signals.background === true
     const staleRun = typeof meta.expectedSnapshot === 'string' &&
       (meta.expectedSnapshot !== ctx.s.snapshot || (typeof meta.expectedRev === 'number' && meta.expectedRev !== decode(ctx.s.kernel).treeRev))
     const code = exitCodeOf(tr)
@@ -615,7 +628,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     // (is_interrupt) is handled before; a non-zero exit code is a failure whatever flags come with it.
     const unknownEnd = failure ? code === 0 : code === 0 ? flagged : code === undefined && r.interrupted === true && !errorFlag
     // some clients send the same post event for success and failure: then only an explicit exit code 0 is a pass
-    const unknown = meta.requireExitCode === true && code === undefined
+    const unknown = (meta.requireExitCode === true || meta.adapter === 'run') && code === undefined
     const passed = failure ? false : code !== undefined ? code === 0 : !flagged && !unknown
     const note = failure ? ' (PostToolUseFailure)' : code !== undefined ? ` (exit ${code})` : unknown ? ' (no exit code: not counted as a pass)' : ` (no exit code; is_error/interrupted=${flagged})`
     const gate: Gate | null = k.kind === 'build' ? 'build' : k.kind === 'fulltest' ? 'test' : null
@@ -635,7 +648,19 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const keepOwn = (why: string) => { if (gate) ctx.facts.skipped = why; return own ? ` Until a run with a known exit status reports, the ${gate} gate stays unconfirmed and allows no commit.` : '' }
     const curRev = decode(ctx.s.kernel).treeRev
     const ownStale = !!own && (own.rev !== curRev || own.snapshot !== ctx.s.snapshot)
+    const partial = k.kind === 'shell' && k.partialTests
+    const via = meta.adapter === 'run' ? 'run' : 'client'
+    const countedSource: GateSource = code !== undefined ? 'exit-code' : passed ? 'adapter-success' : 'failure-event'
+    // Keep evidence on the existing kernel entry, or on the payload for an ignored post.
+    const evidence = (source: GateSource) => ({gateScope: partial ? 'partialTests' : gate === 'test' ? 'fullTests' : 'build',
+      gateSource: source, gateVia: via, gateSnapshot: ctx.s.snapshot})
+    const ignored = (source: GateSource) => {
+      if (!gate && !partial) return
+      const current = gate && ctx.s.runs?.[gate]
+      Object.assign(logs[0], evidence(source), {treeRev: curRev}, current ? {gateRunRef: runRef(current.id)} : {})
+    }
     if (outside && gate) {
+      ignored('unmatched')
       log({source: 'post:gate-outside-root', tool, kind: k.kind})
       ctx.facts.skipped = 'the command ran outside the repository root'
       msgs.push(outsideNote(cfg, gate, gateCmd))
@@ -647,16 +672,20 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       log({source: 'post:user-interrupt', tool, kind: k.kind, ...(back ? {unconfirmed: gate} : {})})
       closeOwn('interrupted by the user')
       if (back && gate) markUnconfirmed(ctx, gate)
+      ignored('interrupted')
     } else if (refusedBg && gate) {
+      ignored('background')
       log({source: 'post:refused-background-gate', tool, kind: k.kind})
       ctx.facts.skipped = 'a gate command with run_in_background is refused in PreToolUse'
       msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with ${tool === 'Monitor' ? 'Monitor' : 'run_in_background'} is refused before it runs, so this result reports no counted run and was not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.`)
-    } else if (cfg.requireRun === true && meta.adapter !== 'run' && (k.kind === 'build' || k.kind === 'fulltest')) {
+    } else if (cfg.requireRun === true && (meta.adapter !== 'run' || !meta.attempt) && (k.kind === 'build' || k.kind === 'fulltest')) {
+      ignored('require-run')
       // config.requireRun: a gate counts only through `stopbar run build|test`, never from the agent's own shell
       const which = k.kind === 'build' ? 'build' : 'test'
       log({source: 'post:require-run', tool, kind: k.kind, ...(meta.adapter ? {adapter: meta.adapter} : {})})
       msgs.push(`NOTE (stopbar): this repository records gates only through \`${runHint(cfg, which)}\` (config.requireRun), so \`${k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd}\` run from the agent's shell is not recorded. Run \`${runHint(cfg, which)}\` instead: it runs the same command and records its real exit status.`)
-    } else if (!failure && bg && !(gate && older === 'uncertain' && !own) && (k.kind === 'build' || k.kind === 'fulltest' || (k.kind === 'shell' && k.partialTests))) {
+    } else if (!failure && bg && !(gate && older === 'uncertain' && !own) && (gate || partial)) {
+      ignored('background')
       // (since revision 7, N4: a background confirmation that names no saved run goes to the unmatched branch below,
       // so an earlier pass does not stand for it)
       // a background launch fires PostToolUse before the process finishes (e.g. Claude Code backgroundTaskId): never count it
@@ -665,6 +694,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       const still = keepOwn('started in the background')
       if (gate) msgs.push(`BLOCK (stopbar): \`${gateCmd}\` was started in the background, so its exit status is not known yet and the run is not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.${still}`)
     } else if (gate && older === 'superseded') {
+      ignored('stale')
       // a newer run of this gate started after this one (or this run was closed already): only the newer run decides
       log({source: 'post:superseded-gate-run', tool, kind: k.kind, ...(meta.attempt ? {attempt: meta.attempt} : {}), currentRev: curRev})
       ctx.facts.skipped = 'a newer run of the gate was started after this one, or this run was closed already'
@@ -691,6 +721,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       }
       log({source: 'post:unmatched-gate-run', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), currentRev: curRev, ...(opened ? {unconfirmed: gate} : {})})
       ctx.facts.skipped = 'the result cannot be matched to one run of the gate'
+      ignored(bg ? 'background' : 'unmatched')
       // since revision 7: the call still pays its cost as a gate call does, by a step that changes no gate counter
       // (state.json, with the unconfirmed gate, is written before its log entry)
       step(ctx, {op: 'SHELL', risky: false, cost: cfg.costPerCall}, `post:unmatched-gate-run:${gate}`, {}, true)
@@ -704,7 +735,19 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       log({source: 'post:stale-gate-run', tool, kind: k.kind, expectedRev: startedRev, currentRev: curRev})
       msgs.push(`NOTE (stopbar): working tree changed while \`${k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd}\` was running (started at revision ${startedRev}, now ${curRev}), so the result was not recorded. Re-run on the current tree.`)
       closeOwn('the working tree changed while it was running')
+      ignored('stale')
+    } else if ((signals.timedOut && ((gate && own) || partial)) || (partial && unknownEnd)) {
+      if (gate) {
+        closeRun(ctx, gate)
+        markUnconfirmed(ctx, gate)
+        ctx.facts.skipped = 'the command timed out'
+        msgs.push(`NOTE (stopbar): the ${gate} command timed out. No failure was counted. Re-run \`${runHint(cfg, gate)}\`.`)
+      }
+      const source = signals.timedOut ? 'timeout' : 'conflicting'
+      ignored(source)
+      step(ctx, {op: 'SHELL', risky: false, cost: gate ? cfg.costPerCall : 0}, `post:${source}`, gate ? {unconfirmed: gate} : {}, true)
     } else if (!failure && unknown && (k.kind === 'build' || k.kind === 'fulltest' || (k.kind === 'shell' && k.partialTests))) {
+      ignored('missing')
       // no exit status in the client's post event: neither a pass nor a failure is recorded (no evidence either way)
       log({source: 'post:gate-without-exit-code', tool, kind: k.kind})
       const still = keepOwn('no exit status')
@@ -715,6 +758,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       // its cost as a gate call does, by a step that changes no gate counter (state.json is written before its log entry)
       closeRun(ctx, gate)
       markUnconfirmed(ctx, gate)
+      ignored('conflicting')
       log({source: 'post:unknown-gate-result', tool, kind: k.kind, ...(toolUseId(input) ? {toolUseId: toolUseId(input)} : {}), exitCode: code ?? null,
         interrupted: r.interrupted === true, isError: errorFlag, currentRev: curRev, unconfirmed: gate})
       ctx.facts.skipped = 'the exit status and the error flags of the result give no known result'
@@ -737,7 +781,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
         msgs.push(`NOTE (stopbar): the session ${notRun === 'halted' ? 'is halted' : 'reached its budget'}, so this result of \`${gateCmd}\` was not counted: the ${gate} gate stays unconfirmed and allows no commit. After \`stopbar resume\`, re-run \`${runHint(cfg, gate)}\`.`)
       }
       const saved = notRun ? () => { ctx.facts.unconfirmed = {gate, why: notRun} } : () => { ctx.facts.saved = {gate, passed} }
-      const extra = notRun ? {notExecuted: notRun, unconfirmed: gate} : {gateSnapshot: ctx.s.snapshot}
+      const extra = notRun ? {...evidence('not-executed'), gateRunRef: runRef(ctx.s.runs![gate]!.id), notExecuted: notRun, unconfirmed: gate} : evidence(countedSource)
       if (gate === 'build') step(ctx, {op: 'RUN_BUILD', passed, cost}, `post:build${note}`, extra, saved)
       else step(ctx, {op: 'RUN_TESTS', passed, fullSuite: true, cost}, `post:fulltest${note}`, extra, saved)
     } else if (k.kind === 'shell' && k.partialTests) {
@@ -749,7 +793,8 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
         markUnconfirmed(ctx, 'test')
         msgs.push(`NOTE (stopbar): the session ${notRun === 'halted' ? 'is halted' : 'reached its budget'}, so this failed test run was not counted: the test gate stays unconfirmed and allows no commit. After \`stopbar resume\`, re-run \`${runHint(cfg, 'test')}\`.`)
       }
-      step(ctx, {op: 'RUN_TESTS', passed, fullSuite: false}, `post:partial-tests${note}`, notRun && !passed ? {notExecuted: notRun, unconfirmed: 'test'} : {}, true)
+      step(ctx, {op: 'RUN_TESTS', passed, fullSuite: false}, `post:partial-tests${note}`,
+        {...evidence(notRun ? 'not-executed' : countedSource), ...(notRun ? {notExecuted: notRun} : {}), ...(notRun && !passed ? {unconfirmed: 'test'} : {})}, true)
     }
     if (ctx.dirty) { writeState(repo, ctx.s); ctx.dirty = false }
     for (const e of logs) appendEvent(repo, e)
@@ -775,6 +820,12 @@ function stop(ctx: Ctx, input: HookEvent): Out {
   syncTree(ctx, 0, 'stop:sync')
   if (!differsFromHead(ctx.repo, ctx.now!.entries)) return {code: 0}
   const v = decode(ctx.s.kernel), open = openRuns(ctx.s)
+  const issue = reviewIssue(ctx.repo, ctx.cfg, ctx.s, ctx.now!)
+  if (issue) {
+    const warn = ctx.cfg.stopGate === 'warn'
+    appendEvent(ctx.repo, {source: warn ? 'stop:warn' : 'stop:review', reason: issue, treeRev: v.treeRev})
+    return warn ? {code: 0, msg: 'WARN (stopbar): ' + issue} : block(issue + '. Run stopbar review-tests again.')
+  }
   if (ctx.cfg.stopGate === 'warn') {
     const commitOk = !v.halted && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
     if (!commitOk) {
@@ -833,7 +884,7 @@ function pushDecision(cwd: string, decide: (ctx: Ctx) => Out): Out {
   try {
     const repo = findRepo(cwd)
     return withLock(repo, () => {
-      const ctx: Ctx = {repo, cfg: readConfig(repo), s: readState(repo), protect: protectOf(repo), dirty: false, facts: {}}
+      const ctx: Ctx = {repo, cfg: readConfig(repo), s: readState(repo), protect: protectOf(repo), dirty: false, facts: {}, snapshotMs: 0, countedMs: 0}
       const result = decide(ctx)
       if (ctx.dirty) writeState(repo, ctx.s)
       return result
@@ -844,7 +895,7 @@ function pushDecision(cwd: string, decide: (ctx: Ctx) => Out): Out {
 /** Recheck the working tree, open runs, budget and HEAD while holding the repository lock. */
 function pushGates(ctx: Ctx, oid: string, cost: number): Out | undefined {
   syncTree(ctx, 0, 'pre:commit-sync')
-  const verdict = commitVerdict(ctx.s, ctx.cfg, ctx.now!.id)
+  const verdict = commitVerdict(ctx.s, ctx.cfg, ctx.now!.id, reviewIssue(ctx.repo, ctx.cfg, ctx.s, ctx.now!))
   if (!verdict.allowed) return block(`push refused: ${verdict.why}`)
   if (git(ctx.repo.root, ['rev-parse', '--verify', 'HEAD']) !== oid) return block('HEAD changed before the push')
   const req: Req = {op: 'COMMIT', cost}
@@ -915,15 +966,26 @@ export function runGitEvent(input: HookEvent): Out {
   return dispatch(input, performance.now(), true)
 }
 
+// Same interval as handlerMs: the timing entry itself, final journal head and unlock come later.
+// Decision includes input handling, reads and classification outside snapshot() and writes.
+function handlerTiming(ctx: Ctx, t0: number, lockWaitMs: number) {
+  const writes = persistenceMs(ctx.repo) + ctx.countedMs
+  const total = performance.now() - t0
+  const ms = (n: number) => Math.round(n * 1000) / 1000
+  return {handlerMs: Math.round(total), lockWaitMs: ms(lockWaitMs), snapshotMs: ms(ctx.snapshotMs),
+    decisionMs: ms(Math.max(0, total - lockWaitMs - ctx.snapshotMs - writes)), persistenceMs: ms(writes)}
+}
+
 function dispatch(input: HookEvent, t0: number, fromGit: boolean): Out {
   // what the handler saved, also when a later step throws (`stopbar run` reads it, never the message)
   const facts: Facts = {}
   try {
     const repo = findRepo(typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd())
-    const g0 = gitCalls
+    const g0 = gitCalls, wait = performance.now()
     return withLock(repo, () => {
+      const lockWaitMs = performance.now() - wait
       const cfg = readConfig(repo)
-      const ctx: Ctx = {repo, cfg, s: readState(repo), protect: protectOf(repo), dirty: false, facts}
+      const ctx: Ctx = {repo, cfg, s: readState(repo), protect: protectOf(repo), dirty: false, facts, snapshotMs: 0, countedMs: 0}
       const ev = input.hook_event_name, meta = metaOf(input.stopbar)
       const res = ev === 'PreToolUse' ? pre(ctx, input, fromGit)
         : ev === 'PostToolUse' ? post(ctx, input, false)
@@ -933,7 +995,9 @@ function dispatch(input: HookEvent, t0: number, fromGit: boolean): Out {
       facts.code = res.code
       try {
         appendEvent(repo, {source: 'hook-timing', event: ev, tool: input.tool_name, ...(meta.adapter ? {adapter: meta.adapter} : {}), ...(meta.adapter === 'git' && meta.event ? {gitHook: meta.event} : {}), exit: res.code, gitCalls: gitCalls - g0,
-          handlerMs: Math.round(performance.now() - t0), processMs: Math.round(process.uptime() * 1000)})
+          ...(res.code === 2 ? {blockedAt: fromGit ? 'native_git' : meta.adapter === 'run' ? 'wrapper' :
+            ev === 'Stop' ? 'end_of_turn' : ev === 'PreToolUse' ? 'command_precheck' : 'unknown'} : {}),
+          ...handlerTiming(ctx, t0, lockWaitMs), processMs: Math.round(process.uptime() * 1000)})
       } catch (e) {
         // diagnostics only: the decision and the state were saved before this entry; the hook still fails closed
         const diag = e instanceof Error ? e.message : String(e)

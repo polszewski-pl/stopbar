@@ -1,5 +1,7 @@
 // Human commands: init, upgrade, status, approve-tests, approve-shell, clear-secret, resume, reset. The agent cannot run them
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
+import {reviewIssue, testReview} from './review-tests.ts'
+import {githubSummary, recovery} from './recovery.ts'
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
@@ -220,7 +222,7 @@ export function secretReason(repo: Repo): {text: string; pattern?: string; path?
   return {text: `matched ${pattern} (${path}) in ${tool} at rev ${hit.treeRev}`, pattern, path, tool, revision: hit.treeRev}
 }
 
-const commitFields = (s: Saved, cfg: Config, nowId: string) => { const c = commitVerdict(s, cfg, nowId); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
+const commitFields = (repo: Repo, s: Saved, cfg: Config, now: Snap) => { const c = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now)); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
 
 /** `now`: the working tree as it is now. A change no hook has counted yet (now.id !== s.snapshot) keeps a commit blocked
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
@@ -231,7 +233,7 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
   const ok = (rev: number, g: Gate) => (open.includes(g) ? `not confirmed: the run started at revision ${v.treeRev} has no saved result`
     : rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
   const uncounted = now.id !== s.snapshot
-  const verdict = commitVerdict(s, cfg, now.id)
+  const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now))
   const commit = verdict.allowed ? 'allowed' : `blocked: ${verdict.why}`
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
@@ -270,7 +272,15 @@ export function human(cmd: string, o: Opts): Out {
       return {code: 0, msg: ['Stopbar state reset: run the build and the full test suite again before a commit', ...warn].join('\n')}
     }
     const s = readState(repo)
+    if (cmd === 'review-tests') {
+      const report = testReview(repo, cfg, snapshot(repo, {fresh: true}), s.snapshot, decode(s.kernel).suspRev)
+      return {code: 0, msg: JSON.stringify(report, null, o.has('json') ? undefined : 2)}
+    }
     if (cmd === 'status') {
+      if (o.has('agent') || o.has('github-summary')) {
+        const report = recovery(repo, cfg, s, snapshot(repo, {fresh: true}))
+        return {code: 0, msg: o.has('github-summary') ? githubSummary(report) : JSON.stringify(report)}
+      }
       const events = readEvents(repo)
       const hints = activePin(repo, events.events) ? {...cfg, cliCmd: PINNED_CLI} : cfg
       // the working tree now (read-only for state.json, as in attest: only the private snapshot index is refreshed)
@@ -283,7 +293,7 @@ export function human(cmd: string, o: Opts): Out {
         secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
         // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
         // so its pass in `kernel` allows no commit. commitAllowedNow: the same verdict as the status text and attest.
-        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(s, hints, now.id)}, null, 1) : statusText(repo, hints, s, now, differs, events.torn.length)}
+        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(repo, s, hints, now)}, null, 1) : statusText(repo, hints, s, now, differs, events.torn.length)}
     }
     let res: Out
     if (cmd === 'approve-tests') {
@@ -291,7 +301,21 @@ export function human(cmd: string, o: Opts): Out {
       // edits. An approval stays valid after code edits and is void after the next suspicious edit.
       const cur = decode(s.kernel)
       const rev = o.int('rev', cur.suspRev)
-      const after = humanStep(repo, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests')
+      let binding: Saved['review']
+      let reviewTree: string | undefined
+      if (o.has('digest')) {
+        const digest = o.get('digest')
+        if (!o.get('rev') || !digest || !/^[0-9a-f]{64}$/.test(digest)) return {code: 1, msg: 'review requires --rev and --digest from review-tests'}
+        const report = testReview(repo, cfg, snapshot(repo, {fresh: true}), s.snapshot, cur.suspRev)
+        if (!report.counted || rev !== report.reviewRevision || report.digest !== digest) {
+          return {code: 1, msg: 'review is stale or uncounted. Verify the current tree and review again.'}
+        }
+        binding = {digest, protectedHash: report.protectedHash}
+        reviewTree = report.tree
+      }
+      const after = humanStep(repo, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests',
+        binding ? {reviewDigest: binding.digest, reviewTree} : {})
+      if (binding && after.decision === 'ALLOW') s.review = binding
       res = after.decision === 'ALLOW' ? {code: 0, msg: `approved: test changes up to suspicious revision ${rev}; tainted=${after.testsTainted}`}
         : {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current suspicious revision ${after.suspRev}`}
     } else if (cmd === 'clear-secret') {

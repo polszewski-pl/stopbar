@@ -534,7 +534,7 @@ function hasCommit(root: string): boolean {
  *  `paths` limits the listing (literal pathspecs); null lists the whole tree. One git process.
  *  A ref that does not resolve: HEAD in a repository without a commit = empty tree; HEAD without a commit in a repository
  *  with one = empty tree marked headWithoutCommit (a second git process, on this path only); any other ref fails closed. */
-function lsTree(root: string, ref: string, paths: string[] | null): RefEntries {
+export function lsTree(root: string, ref: string, paths: string[] | null): RefEntries {
   const out: RefEntries = new Map()
   let raw: string
   try {
