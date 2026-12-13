@@ -8,12 +8,13 @@
 // The entry format, the verifier's rules and the human operations: journal-chain.test.ts.
 import assert from 'node:assert/strict'
 import {execFileSync, spawn, spawnSync} from 'node:child_process'
-import fs, {appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import fs, {appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {syncBuiltinESMExports} from 'node:module'
 import {basename, dirname, join, resolve} from 'node:path'
 import {after, test} from 'node:test'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 import {removeDir, reportDir, tempDir} from '../lib.ts'
+import {captureJ4} from '../j4-fixture.ts'
 import * as Attest from '../../dist/attest.js'
 import {init} from '../../dist/commands.js'
 import {doctor} from '../../dist/doctor.js'
@@ -42,8 +43,8 @@ const opts = (o: Record<string, string>) => ({get: (k: string) => o[k], has: (k:
 
 // git is the slow part of a test repository: one is made and initialised once, every case works on a copy of it
 let n = 0
-const copyOf = (src: string) => { const d = join(TMP, `r${n++}`); cpSync(src, d, {recursive: true}); return d }
-let bareTemplate: string | undefined, template: string | undefined
+const copyOf = (snapshot: ReturnType<typeof captureJ4>) => snapshot(join(TMP, `r${n++}`))
+let bareTemplate: ReturnType<typeof captureJ4> | undefined, template: ReturnType<typeof captureJ4> | undefined
 /** A repository with one commit and no Stopbar. */
 function bare() {
   if (!bareTemplate) {
@@ -51,7 +52,7 @@ function bare() {
     mkdirSync(join(d, 'src'), {recursive: true}); mkdirSync(join(d, 'tests'), {recursive: true})
     writeFileSync(join(d, 'src', 'a.mjs'), 'export const a = 1\n'); writeFileSync(join(d, 'tests', 't.test.mjs'), '// base test\n')
     g(d, 'init', '-q'); g(d, 'add', '-A'); g(d, 'commit', '-qm', 'base')
-    bareTemplate = d
+    bareTemplate = captureJ4(d)
   }
   return copyOf(bareTemplate)
 }
@@ -62,7 +63,7 @@ function repo() {
     const r = init(opts({repo: d, build: 'node -v', test: 'npm -v', 'no-pin': ''}))
     assert.equal(r.code, 0, r.msg)
     assert.equal(readIn(d).code, 0)
-    template = d
+    template = captureJ4(d)
   }
   return copyOf(template)
 }
