@@ -19,7 +19,7 @@ test('J4 reconstructs independent repositories from one frozen Git and Stopbar s
   writeFileSync(join(src, 'script'), 'original\n')
   chmodSync(join(src, 'script'), 0o755)
   git(src, 'add', 'script')
-  git(src, 'commit', '-qm', 'base')
+  git(src, '-c', 'maintenance.auto=false', 'commit', '-qm', 'base')
   const head = git(src, 'rev-parse', 'HEAD')
   const index = readFileSync(join(src, '.git', 'index'))
   const state = join('.git', 'stopbar', 'state.json')

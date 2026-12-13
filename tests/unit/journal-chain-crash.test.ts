@@ -51,7 +51,9 @@ function bare() {
     const d = join(TMP, 'bare-template')
     mkdirSync(join(d, 'src'), {recursive: true}); mkdirSync(join(d, 'tests'), {recursive: true})
     writeFileSync(join(d, 'src', 'a.mjs'), 'export const a = 1\n'); writeFileSync(join(d, 'tests', 't.test.mjs'), '// base test\n')
-    g(d, 'init', '-q'); g(d, 'add', '-A'); g(d, 'commit', '-qm', 'base')
+    g(d, 'init', '-q'); g(d, 'add', '-A')
+    // Background maintenance can remove .git/objects/maintenance.lock during capture.
+    g(d, '-c', 'maintenance.auto=false', 'commit', '-qm', 'base')
     bareTemplate = captureJ4(d)
   }
   return copyOf(bareTemplate)
