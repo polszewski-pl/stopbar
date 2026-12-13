@@ -1,11 +1,12 @@
 # Changelog
 
-## [1.5.1] (unreleased)
+## [1.5.1] (2026-12-15)
 
 - Limit hook input to 8 MiB before parsing. Limit normalized shell commands to 16 KiB before classification. Both limits use UTF-8 bytes.
 - Reject malformed shell commands and invalid UTF-8. Keep file contents separate from the shell limit.
 - Ask the operator to investigate a timeout before retrying. An uncertain result still leaves the gate unconfirmed and does not change the failure count.
 - Clarify revision-only and digest-bound approvals in CLI help. Include the command reference in the package.
+- Use the same Stopbar version for the CLI and pinned hooks before relying on a review digest. Version 1.4.x cannot check it. See [Upgrades and rollbacks](https://github.com/polszewski-pl/stopbar/blob/v1.5.1/docs/reference.md#recover-after-a-blocked-turn).
 - Check dated release notes before npm publication and use the same parser for GitHub releases.
 
 ## [1.5.0] (2026-12-13)
