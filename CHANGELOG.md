@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.2] (unreleased)
+
+- Require a complete set of test reports and preserve diagnostics for failed fixture copies.
+- Add a manual stability workflow for concurrent journal recovery and repeated macOS test runs.
+
 ## [1.4.1] (2026-12-12)
 
 Let active hooks finish before upgrading the pinned runtime. This update includes the changes from 1.3.1 through 1.4.0. The v1.4.0 tag failed Windows verification before publication.
