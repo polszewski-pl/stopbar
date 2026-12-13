@@ -7,7 +7,7 @@ import {CODEC} from './kernel.gen.js'
 import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.4.2'
+export const VERSION = '1.5.0'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3
@@ -33,7 +33,8 @@ const RUN_VIA: readonly string[] = ['client', 'anon', 'run', 'uncertain']
 const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous', 'unconfirmed']
 /** `journalHead` (since 1.3.0, optional: a state.json written before it has none): the hash of the last entry of
  *  events.jsonl this state knows. A field of the wrapper, no kernel field: writeState sets it, no caller does. */
-export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim}
+export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim
+  review?: {digest: string; protectedHash: string}}
 /** The kernel fields of a state.json of 1.2.x (version 2): no suspRev, gSuspRev; gMaxSusp, gone since version 3. */
 export const V2_FIELDS: readonly string[] = ['treeRev', 'buildOkRev', 'testsOkRev', 'testsTainted', 'secretTainted', 'shellToken', 'buildFails', 'testFails', 'spent', 'capNow',
   'halted', 'decision', 'commitExecuted', 'gRev', 'gBuildOk', 'gTestsOk', 'gMaxSusp', 'gMaxAppr', 'gBuildFails', 'gTestFails']
@@ -202,9 +203,11 @@ type StateSeen = {bound: boolean; head: string | null}
 /** What one call under the lock knows of the chain of events.jsonl. `state`: what state.json said of the journal head
  *  when the call first looked (undefined: not read yet). `head`: the hash of the last entry this call appended.
  *  `saved`: the head in the last state.json this call wrote, and `json` that state.json. */
-type Call = {state: StateSeen | undefined; head: string | null; appended: number; saved: string | null | undefined; json: string | null}
-const newCall = (): Call => ({state: undefined, head: null, appended: 0, saved: undefined, json: null})
+type Call = {state: StateSeen | undefined; head: string | null; appended: number; saved: string | null | undefined; json: string | null; persistenceMs: number}
+const newCall = (): Call => ({state: undefined, head: null, appended: 0, saved: undefined, json: null, persistenceMs: 0})
 const calls = new Map<string, Call>()
+/** State saves and journal appends completed so far under this lock, including early saves. */
+export const persistenceMs = (r: Repo) => calls.get(r.stateDir)?.persistenceMs ?? 0
 const HEX64 = /^[0-9a-f]{64}$/
 const isHash = (x: unknown): x is string => typeof x === 'string' && HEX64.test(x)
 const UNBOUND: StateSeen = {bound: false, head: null}
@@ -285,6 +288,7 @@ function validate(s: unknown, version: 2 | 3): Saved | SavedV2 {
   if (!o.params || !isNat(o.params.maxRetries) || !isNat(o.params.cap) || o.params.maxRetries < 1 || o.params.cap < 1) bad('params.maxRetries and params.cap must be integers >= 1')
   if (o.journalHead !== undefined && !isHash(o.journalHead)) bad('journalHead must be a sha256 in lower-case hex')
   if (Object.hasOwn(o, 'pushClaim') && (version !== 3 || !validPushClaim(o.pushClaim))) bad('invalid pushClaim')
+  if (Object.hasOwn(o, 'review') && (version !== 3 || !o.review || !isHash(o.review.digest) || !isHash(o.review.protectedHash))) bad('invalid review')
   const k = o.kernel
   if (!k || typeof k !== 'object' || !k.scalars || typeof k.scalars !== 'object' || !k.maps || typeof k.maps !== 'object') bad('kernel must hold scalars and maps')
   // version 2 has the fields of 1.2.x; its bool and oneOf fields are those of version 3 (same names, same kinds)
@@ -358,6 +362,7 @@ export function readAnyState(r: Repo): Saved | SavedV2 {
  *  chained entry of the journal: a process that ends before the entry of its command then leaves a state.json that
  *  names an entry of the journal, and no state without a head beside a journal that has one. */
 export function writeState(r: Repo, s: Saved) {
+  const start = performance.now()
   const call = calls.get(r.stateDir)
   const seen = stateSeen(r, call)
   const head = call?.head ?? (seen.bound ? seen.head : journalEnd(r)) ?? (isHash(s.journalHead) ? s.journalHead : null)
@@ -366,7 +371,7 @@ export function writeState(r: Repo, s: Saved) {
   if (head) out.journalHead = head
   const json = JSON.stringify(out)
   atomicWrite(files(r).state, json)
-  if (call) { call.saved = head; call.json = json }
+  if (call) { call.saved = head; call.json = json; call.persistenceMs += performance.now() - start }
 }
 
 // ---------------------------------------------------------------- event log
@@ -518,6 +523,7 @@ function journalEnd(r: Repo): string | null {
  *  chain binds the lines before it and names the head before it (chainStart), so what came before is kept as evidence
  *  and a state that no longer continues the old chain is no break. */
 export function appendEvent(r: Repo, entry: Record<string, unknown>, opts: {newChain?: boolean} = {}) {
+  const start = performance.now()
   const f = files(r).events
   const call = calls.get(r.stateDir) ?? newCall() // without the lock: every entry is a call of its own
   const body: Record<string, unknown> = {ts: new Date().toISOString(), kernelVersion: KERNEL_VERSION, ...entry}
@@ -562,6 +568,7 @@ export function appendEvent(r: Repo, entry: Record<string, unknown>, opts: {newC
     call.head = hash
     call.appended++
   } finally { closeSync(fd) }
+  call.persistenceMs += performance.now() - start
 }
 
 export type ChainRule = 'changed' | 'link' | 'unchained' | 'start' | 'state-missing' | 'state-rollback' | 'state-headless'

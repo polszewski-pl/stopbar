@@ -6,7 +6,9 @@ import {createHash} from 'node:crypto'
 import {existsSync, readFileSync} from 'node:fs'
 import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
+import {reviewIssue} from './review-tests.ts'
 import {commitVerdict, openRuns} from './hook.ts'
+import {gateOutcomes} from './outcomes.ts'
 import {findRepo, git, snapshot} from './repo.ts'
 import {type JournalChain, KERNEL_VERSION, kernelVersionOf, paths, readConfig, readState, VERSION, verifyJournal, withLock} from './store.ts'
 
@@ -103,18 +105,11 @@ export function attestation(repoDir: string) {
     // a gate with a run at this revision without a saved result is not passed, whatever an earlier run left in the kernel;
     // a commit needs the working tree of the counted snapshot (the same verdict as `stopbar status`)
     const open = openRuns(s)
-    const verdict = commitVerdict(s, cfg, now.id), commitNow = verdict.allowed
+    const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now)), commitNow = verdict.allowed
     const sha256 = createHash('sha256').update(raw).digest('hex')
-    const outcomeOf = (gate: 'build' | 'test') => {
-      if (s.snapshot !== now.id || open.includes(gate) || chain.status !== 'ok' || checks.some((c) => !c.ok)) return 'UNKNOWN'
-      const op = gate === 'build' ? 'RUN_BUILD' : 'RUN_TESTS'
-      const result = events.slice(since).findLast(({e}) => e.req?.op === op && e.treeRev === v.treeRev && (gate === 'build' || e.req.fullSuite))?.e
-      if (!result || result.notExecuted || result.gateSnapshot !== now.id) return 'UNKNOWN'
-      if (result.req.passed === false) return 'FAIL'
-      const counted = gate === 'build' ? v.buildOkRev : v.testsOkRev
-      return counted === v.treeRev && result.req.passed === true ? 'PASS' : 'UNKNOWN'
-    }
-    const build = outcomeOf('build'), fullTests = outcomeOf('test')
+    const outcomes = gateOutcomes(events.map(({e}) => e), s, now.id, cfg,
+      chain.status === 'ok' && checks.every(c => c.ok || c.name === 'working tree counted'))
+    const build = outcomes.build.outcome, fullTests = outcomes.fullTests.outcome
     const evidence = {
       version: 1, tool: 'stopbar', toolVersion: VERSION, operationId: `stopbar:${sha256}:${now.id}`, inputHash: now.id,
       decision: commitNow ? 'ALLOW' : 'BLOCK',
@@ -122,7 +117,7 @@ export function attestation(repoDir: string) {
       scope: {build, fullTests, revision: v.treeRev, head, countedSnapshot: s.snapshot}, evidenceDigest: sha256
     }
     return {
-      stopbar: VERSION, evidence,
+      stopbar: VERSION, evidence, gateOutcomes: outcomes,
       kernel: {...MACHINE, version: KERNEL_VERSION},
       repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev, suspiciousRevision: v.suspRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
@@ -161,6 +156,7 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     ...(a.config.stopGate === 'warn' ? ['| Stop gate | warn (Stop does not block a turn; git commit and git push stay gated) |'] : []),
     ...(a.config.requireRun ? ['| requireRun | true (the build and full test gates count only through `stopbar run build` and `stopbar run test`) |'] : []),
     `| Evidence v1 | ${a.evidence.outcome} (build=${a.evidence.scope.build}, fullTests=${a.evidence.scope.fullTests}) |`,
+    ...Object.entries(a.gateOutcomes).map(([name, r]) => `| ${name} result | ${r.outcome} (${r.source}${r.via ? ', ' + r.via : ''}) |`),
     `| Evidence input | \`${a.evidence.inputHash}\` |`,
     `| Counted snapshot | \`${a.repository.snapshot}\` (revision ${a.repository.treeRevision}) |`,
     `| Build gate | ${yn(g.build)} (\`${a.config.buildCmd}\`) |`, `| Full test gate | ${yn(g.fullTests)} (\`${a.config.fullTestCmd}\`) |`,
