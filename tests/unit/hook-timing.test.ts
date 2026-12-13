@@ -40,17 +40,17 @@ test('one timing per call, with fresh counters and the original handler interval
 test('a changed post attributes lock acquisition, reads, snapshot and writes separately', () => {
   const d = repo(), file = join(d, 'src', 'a.mjs')
   writeFileSync(file, 'export const a = 300\n')
-  // Delay real I/O once per path. Include both the journal entry and the state save.
-  const pending = new Set(['lock.owner', 'config.json', 'snapshot.index', 'state.json', 'journal'])
+  // The initial state read must not consume the delay for the later atomic state save.
+  const pending = new Set(['rename:lock.owner', 'read:config.json', 'read:snapshot.index', 'rename:state.json', 'write:journal'])
   function delay(name: string) {
     if (pending.delete(name)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
   }
   const {renameSync, readFileSync, writeSync} = FS
   try {
-    FS.renameSync = (...a) => { delay(basename(String(a[1]))); return renameSync(...a) }
-    FS.readFileSync = (...a) => { delay(basename(String(a[0]))); return readFileSync(...a) }
+    FS.renameSync = (...a) => { delay('rename:' + basename(String(a[1]))); return renameSync(...a) }
+    FS.readFileSync = (...a) => { delay('read:' + basename(String(a[0]))); return readFileSync(...a) }
     FS.writeSync = (...a) => {
-      if (typeof a[1] === 'string' && a[1].includes('"source":"post:')) delay('journal')
+      if (typeof a[1] === 'string' && a[1].includes('"source":"post:')) delay('write:journal')
       return writeSync(...a)
     }
     syncBuiltinESMExports()
