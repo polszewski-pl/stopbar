@@ -52,6 +52,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Git Bash's GNU tar interprets D: in a native archive path as a remote host.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="$(cygpath -u "$WINDIR")/System32:$PATH"
+          fi
           archive="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")"
           package="$RUNNER_TEMP/$archive"
           node tests/peer-install.mjs "$package"
