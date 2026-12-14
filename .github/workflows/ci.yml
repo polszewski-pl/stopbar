@@ -49,21 +49,20 @@ jobs:
       - name: Check missing, invalid and incompatible verifier installations
         run: node --test tests/verifier-diagnostics.mjs tests/verifier-pin.mjs
       - name: Exercise the packaged CLI and isolated npm consumers
-        shell: bash
+        # Use the runner's native PATH. Git Bash's tar treats Windows drive letters as hosts.
+        shell: pwsh
         run: |
-          set -euo pipefail
-          # Git Bash's GNU tar interprets D: in a native archive path as a remote host.
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            export PATH="$(cygpath -u "$WINDIR")/System32:$PATH"
-          fi
-          archive="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")"
-          package="$RUNNER_TEMP/$archive"
+          $archive = npm pack --ignore-scripts --pack-destination "$env:RUNNER_TEMP"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = Join-Path $env:RUNNER_TEMP $archive
           node tests/peer-install.mjs "$package"
-          if [[ "$RUNNER_OS" == Linux && "$(node -p "process.versions.node.split('.')[0]")" == 24 ]]; then
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsLinux -and (node -p "process.versions.node.split('.')[0]") -eq '24') {
             node tests/packed-runtime.mjs "$package"
-          else
+          } else {
             node --test-name-pattern="^packed runtime: no prover" tests/packed-runtime.mjs "$package"
-          fi
+          }
+          exit $LASTEXITCODE
       - run: npm test
       - name: Record macOS case-only rename and Git index timestamps
         if: ${{ runner.os == 'macOS' && !cancelled() }}
