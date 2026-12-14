@@ -11,6 +11,7 @@ import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
 import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
 import {PKG_ROOT} from './pkg.ts'
+import {verifierCheck} from './verifier.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
 import {chainDetail} from './attest.ts'
 import {type EventEntry, paths, readConfig, readEvents, readJournalChain, readState, VERSION, writeConfig, writeState} from './store.ts'
@@ -357,16 +358,16 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
   add(maj > 22 || (maj === 22 && min >= 18) ? 'OK' : 'FAIL', 'node', `v${process.versions.node} (needs >= 22.18)`)
   try { add('OK', 'git', execFileSync('git', ['--version'], {encoding: 'utf8'}).trim()) } catch { add('FAIL', 'git', 'git not found on PATH') }
   add(MACHINE.name === 'stopbar_kernel_none' ? 'OK' : 'FAIL', 'kernel', `${MACHINE.name}, kernel.ts sha256 ${MACHINE.kernelSha256.slice(0, 16)}, machine sha256 ${MACHINE.machineSha256.slice(0, 16)}`)
-  // npm may hoist gdp-wired next to this package (npm install stopbar): resolve it as Node does, never by a fixed path
-  let prover = false
-  try { import.meta.resolve('gdp-wired/machine'); prover = true } catch { /* not resolvable: a pinned runtime has no node_modules */ }
-  if (prover && existsSync(join(PKG_ROOT, 'dist', 'kernel.js'))) {
+  const verifier = verifierCheck()
+  if (verifier.status !== 'OK') add(verifier.status, 'kernel link', verifier.detail)
+  else if (!existsSync(join(PKG_ROOT, 'dist', 'kernel.js'))) add('FAIL', 'kernel link', 'missing dist/kernel.js')
+  else {
     try {
       const {checkGenerated} = await import('./verify.ts')
       const g = await checkGenerated(500)
       add(g.ok ? 'OK' : 'FAIL', 'kernel link', `compileJs(kernel.ts) == dist/kernel.gen.js: ${g.sameMachine}; kernel.ts hash: ${g.sameSource}; ${g.differential.steps} steps vs interpreter, ${g.differential.mismatches} mismatches`)
     } catch (e) { add('WARN', 'kernel link', `not checked: ${(e as Error).message}`) }
-  } else add('WARN', 'kernel link', 'gdp-wired cannot be resolved from this copy (a pinned runtime has no node_modules): run `stopbar prove` in the package')
+  }
 
   let repo: Repo | null = null
   try { repo = findRepo(o.repo ?? process.cwd()); add('OK', 'repository', `${repo.root} (state in ${repo.stateDir})`) } catch (e) { add('FAIL', 'repository', (e as Error).message) }

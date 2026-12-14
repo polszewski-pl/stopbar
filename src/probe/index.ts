@@ -22,7 +22,11 @@ export type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
 export {ProbeError} from './stdio.ts'
 
 export const TARGETS: Record<string, () => Promise<ProbeTarget<ProbeRun>>> = {
-  wrapper: async () => (await import('./wrapper.ts')).wrapperTarget,
+  wrapper: async () => {
+    const verifier = (await import('../verifier.ts')).verifierCheck()
+    if (verifier.status !== 'OK') throw new ProbeError(verifier.detail)
+    return (await import('./wrapper.ts')).wrapperTarget
+  },
 }
 
 const sha = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
