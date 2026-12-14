@@ -46,6 +46,20 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck
+      - name: Check missing, invalid and incompatible verifier installations
+        run: node --test tests/verifier-diagnostics.mjs tests/verifier-pin.mjs
+      - name: Exercise the packaged CLI and isolated npm consumers
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP")"
+          package="$RUNNER_TEMP/$archive"
+          node tests/peer-install.mjs "$package"
+          if [[ "$RUNNER_OS" == Linux && "$(node -p "process.versions.node.split('.')[0]")" == 24 ]]; then
+            node tests/packed-runtime.mjs "$package"
+          else
+            node --test-name-pattern="^packed runtime: no prover" tests/packed-runtime.mjs "$package"
+          fi
       - run: npm test
       - name: Record macOS case-only rename and Git index timestamps
         if: ${{ runner.os == 'macOS' && !cancelled() }}

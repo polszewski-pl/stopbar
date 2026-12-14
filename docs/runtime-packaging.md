@@ -1,6 +1,6 @@
 # Splitting the Stopbar runtime from the verifier
 
-The 1.5.1 tarball still declares gdp-wired 0.60.0 as a production dependency. The hooks can use the generated kernel on their own. Building Stopbar, checking the generated step against the interpreter, running the wrapper probe and producing Lean exports still require the verifier.
+The 1.5.x series still declares gdp-wired 0.60.0 as a production dependency. The hooks can use the generated kernel on their own. Building Stopbar, checking the generated step against the interpreter, running the wrapper probe and producing Lean exports still require the verifier.
 
 ## Reproduce the packaging checks
 
@@ -25,7 +25,7 @@ The two cases extract separate copies of the same archive. In the first, the pac
 
 The second case copies the exact local prover into the extracted package. It runs strict diagnostics, bundled wrapper regressions, prove and its verify alias, including mutation checks and a Lean export. The Lean compiler runs separately in the existing verify:lean workflow.
 
-Extraction deliberately separates the runtime contract from npm dependency resolution. The normal install-and-test CI job remains necessary. The extra argument **--require-minimal** adds the forward-looking acceptance check. It should fail on 1.5.1 because npm installs gdp-wired by default. Keep the two existing functional checks when changing the manifest.
+Extraction deliberately separates the runtime contract from npm dependency resolution. The normal install-and-test CI job remains necessary. The extra argument **--require-minimal** adds the forward-looking acceptance check. It should fail on 1.5.x because npm installs gdp-wired by default. Keep the two existing functional checks when changing the manifest.
 
 ## Trial the optional peer without changing the release
 
