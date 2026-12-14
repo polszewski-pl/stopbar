@@ -121,6 +121,8 @@ async function main(): Promise<{code: number; msg?: string}> {
   if (['status', 'review-tests', 'approve-tests', 'approve-shell', 'clear-secret', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
   if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict'), canary: o.has('canary')})
   if (cmd === 'prove' || cmd === 'verify') {
+    const verifier = (await import('./verifier.ts')).verifierCheck()
+    if (verifier.status !== 'OK') return {code: 2, msg: 'stopbar ' + cmd + ': ' + verifier.detail}
     const r = await (await import('./verify.ts')).verify({out: o.get('out'), lean: o.get('lean'), writeProofs: o.has('write-proofs')})
     return {code: r.ok ? 0 : 1}
   }
