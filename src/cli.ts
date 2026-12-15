@@ -22,17 +22,18 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    state, gates, taint and budget stay as they are; a state.json of 1.2.x (kernel
                                    version 2) is converted to version 3, unless its tests are tainted (then: reset)
   stopbar hook [--adapter auto|claude|cursor|codex|gemini|antigravity]
-                                   the agent hook (JSON on stdin); auto detects the client from the payload
+                                   agent JSON on stdin (8 MiB), shell command (16 KiB), measured in UTF-8 bytes
+                                   auto detects the client after reading a valid payload
   stopbar git-hook pre-commit|pre-push   fallback gate run by git (installed by init --hooks git)
   stopbar run build|test           runs the configured gate command and records its exit status
   stopbar push [<remote> [<branch>]]   pushes HEAD to one branch through the managed pre-push hook (default: origin and the current branch)
   stopbar review-tests [--json]    review the protected path list, before/after blob IDs and digest
-  stopbar approve-tests --rev N --digest SHA256   confirm a counted review (human only)
+  stopbar approve-tests [--rev N [--digest SHA256]]   human review of protected test and config changes
+                                   supply both values from review-tests to bind approval to the reviewed diff
+                                   without a digest, only the revision is checked (default: current suspicious revision)
   stopbar status [--json]          gates, taint, budget, why a commit is blocked
   stopbar status --agent          compact JSON with blockers and the next action, without paths or commands
   stopbar status --github-summary   path-free Markdown for GitHub Actions
-  stopbar approve-tests [--rev N]  a human reviewed the changed tests/config up to suspicious revision N (default: the
-                                   current one; status shows it): valid after code edits, void after the next test change
   stopbar approve-shell            a human allows ONE risky or outbound call after a secret was read
   stopbar clear-secret --reason "<why>"
                                    a human lifts the secret gate (e.g. a false positive); the reason goes to the log
@@ -92,12 +93,10 @@ async function main(): Promise<{code: number; msg?: string}> {
   }
   if (wantsHelp(argv.slice(1))) return {code: 0, msg: HELP}
   if (cmd === 'hook') {
-    const {handle} = await import('./adapters/index.ts')
+    const {handleStdin} = await import('./adapters/index.ts')
     const i = argv.indexOf('--adapter')
     const which = i >= 0 ? argv[i + 1] ?? '' : 'auto'
-    let raw: string
-    try { raw = readFileSync(0, 'utf8') } catch (e) { return {code: 2, msg: `STOPBAR FAIL-CLOSED: cannot read stdin (${(e as Error).message})`} }
-    const r = handle(raw, which, t0)
+    const r = handleStdin(which, t0)
     if (r.stdout) process.stdout.write(r.stdout)
     if (r.stderr) process.stderr.write(r.stderr)
     return {code: r.code}

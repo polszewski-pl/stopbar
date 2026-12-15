@@ -85,6 +85,18 @@ The wrapper turns tool calls into kernel requests. These rules are plain code. T
 stateful prober (`stopbar probe`, real git repositories, compared with gdp-wired's interpreter) test them.
 There is no proof for them.
 
+- **External hook input (1.5.1).** The agent hook reads at most 8 MiB plus one byte from stdin. It checks the
+  UTF-8 envelope before parsing JSON. The separate 16 KiB limit applies to normalized shell commands, including
+  active Monitor commands. A shell execution needs a nonblank command. A passive Monitor may omit it.
+  An explicit adapter can format a denial even when the JSON cannot be read. Auto mode exits 2 in that case.
+  The client's handling of hook failures still matters. These limits do not bound total process memory or execution
+  time. They do not apply to native Git ref input or to the command output before a client encodes a hook event.
+- **Unconfirmed results.** For a matching, current gate run, a structured timeout signal takes precedence over
+  the exit code and the failure event. The gate stays unconfirmed. The failure count stays unchanged even if the
+  reported code was nonzero. A timed-out partial test also adds no failure. The full gate result pays its configured
+  call cost. The partial timeout branch adds no cost. Repeated timeouts alone do not trigger `maxRetries`.
+  Inspect the underlying command before retrying. L4.3 applies to failures the wrapper reports to the kernel.
+
 - **Gates by exact command, never in the background.** Only the exact configured `buildCmd` and `fullTestCmd`, alone and
   in the foreground, count as gate runs. With `;`, `&&`, `||`, `|`, a redirection or `$(...)`, the command is blocked
   before it runs, because operators hide its exit status. With `run_in_background: true`, the command is blocked before

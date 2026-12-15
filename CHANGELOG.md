@@ -1,11 +1,29 @@
 # Changelog
 
-## [1.5.0] (unreleased)
+## [1.5.1] (2026-12-15)
+
+- Limit hook input to 8 MiB before parsing. Limit normalized shell commands to 16 KiB before classification. Both limits use UTF-8 bytes.
+- Reject malformed shell commands and invalid UTF-8. Keep file contents separate from the shell limit.
+- Ask the operator to investigate a timeout before retrying. An uncertain result still leaves the gate unconfirmed and does not change the failure count.
+- Clarify revision-only and digest-bound approvals in CLI help. Include the command reference in the package.
+- Use the same Stopbar version for the CLI and pinned hooks before relying on a review digest. Version 1.4.x cannot check it. See [Upgrades and rollbacks](https://github.com/polszewski-pl/stopbar/blob/v1.5.1/docs/reference.md#recover-after-a-blocked-turn).
+- Check dated release notes before npm publication and use the same parser for GitHub releases.
+
+## [1.5.0] (2026-12-13)
 
 - Add `status --agent` with all commit blockers, one next action, its owner and the last observed refusal surface.
 - Add `review-tests` and digest-bound human approval. A changed review or unresolved base blocks the commit.
 - Report gate outcomes and sources separately for builds, full tests and partial tests. Add a path-free GitHub step summary.
 - Break down local hook time into lock wait, snapshot, decision and persistence. The decision kernel is unchanged.
+
+### Changed
+
+- Match a wrapper result to its own recorded start. Timeout signals leave the outcome unknown and do not spend a failure retry.
+- Reject duplicate, misspelled or incomplete approval arguments. Revision-only approval remains available without the digest check.
+
+### Security
+
+- Ignore private Stopbar run metadata supplied by external Claude Code events.
 
 ## [1.4.2] (2026-12-13)
 

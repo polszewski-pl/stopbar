@@ -209,6 +209,20 @@ limits).
 State, configuration and the event log are in `<repo>/.git/stopbar/`: `config.json`, `state.json`, `events.jsonl`, the
 private snapshot index and the pinned runtime. They are outside the working tree, so they never change the tree hash.
 
+### Hook input limits
+
+Starting in 1.5.1, the agent hook counts UTF-8 bytes. The entire JSON event may contain up to 8 MiB
+(8,388,608 bytes), including whitespace and tool output. The hook stops at the first excess byte, even if the
+sender keeps the pipe open. It refuses invalid UTF-8. Use the explicit adapter installed by `stopbar init` so
+the hook can return the client's denial format before it knows the event type. Auto mode exits 2 if it cannot
+read the envelope.
+
+The normalized command may contain up to 16 KiB (16,384 bytes). Codex argv input is converted to command text
+before this check. A missing or blank shell command is invalid. File contents and patches use the event limit.
+Passive Monitor calls can omit the command. If the hook refuses a large command, put the work in a reviewed
+script and run the short, configured command. If a tool result is too large, configure the client to summarize it.
+Keep the structured outcome and run identifier intact.
+
 ### Recover after a blocked turn
 
 Use the same runtime as your hooks. `stopbar status --agent` prints one JSON object. It reads a fresh
@@ -234,6 +248,10 @@ Read all `blockers` and perform just the indicated `action`. Then read status ag
 their source and channel. Only a matching wrapper run satisfies strict mode. A partial pass never replaces a
 full pass. Missing, stale, background, conflicting or timed-out evidence can be `UNKNOWN` without using a retry.
 
+A timeout can arrive alongside a numeric exit code. Stopbar leaves the matching gate unconfirmed and keeps
+the previous failure count. Check why the process ran out of time before starting another run. A loop of timeouts
+does not reach the failure threshold by itself.
+
 For a human review, run `stopbar review-tests --json` locally. Compare the listed test and config paths,
 file modes and blob IDs with the actual changes. A rename appears as deletion and addition. Binary files use the
 same IDs. This report contains paths. Keep it out of public summaries. Once `counted` is true, the reviewer can
@@ -242,6 +260,14 @@ Stopbar rechecks both under the lock and records the human decision and digest. 
 fresh gates but preserve the approval. Moving an explicit base tree requires a fresh review. After a normal
 commit, HEAD can contain the approved protected files. The legacy revision-only command still works without
 the additional digest check.
+
+**Upgrades and rollbacks.** Before relying on a digest, compare `stopbar --version` with the pinned version.
+From the repository root in Bash, run `node "$(git rev-parse --git-dir)/stopbar/runtime/bin/stopbar.mjs" --version`.
+Stopbar 1.4.x cannot check digest-bound approvals, even if the review record survives a downgrade. Keep the
+CLI and hooks on the same release (1.5.0 or later). If they differ, pause commits. Have a maintainer run
+`stopbar upgrade --hooks git` with the intended CLI, including any other installed hook targets in the
+comma-separated list. Check both versions again, rerun the build and full tests, and review the current
+changes with `stopbar review-tests --json` before approving them.
 
 To publish a short Markdown summary in the same GitHub Actions job, after the gates, use
 `stopbar status --github-summary >> "$GITHUB_STEP_SUMMARY"` in Bash. The summary contains fixed labels and

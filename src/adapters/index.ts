@@ -2,6 +2,7 @@
 // the most specific marker; a payload no adapter recognises fails closed (exit 2). Claude Code payloads (v1.0) are
 // detected as claude, so existing settings keep working without --adapter.
 import {type Out, runEvent} from '../hook.ts'
+import {commandIssue, INPUT_LIMIT, MAX_HOOK_BYTES, readHookInput} from '../hook-input.ts'
 import {antigravity} from './antigravity.ts'
 import {claude} from './claude.ts'
 import {codex} from './codex.ts'
@@ -26,12 +27,19 @@ export function adapterByName(n: string): Adapter | null {
 
 const failClosed = (why: string): Out => ({code: 2, msg: `STOPBAR FAIL-CLOSED: ${why}`})
 
+export function handleStdin(which: string, t0: number): Rendered {
+  const input = readHookInput(0)
+  if ('error' in input) return (adapterByName(which) ?? claude).render('pre-tool', failClosed(input.error), null)
+  return handle(input.raw, which, t0)
+}
+
 /** One hook call: raw stdin JSON in, the client's exit code and output out. Never throws. */
 export function handle(raw: string, which = 'auto', t0 = performance.now()): Rendered {
   const explicit = which === 'auto' ? null : adapterByName(which)
   if (which !== 'auto' && !explicit) return claude.render('pre-tool', failClosed(`unknown adapter ${JSON.stringify(which)}; known: auto, ${ADAPTERS.join(', ')}`), null)
+  if (Buffer.byteLength(raw) > MAX_HOOK_BYTES) return (explicit ?? claude).render('pre-tool', failClosed(INPUT_LIMIT), null)
   let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch (e) { return (explicit ?? claude).render('pre-tool', failClosed(`hook input is not JSON (${(e as Error).message})`), null) }
+  try { parsed = JSON.parse(raw) } catch { return (explicit ?? claude).render('pre-tool', failClosed('hook input is not JSON'), null) }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return (explicit ?? claude).render('pre-tool', failClosed('hook input must be a JSON object'), null)
   const input = parsed as Record<string, unknown>
   const a = explicit ?? detect(input)
@@ -39,6 +47,8 @@ export function handle(raw: string, which = 'auto', t0 = performance.now()): Ren
   let n
   try { n = a.normalize(input) } catch (e) { return a.render('pre-tool', failClosed(`cannot read the ${a.name} payload (${(e as Error).message})`), input) }
   if (!n.event) return a.render('other', {code: 0}, input)
+  const issue = commandIssue(n.event)
+  if (issue) return a.render(n.kind, failClosed(issue), input)
   return a.render(n.kind, runEvent(n.event, t0), input)
 }
 

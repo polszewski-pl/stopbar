@@ -6,6 +6,7 @@ import {resolve} from 'node:path'
 import * as K from './classify.ts'
 import {reviewIssue} from './review-tests.ts'
 import {gateSignals} from './adapters/types.ts'
+import {commandIssue, INPUT_LIMIT, MAX_HOOK_BYTES} from './hook-input.ts'
 import {type GateSource, runRef} from './outcomes.ts'
 import {cliOf, type Config, DEFAULT_SAFE_TOOLS} from './config.ts'
 import {matchAny} from './glob.ts'
@@ -625,7 +626,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     // the result of a run with its own id whose signals disagree or say nothing (since 1.3.0): exit code 0 with an
     // interrupt or an error flag, PostToolUseFailure with exit code 0, or an interrupt with no exit code and no error
     // flag. Neither a pass nor a failure: the gate is left unconfirmed and no failure is counted. A user interrupt
-    // (is_interrupt) is handled before; a non-zero exit code is a failure whatever flags come with it.
+    // (is_interrupt) is handled before. A structured timeout takes precedence over exit codes below.
     const unknownEnd = failure ? code === 0 : code === 0 ? flagged : code === undefined && r.interrupted === true && !errorFlag
     // some clients send the same post event for success and failure: then only an explicit exit code 0 is a pass
     const unknown = (meta.requireExitCode === true || meta.adapter === 'run') && code === undefined
@@ -741,7 +742,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
         closeRun(ctx, gate)
         markUnconfirmed(ctx, gate)
         ctx.facts.skipped = 'the command timed out'
-        msgs.push(`NOTE (stopbar): the ${gate} command timed out. No failure was counted. Re-run \`${runHint(cfg, gate)}\`.`)
+        msgs.push(`NOTE (stopbar): the ${gate} command timed out. Result UNKNOWN. No failure was counted. Inspect the cause before retrying \`${runHint(cfg, gate)}\`.`)
       }
       const source = signals.timedOut ? 'timeout' : 'conflicting'
       ignored(source)
@@ -852,9 +853,12 @@ export function failMsg(e: unknown): string {
 
 /** One hook call with Claude Code's JSON on stdin (the v1.0 interface). Never throws. */
 export function runHook(raw: string, t0 = performance.now()): Out {
+  if (Buffer.byteLength(raw) > MAX_HOOK_BYTES) return {code: 2, msg: 'STOPBAR FAIL-CLOSED: ' + INPUT_LIMIT}
   let input: unknown
-  try { input = JSON.parse(raw) } catch (e) { return {code: 2, msg: `STOPBAR FAIL-CLOSED: hook input is not JSON (${(e as Error).message})`} }
-  if (!input || typeof input !== 'object') return {code: 2, msg: 'STOPBAR FAIL-CLOSED: hook input must be a JSON object'}
+  try { input = JSON.parse(raw) } catch { return {code: 2, msg: 'STOPBAR FAIL-CLOSED: hook input is not JSON'} }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {code: 2, msg: 'STOPBAR FAIL-CLOSED: hook input must be a JSON object'}
+  const issue = commandIssue(input as HookEvent)
+  if (issue) return {code: 2, msg: 'STOPBAR FAIL-CLOSED: ' + issue}
   return runEvent(input as HookEvent, t0)
 }
 
