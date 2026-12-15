@@ -8,6 +8,62 @@ permissions:
   contents: read
 
 jobs:
+  command:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'release/stopbar-'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Verify the native Claude Code 2.1.326 binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # SHA-256 from the versioned manifest, never trusted from the download at run time.
+          $hashes = @{
+            'linux-x64' = 'b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37'
+            'win32-x64' = '44e85ac6d3e36b924a0d631d3f69c13a6907491115d71e97c8eb6160c82b2aed'
+            'darwin-arm64' = 'e214ad76dcc0e846b03be28ed1c2734aacd4e27acb527cb7f8a9e2bed644e837'
+            'darwin-x64' = 'bd8e26290f93353590b831600a7ced02d625018fbaa2a82d8817368d3e2d2f82'
+          }
+          $platform = node -p "process.platform + '-' + process.arch"
+          if (!$hashes.ContainsKey($platform)) { throw 'Unsupported client platform' }
+          $name = if ($IsWindows) { 'claude.exe' } else { 'claude' }
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'client-2.1.326')
+          $file = Join-Path $dir.FullName $name
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest "https://downloads.claude.ai/claude-code-releases/2.1.326/$platform/$name" -OutFile $file
+          $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+          if ($actual -ne $hashes[$platform]) { throw 'Client digest mismatch' }
+          if (!$IsWindows) {
+            chmod u+x $file
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare temporary client' }
+          }
+          Write-Output "Verified Claude Code 2.1.326 $platform $actual"
+          $dir.FullName >> $env:GITHUB_PATH
+      - name: Observe writes and refusals with a loopback model
+        shell: pwsh
+        run: |
+          $expected = Join-Path $env:RUNNER_TEMP 'client-2.1.326'
+          if ((Get-Command claude -CommandType Application).Path | Where-Object { (Split-Path -Parent $_) -ne $expected }) {
+            throw 'Unexpected client on PATH'
+          }
+          node bench/operations/claude-command.ts
+          exit $LASTEXITCODE
+
   lock:
     if: >-
       github.event_name == 'workflow_dispatch' ||

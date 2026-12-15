@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.2] (2026-12-16)
+
+- Run `stopbar inspect-agents --repo <path>` before starting an agent. Inspect declared project hooks, tasks, MCP launchers and instruction files without running them. Compare file digests with a previous JSON inventory using `--compare`.
+- Flag Claude Code PreToolUse HTTP hooks for review. In a Windows test with Claude Code 2.1.326, an empty HTTP 200 response allowed a write. Stopbar continues to install command hooks.
+- Compare repository changes with client results in isolated fixtures. Check legal writes, refusal of protected changes and recovery after an unavailable runtime.
+- Replay the same requests through the generated JavaScript, the rule interpreter and the executable Lean model in CI. The proof covers the decision kernel. Client enforcement remains an integration test.
+
 ## [1.5.1] (2026-12-15)
 
 - Limit hook input to 8 MiB before parsing. Limit normalized shell commands to 16 KiB before classification. Both limits use UTF-8 bytes.

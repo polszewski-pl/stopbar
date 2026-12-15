@@ -97,6 +97,51 @@ For an older managed hook, a human runs `stopbar upgrade --hooks git`. This poin
 pinned runtime. A current hook installed with `init --no-pin` also works when the command runs from the same
 Stopbar installation. Custom hook chains keep their existing Git workflow.
 
+## Inspect a project before starting an agent
+
+Run a trusted copy of Stopbar from outside the checkout. Use a static copy of
+the project. A startup hook can run before the first tool call. Inspecting the
+files after starting the client can be too late.
+
+```sh
+stopbar inspect-agents --repo ./project
+stopbar inspect-agents --repo ./project --json > before.json
+stopbar inspect-agents --repo ./project --compare --json < before.json
+```
+
+The last two examples use POSIX shell redirection. Keep the baseline outside
+the checkout. Compare reports only for the same project. Stopbar compares
+file names and SHA-256 digests of the original bytes. A formatting change
+counts. The report does not include commands, URLs or instruction text.
+Treat hashes as private project data.
+
+The inventory covers the project files below. It runs no project commands,
+needs no Git repository and does not install hooks.
+
+| Source | What to review |
+| --- | --- |
+| `.claude/settings.json`, `.claude/settings.local.json` | Startup actions, disabled hooks, asynchronous actions and declared failure handling |
+| `.cursor/hooks.json`, `.codex/hooks.json`, `.gemini/settings.json`, `.agents/hooks.json` | Hook events, action types and declared options |
+| `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.vscode/tasks.json` | Server launchers and tasks that run when a folder opens |
+| `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc` | Presence and digest only. Cursor rule names are hashed |
+
+Exit 0 means the inventory completed, even when it lists changes or warnings.
+Exit 2 means the input or inventory was incomplete. Inspect the issues before
+retrying. Stopbar withholds the comparison on incomplete scans. Limits are
+1 MiB per file, 256 actions per file and 128 direct entries in the Cursor rules
+directory. Links, invalid UTF-8, nested rule directories, JSON with comments
+and `.codex/config.toml` require separate review.
+
+`effectivePolicy` stays `UNKNOWN`. The inventory does not merge user,
+managed or command-line settings, interpret matchers or verify that an
+action points to a trusted binary. Review changes in the original files.
+The inventory cannot protect a checkout that changes during or after the scan.
+
+`HTTP_EMPTY_RESPONSE_RISK` flags a Claude Code PreToolUse HTTP hook. In a
+local Windows test with Claude Code 2.1.326, an empty HTTP 200 response
+allowed a file write even with `onFailure: block`. Keep the command hooks
+installed by Stopbar. The HTTP experiment uses a separate test adapter.
+
 ## Set up in 3 steps
 
 Requirements: Node.js 22.18 or later, git, a git repository.

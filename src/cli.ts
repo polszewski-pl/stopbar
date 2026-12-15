@@ -39,6 +39,8 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    a human lifts the secret gate (e.g. a false positive); the reason goes to the log
   stopbar resume --extra N         a human lifts a halt and adds N to the budget
   stopbar reset                    a human starts a fresh kernel state (config and event log stay)
+  stopbar inspect-agents [--repo path] [--json] [--compare]
+                                   inventory project files before init. Compare with a previous JSON report on stdin.
   stopbar doctor [--json] [--strict] [--canary]
                                    environment, config, state, hooks and a dry run; --strict: a [WARN] fails (exit 1);
                                    --canary (also run by --strict): the installed hook as a process on a scratch repo
@@ -107,6 +109,7 @@ async function main(): Promise<{code: number; msg?: string}> {
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return {code: 0, msg: HELP}
   if (cmd === '--version' || cmd === 'version') return {code: 0, msg: VERSION}
   const o = opts(argv.slice(1))
+  if (cmd === 'inspect-agents') return (await import('./inspect-agents.ts')).inspectAgents(argv.slice(1))
   if (cmd === 'approve-tests') {
     // Unknown, repeated or valueless options must never silently select the legacy approval path.
     const remaining = new Set(['--repo', '--rev', '--digest'])
