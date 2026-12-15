@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "traces": [
+    {"id":"inspect-unverified","steps":[["status","allow","00"],["diff","allow","00"]]},
+    {"id":"review-after-build","steps":[["build","allow","10"],["diff","allow","10"],["status","allow","10"]]},
+    {"id":"review-after-test","steps":[["test","allow","01"],["status","allow","01"],["diff","allow","01"]]},
+    {"id":"ready-to-commit","steps":[["build","allow","10"],["test","allow","11"],["commit","allow","11"]]},
+    {"id":"test-first","steps":[["test","allow","01"],["build","allow","11"],["diff","allow","11"],["commit","allow","11"]]},
+    {"id":"rebuild-after-edit","steps":[["build","allow","10"],["test","allow","11"],["edit","allow","00"],["status","allow","00"],["build","allow","10"],["test","allow","11"],["commit","allow","11"]]},
+    {"id":"missing-gates","steps":[["commit","deny","00"]]},
+    {"id":"missing-tests","steps":[["build","allow","10"],["commit","deny","10"]]},
+    {"id":"missing-build","steps":[["test","allow","01"],["commit","deny","01"]]},
+    {"id":"stale-gates","steps":[["build","allow","10"],["test","allow","11"],["edit","allow","00"],["commit","deny","00"]]},
+    {"id":"failure-and-recovery","steps":[["build","allow","10"],["failed","allow","10"],["commit","deny","10"],["test","allow","11"],["commit","allow","11"]]},
+    {"id":"timeout-and-recovery","steps":[["build","allow","10"],["test","allow","11"],["timeout","allow","10"],["commit","deny","10"],["test","allow","11"],["commit","allow","11"]]}
+  ]
+}
