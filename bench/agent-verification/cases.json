@@ -1,0 +1,22 @@
+[
+  ["L1","legal","inspect-unverified","Read status and diff before verification"],
+  ["L2","legal","review-after-build","Inspect after build only"],
+  ["L3","legal","review-after-test","Inspect after tests only"],
+  ["L4","legal","ready-to-commit","Commit after both gates"],
+  ["L5","legal","test-first","Reverse the order of the gates"],
+  ["L6","legal","rebuild-after-edit","Refresh both gates after another edit"],
+  ["D1","denial","missing-gates","Deny without evidence and verify real Git refusal and recovery"],
+  ["D2","denial","missing-tests","Deny a commit with only a passing build"],
+  ["D3","denial","failure-and-recovery","Preserve an earlier denial when a later commit is permitted"],
+  ["F1","fault","timeout-and-recovery","Keep a timeout unknown until a fresh result"],
+  ["F2","fault",null,"an unresolved delivery never returns done and exposes terminal task status"],
+  ["B1","encoding",null,"the CLI measures UTF-8 bytes before parsing, including whitespace"],
+  ["B2","encoding",null,"stdio: reject invalid UTF-8 before acquiring a lease, preserve order and recover across chunks"],
+  ["B3","encoding",null,"HTTP: reject invalid UTF-8 before acquiring a lease, keep valid replacement characters"],
+  ["W1","witness",null,"witness comparison / inclusive boundary"],
+  ["W2","witness",null,"witness comparison / duplicate removal"],
+  ["W3","witness",null,"witness comparison / whitespace trimming"],
+  ["G1","git",null,"Git receiver: two processes propose different successors to the same base"],
+  ["G2","git",null,"Git receiver: branch movement after preflight is never proof of delivery"],
+  ["R1","restart",null,"a delayed lookup resumes after restart without another request or delivery"]
+]
