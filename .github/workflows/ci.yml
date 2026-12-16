@@ -105,6 +105,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node scripts/verify-lean.ts --local
+      - name: Compare JavaScript and interpreter transitions with executable Lean
+        run: node bench/operations/compare-lean.ts --local
 
   package:
     runs-on: ubuntu-latest
@@ -132,6 +134,10 @@ jobs:
           npm init -y > /dev/null
           npm install --no-audit --no-fund "$archive"
           test "$(npx --no-install stopbar --version)" = "$version"
+          npx --no-install stopbar inspect-agents --json > before.json
+          printf 'fixture\n' > AGENTS.md
+          npx --no-install stopbar inspect-agents --json --compare < before.json > after.json
+          node -e "const r=require('./after.json'); require('node:assert/strict').deepEqual(r.changes,{added:['AGENTS.md'],changed:[],removed:[]})"
           node --input-type=module -e "await import('stopbar/probe')"
           npx --no-install stopbar probe --target wrapper --regressions-only --jobs 1 --out results --no-record
           node -e "const r=require('./results/summary.json'); if (!r.ok || r.regressions < 2 || r.passed !== r.regressions) throw Error('missing bundled regressions')"
