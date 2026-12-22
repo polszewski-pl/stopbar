@@ -1086,7 +1086,7 @@ Other limits:
   not check. Since 1.6.1 the native `pre-commit` hook compares the index of the commit with the working tree, prints a
   `WARNING` with the kind of difference and up to three paths of each kind, and logs the counts as `indexDiffers`. The
   commit still goes on (`tests/unit/commit-index.test.ts`). The comparison is that of `git status`. It does not see a file
-  marked `assume-unchanged` or `skip-worktree`, changes inside a submodule, or a file that `.gitignore` names and the
+  marked `assume-unchanged` or `skip-worktree`, changes inside a submodule, or a file that the ignore rules name and the
   index no longer holds. An agent hook alone gives no such warning: it runs before
   the command, which may still change the index. A change of an existing test or
   of test config made only in the index (`git apply --cached`, `git rm --cached`, `git update-index`) does not taint

@@ -177,5 +177,7 @@ try { res = await main() } catch (e) {
   const {failMsg} = await import('./hook.ts')
   res = {code: 2, msg: failMsg(e)}
 }
+// Git runs this hook: the exit code alone decides, also when nobody reads the text any more (EPIPE would end with exit 1)
+if (process.argv[2] === 'git-hook') for (const s of [process.stdout, process.stderr]) s.on('error', () => {})
 if (res.msg) (res.code === 0 ? process.stdout : process.stderr).write(res.msg + '\n')
 process.exitCode = res.code

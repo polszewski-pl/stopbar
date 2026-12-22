@@ -12,6 +12,8 @@ export type Row = {
   started: boolean; ended: boolean
   /** `stopbar status --agent` after the answer, and again after a late end of the program. */
   tests: string; allowed: boolean; lateTests: string; lateAllowed: boolean
+  /** The program ended after the answer. False: it was ended with its client, so no late end was tried. */
+  lateEnd: boolean
   /** Files, index, refs and HEAD as read by git and the file system. */
   git: 'unchanged' | 'committed' | 'other'
 }

@@ -3,7 +3,7 @@ import {test} from 'node:test'
 import {problems, type Row, type Step} from '../../bench/operations/claude-shell-report.ts'
 
 const row = (step: Step, patch: Partial<Row>): Row => ({step, pre: [0], post: [0], client: 'success', started: true, ended: true,
-  tests: 'missing', allowed: false, lateTests: 'missing', lateAllowed: false, git: 'unchanged', ...patch})
+  tests: 'missing', allowed: false, lateTests: 'missing', lateAllowed: false, lateEnd: false, git: 'unchanged', ...patch})
 const passed = {tests: 'current', allowed: true, lateTests: 'current', lateAllowed: true}
 const good = (): Row[] => [
   row('success', passed),
@@ -47,6 +47,17 @@ test('a failed test needs its own report, and a missing answer leaves the run op
   assert.equal(found('nonzero', {post: []}).length, 1)
   assert.equal(found('nonzero', {tests: 'pending'}).length, 1)
   assert.equal(found('lost-response', {tests: 'missing'}).length, 1)
+})
+
+test('every layer of a step is needed', () => {
+  const broken: [Step, Partial<Row>][] = [
+    ['refused-commit', {post: [0]}], ['refused-commit', {client: 'success'}], ['refused-commit', {allowed: true}],
+    ['legal-commit', {pre: [2]}], ['legal-commit', {client: 'error'}],
+    ...(['success', 'retry'] as const).flatMap(s => [[s, {post: []}], [s, {client: 'error'}], [s, {ended: false}]] as [Step, Partial<Row>][]),
+    ['nonzero', {ended: false}], ['nonzero', {client: 'success'}],
+    ['lost-response', {ended: false}], ['cancelled', {ended: true}],
+  ]
+  for (const [step, patch] of broken) assert.equal(found(step, patch).length, 1, `${step} ${JSON.stringify(patch)}`)
 })
 
 test('commits, repository changes and the end of the client are checked apart', () => {

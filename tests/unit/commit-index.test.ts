@@ -1,7 +1,8 @@
 // The gates judge the working tree, `git commit` writes the index. A real `git commit` with the installed native hook:
 // a difference is reported and logged, and the commit still goes on (a partial commit is normal work).
 import assert from 'node:assert/strict'
-import {execFileSync, spawnSync} from 'node:child_process'
+import {execFileSync, spawn, spawnSync} from 'node:child_process'
+import {once} from 'node:events'
 import {readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
 import {test, type TestContext} from 'node:test'
@@ -132,4 +133,21 @@ test('the advice does not touch an earlier commit, and hidden characters in a na
   assert.equal(r.code, 0, r.text)
   assert.ok(r.text.includes('not in the commit: "a\\u{202e}b.js"'), JSON.stringify(r.text))
   assert.match(r.text, /run `git commit --amend` after this commit succeeds and before you push/)
+})
+
+test('a warning that nobody reads any more does not stop the commit, and a refusal stays a refusal', async t => {
+  const f = fixture(t)
+  const unread = async () => {
+    const child = spawn('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'work'], {cwd: f.dir, env: f.options.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true})
+    child.stdout.destroy(); child.stderr.destroy()
+    return (await once(child, 'close'))[0]
+  }
+  f.write('left out.js', '1\n'); f.write('app.js', 'module.exports = 2 // p\n'); f.git('add', 'app.js')
+  const base = f.git('rev-parse', 'HEAD')
+  assert.notEqual(await unread(), 0)
+  assert.equal(f.git('rev-parse', 'HEAD'), base, 'refused without the gates')
+  f.gates()
+  await unread()
+  assert.deepEqual(f.logged().indexDiffers, {changed: 0, notCommitted: 1, notInTree: 0})
+  assert.equal(f.git('rev-parse', 'HEAD~1'), base, 'the allowed commit exists')
 })

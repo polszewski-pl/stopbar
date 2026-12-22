@@ -2,7 +2,7 @@
 // Synthetic versions only: no affected runtime is started here.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {writeFileSync} from 'node:fs'
+import {readFileSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import test from 'node:test'
 import {nodeNotice} from '../../dist/node-notice.js'
@@ -60,4 +60,19 @@ test('doctor names the Node version of the agent hook and of the Git hook apart 
   const older = await read()
   assert.deepEqual(older.map(c => c.status), ['OK', 'SKIP'])
   assert.match(older[1].detail, /Git hook.*not known/)
+})
+
+test('doctor warns about a pinned runtime of another version, also when the kernel is the same', async t => {
+  const dir = tempDir('unit-pinned-version')
+  t.after(() => removeDir(dir))
+  execFileSync('git', ['init', '-q'], {cwd: dir})
+  writeFileSync(join(dir, 'a.js'), '1\n')
+  assert.equal(init(opts({build: 'node --check a.js', test: 'node --version', repo: dir, hooks: 'git'}) as never).code, 0)
+  const read = async () => (JSON.parse((await doctor({repo: dir, json: true})).msg).checks as Check[]).filter(c => c.name === 'pinned runtime')
+  assert.deepEqual((await read()).map(c => c.status), ['OK'])
+  const file = join(findRepo(dir).stateDir, 'runtime', 'package.json')
+  writeFileSync(file, JSON.stringify({...JSON.parse(readFileSync(file, 'utf8')), version: '1.6.0'}))
+  const old = await read()
+  assert.deepEqual(old.map(c => c.status), ['WARN'])
+  assert.match(old[0].detail, /1\.6\.0.*stopbar upgrade/)
 })

@@ -120,6 +120,9 @@ try {
     console.log(JSON.stringify({runs: rows.length, node: process.versions.node, git: execFileSync('git', ['--version'], {encoding: 'utf8'}).trim(), platform: process.platform, ...verdict}))
     process.exitCode = verdict.result === 'PASS' ? 0 : verdict.result === 'FAIL' ? 1 : 2
   }
+} catch (e) {
+  console.error(e) // a trial that could not be set up or finished says nothing about the gate
+  process.exitCode = 2
 } finally {
   removeDir(top)
 }

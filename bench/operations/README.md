@@ -45,13 +45,14 @@ calls, the answer of the client, the gate and Git are read apart.
 | --- | --- |
 | Test passes | The program ended, the client reports success and the gate counts it. |
 | Test exits 3 | The client reports an error and nothing is counted. A commit is then refused and changes nothing. |
-| Test outlives its timeout | Nothing is counted, also when the program ends later. |
+| Test outlives its timeout | Nothing is counted, now or after a late end. |
 | The runtime disappears before the response hook | The program ended, but no hook reported it. Nothing is counted. |
-| The client is ended during the test | No answer exists. Nothing is counted, also when the program ends later. |
+| The client is ended during the test | No answer exists. Nothing is counted, now or after a late end. |
 | Retry in a new session, then a commit | The pass is counted, one commit appears and the client exits 0. |
 
-What the client says about a timeout or a lost response is recorded, not
-judged. In a local Windows run, Claude Code 2.1.355 reported both to the model
+`lateEnd` in the report shows whether the program did end after the answer. A
+client may end it instead. What the client says about a timeout or a lost
+response is recorded, not judged. In a local Windows run, Claude Code 2.1.355 reported both to the model
 as a success. Stopbar counted neither. The result holds only for the printed
 client version, the Bash tool and that platform.
 
@@ -64,8 +65,9 @@ Stopbar, three times each. The control must commit all 12 times. The protected
 arm must refuse 9 commits and let 3 through.
 
 Git and the file system show the effect. Stopbar's log is read only for the
-entry of its hook. Exit 2 means that the control was broken or a run is
-missing or repeated, so the report says nothing about the gate.
+entry of its hook. Exit 2 means that the control was broken, or that a run did
+not finish, is missing or is repeated. The report then says nothing about the
+gate.
 
 ## HTTP characterization
 

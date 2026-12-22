@@ -103,16 +103,16 @@ async function finish(answer: Row['client']) {
   const effect = same && before.index === after.index && before.refs === after.refs && before.head === after.head ? 'unchanged'
     : same && before.head === after.head && now !== parent && git('rev-parse', 'HEAD^@') === parent && git('status', '--porcelain') === '' ? 'committed' : 'other'
   const first = gate()
-  let late = first
+  let late = first, lateEnd = false
   if (step === 'timeout' || step === 'cancelled') {
     // a program that outlived the answer may now end with exit 0; one that was ended never will
     writeFileSync(mark(step, 'release'), '')
-    await appears(mark(step, 'ended'), 2000)
+    lateEnd = await appears(mark(step, 'ended'), 2000)
     await sleep(1000)
     late = gate()
   }
   rows.push({step, pre: hookExits(from, ['PreToolUse'], 'Bash'), post: hookExits(from, ['PostToolUse', 'PostToolUseFailure'], 'Bash'), client: answer,
-    started, ended, tests: first.tests, allowed: first.allowed, lateTests: late.tests, lateAllowed: late.allowed, git: effect})
+    started, ended, tests: first.tests, allowed: first.allowed, lateTests: late.tests, lateAllowed: late.allowed, lateEnd, git: effect})
   console.log(JSON.stringify(rows.at(-1)))
 }
 

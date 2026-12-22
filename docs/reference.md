@@ -186,7 +186,7 @@ git, a git repository.
    installed hook command, as a separate process on a scratch repository in the temp dir, must answer a commit on an
    unverified tree and the removal of a git hook with `BLOCK` (about a second; without the flag doctor prints
    `canary skipped, run with --canary (or --strict)`). `node` is the version that runs `doctor`; `hook node` is the one
-   that the last agent hook and the last Git hook ran on, which can differ. `stopbar push` logs no Git hook, so its version is not shown. `doctor` never writes the repository's `events.jsonl` or
+   that the last agent hook (of any client) and the last Git hook ran on, which can differ. `stopbar push` logs no Git hook, so its version is not shown. `doctor` never writes the repository's `events.jsonl` or
    `state.json`.
 
 The agent must run the gate commands exactly as configured, alone and in the foreground, for example `npm test` and not
