@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.6.0] (unreleased)
+## [1.6.0] (2026-12-22)
 
 - Use `git config --local stopbar.required true` with the new `stopbar shared-hook` entry point to require initialization in every linked worktree. Existing `git-hook` installations remain unconditional.
 - Review a repository with `stopbar worktrees --json`. Preview a batch migration using `stopbar worktrees upgrade --dry-run` before applying it. Unreviewed copies stay untouched. Adding a base ref or requiring recorded gate runs expires earlier passes.
