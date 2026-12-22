@@ -1,10 +1,11 @@
 // Human commands: init, upgrade, status, approve-tests, approve-shell, clear-secret, resume, reset. The agent cannot run them
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
-import {reviewIssue, testReview} from './review-tests.ts'
+import {approvedChanges, reviewIssue, testReview} from './review-tests.ts'
 import {githubSummary, recovery} from './recovery.ts'
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {hasChain, protectedCommand, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
+import {gatesWithoutResult, missingResult} from './outcomes.ts'
 import {activePin, CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, PINNED_CLI, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
@@ -226,18 +227,19 @@ export function secretReason(repo: Repo): {text: string; pattern?: string; path?
   return {text: `matched ${pattern} (${path}) in ${tool} at rev ${hit.treeRev}`, pattern, path, tool, revision: hit.treeRev}
 }
 
-const commitFields = (repo: Repo, s: Saved, cfg: Config, now: Snap) => { const c = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now)); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
+const commitFields = (repo: Repo, s: Saved, cfg: Config, now: Snap, unrecorded: Gate[]) => { const c = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded)); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
 
 /** `now`: the working tree as it is now. A change no hook has counted yet (now.id !== s.snapshot) keeps a commit blocked
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
-function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null, torn: number): string {
+function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boolean | null, torn: number, unrecorded: Gate[]): string {
   const v = decode(s.kernel)
   const open = openRuns(s)
   const yn = (b: boolean) => (b ? 'yes' : 'no')
   const ok = (rev: number, g: Gate) => (open.includes(g) ? `not confirmed: the run started at revision ${v.treeRev} has no saved result`
+    : unrecorded.includes(g) ? 'no recorded result in the event log; run it again'
     : rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
   const uncounted = now.id !== s.snapshot
-  const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now))
+  const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded))
   const commit = verdict.allowed ? 'allowed' : `blocked: ${verdict.why}`
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
@@ -285,7 +287,7 @@ export function human(cmd: string, o: Opts): Out {
         const report = recovery(repo, cfg, s, snapshot(repo, {fresh: true}))
         return {code: 0, msg: o.has('github-summary') ? githubSummary(report) : JSON.stringify(report)}
       }
-      const events = readEvents(repo)
+      const events = readEvents(repo), unrecorded = gatesWithoutResult(events.events, s)
       const hints = activePin(repo, events.events) ? {...cfg, cliCmd: PINNED_CLI} : cfg
       // the working tree now (read-only for state.json, as in attest: only the private snapshot index is refreshed)
       const now = snapshot(repo)
@@ -297,7 +299,7 @@ export function human(cmd: string, o: Opts): Out {
         secretRead: decode(s.kernel).secretTainted ? secretReason(repo) : null, workingTreeSnapshot: now.id, workingTreeCounted: now.id === s.snapshot, taintedDiffersFromBaseRef: differs,
         // `kernel` is the kernel state as saved; a gate listed here has a run at this revision without a saved result,
         // so its pass in `kernel` allows no commit. commitAllowedNow: the same verdict as the status text and attest.
-        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(repo, s, hints, now)}, null, 1) : statusText(repo, hints, s, now, differs, events.torn.length)}
+        unconfirmed: openRuns(s).map((g) => ({gate: g, revision: s.runs![g]!.rev})), ...commitFields(repo, s, hints, now, unrecorded)}, null, 1) : statusText(repo, hints, s, now, differs, events.torn.length, unrecorded)}
     }
     let res: Out
     if (cmd === 'approve-tests') {
@@ -317,9 +319,17 @@ export function human(cmd: string, o: Opts): Out {
         binding = {digest, protectedHash: report.protectedHash}
         reviewTree = report.tree
       }
+      // An approval by revision alone keeps the changes it covered, so a later move of the base cannot widen it.
+      let covered: string[] | undefined
+      if (!binding) {
+        try { covered = approvedChanges(repo, cfg, snapshot(repo, {fresh: true})) }
+        catch { return {code: 1, msg: 'refused: the protected files cannot be compared with the base. Check the base ref and try again.'} }
+      }
       const after = humanStep(repo, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests',
         binding ? {reviewDigest: binding.digest, reviewTree} : {})
-      if (binding && after.decision === 'ALLOW') s.review = binding
+      if (after.decision === 'ALLOW') {
+        if (binding) { s.review = binding; delete s.approvedChanges } else s.approvedChanges = covered
+      }
       res = after.decision === 'ALLOW' ? {code: 0, msg: `approved: test changes up to suspicious revision ${rev}; tainted=${after.testsTainted}`}
         : {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current suspicious revision ${after.suspRev}`}
     } else if (cmd === 'clear-secret') {

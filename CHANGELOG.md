@@ -5,6 +5,9 @@
 - Use `git config --local stopbar.required true` with the new `stopbar shared-hook` entry point to require initialization in every linked worktree. Existing `git-hook` installations remain unconditional.
 - Review a repository with `stopbar worktrees --json`. Preview a batch migration using `stopbar worktrees upgrade --dry-run` before applying it. Unreviewed copies stay untouched. Adding a base ref or requiring recorded gate runs expires earlier passes.
 - Reject unsupported options to the single-worktree `upgrade` command before writing anything. See [the worktree rollout guide](docs/worktrees.md) before upgrading older installations.
+- Bind `approve-tests` without a digest to the test changes it covered. A later change of a protected file in the base, or a base that cannot be read, needs a new review. Approvals saved by older releases need one more review while their test changes are still uncommitted or differ from the base ref.
+- Report a gate that `state.json` calls passed without a result in the event log. `status` asks for a new run, `attest` returns `BLOCK` and `doctor` warns. The commit hooks do not make this comparison.
+- Count `gh auth token`, `gh auth status --show-token` and `aws configure export-credentials` as a secret read. A later push or network call in the same session then needs `approve-shell`.
 
 ## [1.5.2] (2026-12-16)
 

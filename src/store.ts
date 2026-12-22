@@ -34,7 +34,9 @@ const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous'
 /** `journalHead` (since 1.3.0, optional: a state.json written before it has none): the hash of the last entry of
  *  events.jsonl this state knows. A field of the wrapper, no kernel field: writeState sets it, no caller does. */
 export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim
-  review?: {digest: string; protectedHash: string}}
+  review?: {digest: string; protectedHash: string}
+  /** Since 1.6.0: the suspicious changes an approval by revision alone covered, one hash each (review-tests.ts). */
+  approvedChanges?: string[]}
 /** The kernel fields of a state.json of 1.2.x (version 2): no suspRev, gSuspRev; gMaxSusp, gone since version 3. */
 export const V2_FIELDS: readonly string[] = ['treeRev', 'buildOkRev', 'testsOkRev', 'testsTainted', 'secretTainted', 'shellToken', 'buildFails', 'testFails', 'spent', 'capNow',
   'halted', 'decision', 'commitExecuted', 'gRev', 'gBuildOk', 'gTestsOk', 'gMaxSusp', 'gMaxAppr', 'gBuildFails', 'gTestFails']
@@ -289,6 +291,7 @@ function validate(s: unknown, version: 2 | 3): Saved | SavedV2 {
   if (o.journalHead !== undefined && !isHash(o.journalHead)) bad('journalHead must be a sha256 in lower-case hex')
   if (Object.hasOwn(o, 'pushClaim') && (version !== 3 || !validPushClaim(o.pushClaim))) bad('invalid pushClaim')
   if (Object.hasOwn(o, 'review') && (version !== 3 || !o.review || !isHash(o.review.digest) || !isHash(o.review.protectedHash))) bad('invalid review')
+  if (Object.hasOwn(o, 'approvedChanges') && (version !== 3 || !Array.isArray(o.approvedChanges) || !o.approvedChanges.every(isHash))) bad('invalid approvedChanges')
   const k = o.kernel
   if (!k || typeof k !== 'object' || !k.scalars || typeof k.scalars !== 'object' || !k.maps || typeof k.maps !== 'object') bad('kernel must hold scalars and maps')
   // version 2 has the fields of 1.2.x; its bool and oneOf fields are those of version 3 (same names, same kinds)

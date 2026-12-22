@@ -25,7 +25,7 @@ Use Bash or Git Bash. Start in a fresh temporary directory and stop if any setup
 work=$(mktemp -d) && git init "$work/stopbar-demo" && cd "$work/stopbar-demo"
 npm init -y
 echo node_modules/ > .gitignore
-npm install --save-dev stopbar@1.5.2
+npm install --save-dev stopbar@1.6.0
 echo 'module.exports = 42' > answer.cjs
 echo "require('node:assert/strict').equal(require('./answer.cjs'), 42)" > answer.test.cjs
 git add .gitignore package*.json answer*.cjs
@@ -58,7 +58,7 @@ The report goes back to `run_build`. The same check Git runs before a commit exi
 Start in a trusted checkout. Replace the two npm commands below with your actual build and **full** test commands. Check existing hooks first. This example installs Codex hooks and Git's pre-commit and pre-push hooks.
 
 ```sh
-npm install --save-dev stopbar@1.5.2
+npm install --save-dev stopbar@1.6.0
 npx stopbar init --hooks codex,git --require-run --build "npm run build" --test "npm test"
 npx stopbar doctor --canary
 ```
@@ -81,7 +81,7 @@ With `--require-run`, use `npx stopbar run build` and `npx stopbar run test`. Th
 
 - **A stale result cannot satisfy the commit rule.** Read the [decision kernel](src/kernel.ts), its [Lean model](proofs/StopbarKernel.lean) and the [scope of the proof](SECURITY.md#1-what-is-proven).
 - **Review what actually ran.** `npx stopbar attest --format json` reports the snapshot, gate outcomes and event log digest. [Recovery tests](tests/unit/gate-recovery.test.ts) and [test review cases](tests/unit/review-native.test.ts) exercise the wrapper.
-- **Reproduce a failure.** [PROBE](docs/probe.md) compares sequences of actions with a reference model. The [1.5.0 release checks](https://github.com/polszewski-pl/stopbar/actions/runs/49116427039) include Linux, macOS, Windows and Lean.
+- **Reproduce a failure.** [PROBE](docs/probe.md) compares sequences of actions with a reference model. The [1.5.2 checks on main](https://github.com/polszewski-pl/stopbar/actions/runs/49766690474) include Linux, macOS, Windows and Lean.
 
 **Keep server-side CI and branch protection.** The hooks check the working tree, which can differ from the staged diff or the commits being pushed. Passing tests cannot tell you whether useful work was deleted. A hostile process with write access can bypass local controls. See [sandboxing](docs/reference.md#sandbox-and-client-rules) and [known limits](SECURITY.md#known-limits).
 

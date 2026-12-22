@@ -342,7 +342,7 @@ function syncTree(ctx: Ctx, cost: number, source: string) {
   const {before, after} = step(ctx, {op: cls.op, suspicious: cls.suspicious, cost}, `${source}:tree ${cls.why.join(', ') || `${changes.length} file(s)`}`)
   // not executed (halted or over budget): the change stays pending and is counted later
   if (after.treeRev > before.treeRev) {
-    if (after.testsTainted) delete s.review
+    if (after.testsTainted) { delete s.review; delete s.approvedChanges }
     s.snapshot = snap.id
     const save = performance.now()
     markCounted(repo)

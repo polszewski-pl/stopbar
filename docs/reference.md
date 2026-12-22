@@ -220,7 +220,7 @@ EOF
 | `stopbar push [<remote> [<branch>]]` | agent or human | Pushes HEAD to one branch through the managed pre-push hook. Defaults to `origin` and the current branch. Direct CLI callers can select the worktree with `--repo <dir>`. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
-| `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit; any other N is refused. |
+| `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit or a protected change of the base; any other N is refused. |
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. With both the agent hook and the managed Git hook, the agent then uses `stopbar push`. Given before the read, the approval is held until the first risky call after a later read. |
 | `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget), sets the failure counters to 0 and adds N to the budget (default 0: after a halt at the budget, the next call that takes a kernel step halts again, also a step with cost 0). |
@@ -306,8 +306,18 @@ same IDs. This report contains paths. Keep it out of public summaries. Once `cou
 run `stopbar approve-tests --rev N --digest SHA256` using `reviewRevision` and `digest` from that exact report.
 Stopbar rechecks both under the lock and records the human decision and digest. Production-only edits require
 fresh gates but preserve the approval. Moving an explicit base tree requires a fresh review. After a normal
-commit, HEAD can contain the approved protected files. The legacy revision-only command still works without
-the additional digest check.
+commit, HEAD can contain the approved protected files.
+
+`stopbar approve-tests` without a digest still works. Since 1.6.0 it records the changes it covered: the path and the
+content before and after each edit of an existing test or test config. If the base later changes a protected file, or
+can no longer be read, the commit stops and asks for a new review. New tests, production edits and a base move that
+touches only other files keep the approval. An approval saved by an older release has no such record. Approve again
+while its test changes are uncommitted or differ from the base ref. The digest also proves which report you read.
+
+**A gate with no recorded result.** `status`, `attest` and `doctor` compare the passes in `state.json` with
+`events.jsonl`. If the log holds no matching result since the last `init` or `reset`, `status` asks you to run that gate
+again, `attest` reports `BLOCK` with exit 1, and `doctor` warns. An interrupted write or an edited `state.json` can cause
+this. The commit hooks do not read the log for this check. See [known limits](../SECURITY.md#known-limits).
 
 **Upgrades and rollbacks.** Before relying on a digest, compare `stopbar --version` with the pinned version.
 From the repository root in Bash, run `node "$(git rev-parse --git-dir)/stopbar/runtime/bin/stopbar.mjs" --version`.

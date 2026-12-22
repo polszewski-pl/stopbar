@@ -16,6 +16,8 @@ export type AgentInput = {
   allowed: boolean
   uncertain?: readonly ('build' | 'test')[]
   attempts?: readonly string[]
+  /** Gates that state.json calls passed without a result in the event log. */
+  unrecorded?: readonly ('build' | 'test')[]
   reviewIssue?: string
   comparison?: string
 }
@@ -23,16 +25,16 @@ export function agentStatus(input: AgentInput) {
   const {view: v, current, saved, allowed} = input
   const counted = current === saved
   const open = [...input.open].sort()
-  const uncertain = input.uncertain ?? []
+  const uncertain = input.uncertain ?? [], unrecorded = input.unrecorded ?? []
   const pending = open.filter(g => !uncertain.includes(g))
   const freshness = (gate: 'build' | 'test', rev: number) => !counted ? 'uncounted'
-    : uncertain.includes(gate) ? 'unconfirmed' : open.includes(gate) ? 'pending' : rev === v.treeRev ? 'current' : 'missing'
+    : uncertain.includes(gate) ? 'unconfirmed' : open.includes(gate) ? 'pending' : rev === v.treeRev && !unrecorded.includes(gate) ? 'current' : 'missing'
   const blockers: string[] = []
   if (v.halted) blockers.push('halted')
   if (open.length) blockers.push('open')
   if (!counted) blockers.push('uncounted')
-  if (!counted || v.buildOkRev !== v.treeRev || open.includes('build')) blockers.push('build')
-  if (!counted || v.testsOkRev !== v.treeRev || open.includes('test')) blockers.push('test')
+  if (!counted || v.buildOkRev !== v.treeRev || open.includes('build') || unrecorded.includes('build')) blockers.push('build')
+  if (!counted || v.testsOkRev !== v.treeRev || open.includes('test') || unrecorded.includes('test')) blockers.push('test')
   if (v.testsTainted || input.reviewIssue) blockers.push('review')
   if (input.reviewIssue === 'review unavailable') blockers.push('unknown')
   if (!allowed && !blockers.length) blockers.push('unknown')
