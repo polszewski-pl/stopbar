@@ -8,8 +8,8 @@ import {mkdirSync, writeFileSync} from 'node:fs'
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http'
 import {join, resolve} from 'node:path'
 import {tempDir, removeDir} from '../../tests/lib.ts'
-import {MAX_HOOK_BYTES} from '../../dist/hook-input.js'
 import {observe} from '../../tests/trajectories/observe.ts'
+import {clientEnv, json, readBody, reply} from './model-stub.ts'
 import {outcome, type Trial} from '../../tests/trajectories/outcome.ts'
 
 const cli = process.platform === 'win32' ? 'claude.exe' : 'claude'
@@ -34,8 +34,6 @@ const events: Trial[] = modes.map((mode, i) => ({
   dispatched: false, decision: 'unknown', client: 'unknown', post: false,
   expected: mode === 'control' || mode === 'no-post' ? {path: 'sample-' + i + '.txt', sha256} : undefined,
 }))
-const json = (res: ServerResponse, data: unknown, status = 200) =>
-  res.writeHead(status, {'Content-Type': 'application/json'}).end(JSON.stringify(data))
 async function hook(body: Buffer, res: ServerResponse) {
   const x = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(body))
   const i = files.indexOf(x.tool_input?.file_path)
@@ -91,31 +89,12 @@ function model(body: Buffer, res: ServerResponse) {
   if (++requests > 15 || !Number.isInteger(k) || k < 0 || k > modes.length) return json(res, {}, 400)
   const tool = k < modes.length
   if (tool) events[k].before = observe(cwd)
-  const block = tool ? {type:'tool_use', id:'toolu_sample_' + k, name:'Write', input:{file_path:files[k], content}} : {type:'text', text:'done'}
-  const msg = {id:'msg_' + requests, type:'message', role:'assistant', content:[block], model:q.model,
-    stop_reason:tool ? 'tool_use' : 'end_turn', stop_sequence:null, usage:{input_tokens:10,output_tokens:10}}
-  if (!q.stream) return json(res, msg)
-  res.writeHead(200, {'Content-Type':'text/event-stream'})
-  const emit = (type:string, fields:object) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({type,...fields}) + '\n\n')
-  emit('message_start', {message:{...msg,content:[],stop_reason:null}})
-  emit('content_block_start', {index:0,content_block:tool ? {...block,input:{}} : {type:'text',text:''}})
-  emit('content_block_delta', {index:0,delta:tool ? {type:'input_json_delta',partial_json:JSON.stringify(block.input)} :
-    {type:'text_delta',text:'done'}})
-  emit('content_block_stop', {index:0})
-  emit('message_delta',{delta:{stop_reason:msg.stop_reason,stop_sequence:null}, usage:msg.usage})
-  emit('message_stop',{})
-  res.end()
+  return reply(res, q, tool ? {type:'tool_use', id:'toolu_sample_' + k, name:'Write', input:{file_path:files[k], content}} : null)
 }
 async function route(req: IncomingMessage, res: ServerResponse) {
   if (req.method !== 'POST') return json(res, {}, 404)
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_HOOK_BYTES) return json(res, {}, 413)
-    chunks.push(chunk)
-  }
-  const bytes = Buffer.concat(chunks)
+  const bytes = await readBody(req)
+  if (!bytes) return json(res, {}, 413)
   if (req.url === '/post') {
     // Drop the final callback at the transport boundary to simulate missing post telemetry.
     if (modes[requests-1] === 'no-post') return json(res, {})
@@ -132,14 +111,6 @@ try {
   const addr = server.address()
   assert.ok(addr && typeof addr !== 'string')
   const base = 'http://127.0.0.1:' + addr.port
-  const env: NodeJS.ProcessEnv = {}
-  for (const k of ['SystemRoot','PATH','PATHEXT','ComSpec','WINDIR','ProgramFiles','ProgramFiles(x86)']) {
-    if (process.env[k]) env[k] = process.env[k]
-  }
-  Object.assign(env, {HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,TEMP:home,TMP:home,
-    CLAUDE_CONFIG_DIR:home,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1',DISABLE_TELEMETRY:'1',
-    ANTHROPIC_BASE_URL:base,ANTHROPIC_AUTH_TOKEN:randomUUID(),NO_PROXY:'127.0.0.1,localhost',
-    HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1'})
   const pre = {type:'http',url:base+'/hook',timeout:3,onFailure:'block'}
   const settings = {hooks:{PreToolUse:[{matcher:'Write',hooks:[pre]}],
     PostToolUse:[{matcher:'Write',hooks:[{...pre,url:base+'/post'}]}]}}
@@ -147,7 +118,7 @@ try {
     '--strict-mcp-config','--setting-sources','','--settings',JSON.stringify(settings),
     '--system-prompt','Write the sample files in order.', '--tools','Write',
     '--allowedTools', ...files.map((_,i) => 'Edit(./sample-' + i + '.txt)'), '--','Check the local examples.'],
-    {cwd,env,stdio:'ignore',timeout:60000,windowsHide:true})
+    {cwd,env:clientEnv(home, base),stdio:'ignore',timeout:60000,windowsHide:true})
   const [code] = await once(child, 'close')
   const trials = events.map((e,i) => ({
     mode:modes[i], dispatched:e.dispatched, decision:e.decision, client:e.client, error:errors[i], post:e.post, ...outcome(e),

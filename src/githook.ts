@@ -2,7 +2,8 @@
 // .git/hooks; it goes through the same path as an agent's `git commit` / `git push` (the generated kernel step): the
 // working tree is synced, then COMMIT must be allowed (passing build and full suite at this revision, no unapproved
 // test changes); a push is also a risky outbound call, paused after a secret read without a human approval.
-// Exit 0 lets git go on, exit 1 aborts the commit or push (git's convention).
+// Exit 0 lets git go on, exit 1 aborts the commit or push (git's convention). An allowed commit whose index differs from
+// the checked tree goes on with a warning (commit-index.ts).
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {nativePush, type Out, runGitEvent} from './hook.ts'
@@ -41,6 +42,6 @@ export function gitHook(which: string, o: Opts, args: string[] = []): {code: num
     out = runGitEvent({hook_event_name: 'PreToolUse', cwd: o.get('repo') ?? process.cwd(), tool_name: 'Bash',
       tool_input: {command: which === 'pre-commit' ? 'git commit' : 'git push'}, stopbar: {adapter: 'git', rawKeys: [], event: which}})
   }
-  if (out.code === 0) return {code: 0}
+  if (out.code === 0) return which === 'pre-commit' && out.msg ? {code: 0, msg: out.msg} : {code: 0}
   return {code: 1, msg: `stopbar ${which}: ${out.msg ?? 'blocked'}`}
 }

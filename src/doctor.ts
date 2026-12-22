@@ -10,6 +10,7 @@ import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
 import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
+import {nodeNotice} from './node-notice.ts'
 import {gatesWithoutResult, missingResult} from './outcomes.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {verifierCheck} from './verifier.ts'
@@ -351,12 +352,39 @@ function dryRun(base: string, add: (s: Check['status'], n: string, d: string) =>
   }
 }
 
+function runtimeVersion(dir: string): string | null {
+  try {
+    const v = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version
+    return typeof v === 'string' && /^[\w.+-]{1,40}$/.test(v) ? v : null
+  } catch { return null }
+}
+
+/** The Node version of the last agent hook and of the last Git hook, from the event log: a client or git can find another
+ *  Node than the one that runs doctor. `stopbar run` (adapter run) is the CLI, not a hook. */
+function checkHookNode(events: Ev[], add: (status: Check['status'], name: string, detail: string) => void) {
+  const timings = events.filter((e) => e.source === 'hook-timing' && e.adapter !== 'run')
+  if (!timings.length) return add('SKIP', 'hook node', 'no hook has run yet: its Node version is not known')
+  for (const [label, isGit] of [['agent hook', false], ['Git hook', true]] as const) {
+    const last = timings.filter((e) => (e.adapter === 'git') === isGit).at(-1)
+    if (!last) continue
+    const v = last.node
+    if (v === undefined) {
+      add('SKIP', 'hook node', `${label}: the last run was by a version before 1.6.1, so its Node version is not known`)
+      continue
+    }
+    const valid = typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(v)
+    const notice = valid ? nodeNotice(v) : 'the event log has no readable version'
+    add(notice ? 'WARN' : 'OK', 'hook node', `${label}${valid ? ` v${v}` : ''} (last run)${notice ? `. ${notice}` : ''}`)
+  }
+}
+
 /** `strict`: a [WARN] fails too (exit 1), for CI. The repository's event log is only read (attest hashes it). */
 export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean; canary?: boolean}): Promise<{code: number; msg: string}> {
   const checks: Check[] = []
   const add = (status: Check['status'], name: string, detail: string) => { checks.push({status, name, detail}) }
   const [maj, min] = process.versions.node.split('.').map(Number)
-  add(maj > 22 || (maj === 22 && min >= 18) ? 'OK' : 'FAIL', 'node', `v${process.versions.node} (needs >= 22.18)`)
+  const notice = nodeNotice(process.versions.node)
+  add(maj > 22 || (maj === 22 && min >= 18) ? (notice ? 'WARN' : 'OK') : 'FAIL', 'node', `v${process.versions.node} (needs >= 22.18)${notice ? `. ${notice}` : ''}`)
   try { add('OK', 'git', execFileSync('git', ['--version'], {encoding: 'utf8'}).trim()) } catch { add('FAIL', 'git', 'git not found on PATH') }
   add(MACHINE.name === 'stopbar_kernel_none' ? 'OK' : 'FAIL', 'kernel', `${MACHINE.name}, kernel.ts sha256 ${MACHINE.kernelSha256.slice(0, 16)}, machine sha256 ${MACHINE.machineSha256.slice(0, 16)}`)
   const verifier = verifierCheck()
@@ -395,6 +423,7 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
+    checkHookNode(ev.events, add)
     // WARN, as for the journal chain: a crash between the two writes leaves this too
     try {
       const unrecorded = missingResult(gatesWithoutResult(ev.events, readState(repo)))
@@ -415,7 +444,9 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     }
     if (pinned) {
       const same = existsSync(join(PKG_ROOT, 'dist', 'kernel.gen.js')) && sha(rt) === sha(join(PKG_ROOT, 'dist', 'kernel.gen.js'))
-      add(same ? 'OK' : 'WARN', 'pinned runtime', `${join(repo.stateDir, 'runtime')}${same ? ' (same kernel as this package)' : ' differs from this package: a human runs `stopbar upgrade` to re-pin (state and gates are kept)'}`)
+      const version = runtimeVersion(join(repo.stateDir, 'runtime'))
+      const differs = !same ? ' differs from this package' : version !== VERSION ? ` holds Stopbar ${version ?? 'of an unknown version'}, this package is ${VERSION}` : null
+      add(differs ? 'WARN' : 'OK', 'pinned runtime', `${join(repo.stateDir, 'runtime')}${differs ? `${differs}: a human runs \`stopbar upgrade\` to re-pin (state and gates are kept)` : ' (same version and kernel as this package)'}`)
     } else if (cfgOk) add('WARN', 'pinned runtime', 'none: hooks run an unpinned copy (init --no-pin)')
     const others = checkOtherClients(repo, ev.events, add)
     const claudeHas = ['settings.json', 'settings.local.json'].some((n) => { const h = hooksIn(join(repo!.root, '.claude', n)); return h !== null && Object.keys(stopbarCommands(h)).length > 0 })

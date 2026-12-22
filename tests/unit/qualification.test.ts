@@ -27,3 +27,12 @@ test('release stability runs the actual command hook on three systems after veri
   assert.ok(verify >= 0 && run > verify, 'verified client must precede the real client check')
   assert.doesNotMatch(command, /continue-on-error:|\|\| true|secrets\./)
 })
+
+test('the shell gate runs with the same verified client, and the commit trials run on the same three systems', () => {
+  const command = job(workflow('stability'), 'command')
+  const guard = command.indexOf("throw 'Unexpected client on PATH'")
+  const shell = command.indexOf('run: node bench/operations/claude-shell.ts\n')
+  const commits = command.indexOf('run: node bench/operations/git-gate.ts\n')
+  assert.ok(guard >= 0 && shell > guard, 'the client on PATH must be checked before the shell gate')
+  assert.ok(commits > 0, 'missing commit trials')
+})

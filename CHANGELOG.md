@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1] (2026-12-22)
+
+- Warn in the native `pre-commit` hook when the commit differs from the working tree that the gates checked: other content, files left out, or files deleted only in the working tree. The commit still goes on, because a partial commit is normal work. The comparison is that of `git status`, with its limits (SECURITY.md).
+- Run `stopbar upgrade` after you update the package. The hooks run a pinned copy and keep the old behavior until then. `doctor` now warns when that copy is of another version, also with the same kernel. This fails `doctor --strict`.
+- Warn in `doctor` about Node 26 before 26.15.1, which has a critical `JSON.parse` vulnerability (CVE-2026-143945). Upgrade Node on that line. Node 22 and 24 are not affected.
+- Show the Node version of the last agent hook and the last Git hook in `doctor`, apart from the version that runs `doctor`. A hook that ran on an affected version is a warning, which fails `doctor --strict`.
+- Add 24 commit trials with and without Stopbar, and a shell-gate exercise for Claude Code with lost, late and cancelled results, to the release checks. The decision kernel is unchanged.
+
 ## [1.6.0] (2026-12-22)
 
 - Use `git config --local stopbar.required true` with the new `stopbar shared-hook` entry point to require initialization in every linked worktree. Existing `git-hook` installations remain unconditional.

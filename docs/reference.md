@@ -144,7 +144,8 @@ installed by Stopbar. The HTTP experiment uses a separate test adapter.
 
 ## Set up in 3 steps
 
-Requirements: Node.js 22.18 or later, git, a git repository.
+Requirements: Node.js 22.18 or later (on the 26 line: 26.15.1 or later, see [Known limits](../SECURITY.md#known-limits)),
+git, a git repository.
 
 1. **Install** Stopbar in the repository (or globally):
 
@@ -184,7 +185,8 @@ Requirements: Node.js 22.18 or later, git, a git repository.
    pipeline on a scratch repository. `npx stopbar doctor --canary` (and every `--strict` run) adds a canary: the
    installed hook command, as a separate process on a scratch repository in the temp dir, must answer a commit on an
    unverified tree and the removal of a git hook with `BLOCK` (about a second; without the flag doctor prints
-   `canary skipped, run with --canary (or --strict)`). `doctor` never writes the repository's `events.jsonl` or
+   `canary skipped, run with --canary (or --strict)`). `node` is the version that runs `doctor`; `hook node` is the one
+   that the last agent hook (of any client) and the last Git hook ran on, which can differ. `stopbar push` logs no Git hook, so its version is not shown. `doctor` never writes the repository's `events.jsonl` or
    `state.json`.
 
 The agent must run the gate commands exactly as configured, alone and in the foreground, for example `npm test` and not
@@ -213,7 +215,7 @@ EOF
 | `stopbar init --build "<cmd>" --test "<cmd>" [--profile p] [--base-ref <ref>] [--cli "<cmd>"] [--stop-gate block\|warn] [--require-run] [--safe-tools "<glob>,<glob>"] [--max-retries 3] [--cap 500] [--cost 1] [--hooks <targets>] [--no-git-hooks] [--no-pin] [--force] [--force-hooks]` | human | Writes `config.json` and a fresh state, pins the runtime, writes or prints the hooks. Targets: `claude` (`local`), `claude-project` (`project`), `cursor`, `codex`, `gemini`, `antigravity` (`agy`), `git`, comma separated; `git` is added to any other target unless `--no-git-hooks`. `--require-run`: the build and full test gates count only through `stopbar run build\|test`. `--build` and `--test` must be different commands. `--base-ref` sets the git ref used to judge whether a test file already existed (default `HEAD`). `--cli` sets the Stopbar command in hints (default `npx --no-install stopbar`). `--stop-gate warn` lets a turn end with unverified changes (default `block`); commit and push stay gated. `--safe-tools` sets `safeTools` (comma separated globs); without it `--force` keeps the list of the previous `config.json`. |
 | `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. After every `upgrade`, run the build and the full test suite again: the kept passes were recorded under the rules of the old runtime. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
-| `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. |
+| `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. An allowed commit whose index differs from the checked working tree goes on with a `WARNING`. |
 | `stopbar shared-hook pre-commit` or `stopbar shared-hook pre-push -- "$@"` | shared Git hook | [Require initialization](worktrees.md#require-initialization) with `git config --local stopbar.required true`. Keep unconditional hooks in place. |
 | `stopbar worktrees [--json] [--repo <dir>]` | read only | Inspect registered worktrees, pinned versions, configuration, static Git hook calls, gates and pending reviews. |
 | `stopbar worktrees upgrade (--dry-run \| --apply) [--base-ref <ref>] [--require-run] [--json] [--repo <dir>]` | human applies | [Preview and upgrade eligible worktrees](worktrees.md#inventory-and-batch-upgrade). Check all skipped rows. Policy changes expire gate passes. |
