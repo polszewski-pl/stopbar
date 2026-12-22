@@ -82,6 +82,10 @@ export const hooksConfig = (command: string) => ({hooks: claudeHooks(command)})
 export function pinRuntime(r: Repo): string {
   const dst = join(r.stateDir, 'runtime')
   rmSync(dst, {recursive: true, force: true})
+  return copyRuntime(dst)
+}
+
+export function copyRuntime(dst: string): string {
   mkdirSync(dst, {recursive: true})
   // the .d.ts files in dist/ only type the tests (npm run typecheck); the runtime never loads them
   for (const n of ['bin', 'dist']) cpSync(join(PKG_ROOT, n), join(dst, n), {recursive: true, filter: (f) => !f.endsWith('.d.ts')})

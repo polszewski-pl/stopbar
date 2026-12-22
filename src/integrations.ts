@@ -178,14 +178,19 @@ function sameRuntimeFile(current: string, pinned: string): boolean {
   return left.length === right.length && left.every((name, i) => name === right[i] && sameRuntimeFile(join(current, name), join(pinned, name)))
 }
 
+/** Compare bytes without loading or running code from a worktree. */
+export function matchesRuntime(runtime: string): boolean {
+  return lstatSync(runtime).isDirectory() &&
+    ['bin', 'dist', 'package.json'].every((name) => sameRuntimeFile(join(PKG_ROOT, name), join(runtime, name)))
+}
+
 /** A scoped push requires the argument-forwarding shim and the exact code that implements its claim protocol. */
 export function hasManagedPushHook(repo: Repo): boolean {
   try {
     const runtime = installedPushRuntime(repo, false)
     if (!runtime) return false
     if (runtime === PKG_ROOT) return true
-    return lstatSync(runtime).isDirectory() &&
-      ['bin', 'dist', 'package.json'].every((name) => sameRuntimeFile(join(PKG_ROOT, name), join(runtime, name)))
+    return matchesRuntime(runtime)
   } catch { return false }
 }
 
@@ -200,7 +205,7 @@ export function activePin(repo: Repo, events: readonly {source?: string; runtime
   return existsSync(join(dir, 'bin', 'stopbar.mjs')) && existsSync(join(dir, 'dist', 'kernel.gen.js'))
 }
 
-type HookChain = {state: 'direct' | 'delegated' | 'unresolved' | 'broken' | 'absent'; detail: string}
+type HookChain = {state: 'direct' | 'delegated' | 'unresolved' | 'broken' | 'absent'; detail: string; entrypoint?: 'git-hook' | 'shared-hook'}
 
 /** Read the active Git hook, never run it. Follow only literal local shell delegation, with
  *  a bounded depth and no shell evaluation. A reference in a string or a comment is not a call. */
@@ -230,11 +235,14 @@ export function traceGitHook(repo: Repo, dir: string, name: GitHookName, cli: st
     if (lines.length !== 1) return result('unresolved', 'multiple commands')
     const line = lines[0].replace(/^exec\s+/, '')
     const command = line.replace(/\s+(?:--\s+)?"\$@"$/, '')
+    // The operator's shared hook is a different entry point. Do not equate it with
+    // the managed push shim or count a command followed by an early-return wrapper.
+    const shared = known.some(c => line === c + ' shared-hook ' + name + (name === 'pre-push' ? ' -- "$@"' : ''))
     const shim = [pin, PKG_ROOT].find((runtime) => [false,true].some((legacy) => gitHookBody(runtime,name,legacy).trim().split('\n').at(-1) === lines[0]))
-    if (shim || known.some((c) => command === `${c} git-hook ${name}`)) {
+    if (shared || shim || known.some((c) => command === `${c} git-hook ${name}`)) {
       const runtime = shim ?? (command.startsWith(PINNED_CLI) ? pin : undefined)
       if (runtime && !existsSync(join(runtime, 'bin', 'stopbar.mjs'))) return result('broken', 'launcher missing')
-      return result(chain.length === 1 ? 'direct' : 'delegated')
+      return {...result(chain.length === 1 ? 'direct' : 'delegated'), entrypoint: shared ? 'shared-hook' : 'git-hook'}
     }
     const forward = /^(?:sh|bash|\.)\s+(?:"([\w./ -]+)"|'([\w./ -]+)'|([\w./-]+))$/.exec(command)
     if (!forward) return result('unresolved', 'unsupported command')

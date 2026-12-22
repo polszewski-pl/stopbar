@@ -21,6 +21,12 @@ const HELP = `stopbar ${VERSION}: proven gates for coding agents (Claude Code ho
                                    a human re-pins the hook runtime from this package (and rewrites hooks with --hooks);
                                    state, gates, taint and budget stay as they are; a state.json of 1.2.x (kernel
                                    version 2) is converted to version 3, unless its tests are tainted (then: reset)
+  stopbar worktrees [--json] [--repo <dir>]
+                                   inspect every registered worktree without running gates or updating state
+  stopbar worktrees upgrade (--dry-run | --apply) [--base-ref <ref>] [--require-run] [--json] [--repo <dir>]
+                                   skip unreviewed, missing, busy or unsafe copies. Explicit policy changes expire gates
+  stopbar shared-hook pre-commit|pre-push  for shared Git hooks only. Set git config --local stopbar.required true
+                                   to require init in every worktree. Keep git-hook for unconditional protection
   stopbar hook [--adapter auto|claude|cursor|codex|gemini|antigravity]
                                    agent JSON on stdin (8 MiB), shell command (16 KiB), measured in UTF-8 bytes
                                    auto detects the client after reading a valid payload
@@ -90,6 +96,7 @@ const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retrie
 const wantsHelp = (a: string[]) => a.some((x, i) => (x === '--help' || x === '-h') && !VALUE_FLAGS.has(a[i - 1] ?? ''))
 
 async function main(): Promise<{code: number; msg?: string}> {
+  if (cmd === 'shared-hook') return (await import('./repository-policy.ts')).sharedHook(argv.slice(1))
   if (cmd === 'git-hook' && argv[1] === 'pre-push' && (argv[2] === '--' || process.env.STOPBAR_PUSH_INVOCATION !== undefined)) {
     return (await import('./githook.ts')).gitHook('pre-push', opts([]), argv[2] === '--' ? argv.slice(3) : [])
   }
@@ -110,6 +117,7 @@ async function main(): Promise<{code: number; msg?: string}> {
   if (cmd === '--version' || cmd === 'version') return {code: 0, msg: VERSION}
   const o = opts(argv.slice(1))
   if (cmd === 'inspect-agents') return (await import('./inspect-agents.ts')).inspectAgents(argv.slice(1))
+  if (cmd === 'worktrees') return (await import('./worktrees.ts')).worktrees(argv.slice(1))
   if (cmd === 'approve-tests') {
     // Unknown, repeated or valueless options must never silently select the legacy approval path.
     const remaining = new Set(['--repo', '--rev', '--digest'])
@@ -120,7 +128,16 @@ async function main(): Promise<{code: number; msg?: string}> {
     }
   }
   if (cmd === 'init') return (await import('./commands.ts')).init(o)
-  if (cmd === 'upgrade') return (await import('./commands.ts')).upgrade(o)
+  if (cmd === 'upgrade') {
+    // Never let an option intended for another version turn a preview into a write.
+    const remaining = new Set(['--repo', '--hooks', '--force-hooks'])
+    for (let i = 1; i < argv.length; i++) {
+      if (!remaining.delete(argv[i]) || (argv[i] !== '--force-hooks' && (!argv[++i] || argv[i].startsWith('--')))) {
+        return {code: 1, msg: 'usage: stopbar upgrade [--hooks <targets>] [--force-hooks] [--repo <dir>]. To preview all copies use stopbar worktrees upgrade --dry-run'}
+      }
+    }
+    return (await import('./commands.ts')).upgrade(o)
+  }
   if (['status', 'review-tests', 'approve-tests', 'approve-shell', 'clear-secret', 'resume', 'reset'].includes(cmd)) return (await import('./commands.ts')).human(cmd, o)
   if (cmd === 'doctor') return (await import('./doctor.ts')).doctor({repo: o.get('repo'), json: o.has('json'), strict: o.has('strict'), canary: o.has('canary')})
   if (cmd === 'prove' || cmd === 'verify') {

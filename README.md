@@ -25,7 +25,7 @@ Use Bash or Git Bash. Start in a fresh temporary directory and stop if any setup
 work=$(mktemp -d) && git init "$work/stopbar-demo" && cd "$work/stopbar-demo"
 npm init -y
 echo node_modules/ > .gitignore
-npm install --save-dev stopbar@1.5.0
+npm install --save-dev stopbar@1.5.2
 echo 'module.exports = 42' > answer.cjs
 echo "require('node:assert/strict').equal(require('./answer.cjs'), 42)" > answer.test.cjs
 git add .gitignore package*.json answer*.cjs
@@ -58,12 +58,14 @@ The report goes back to `run_build`. The same check Git runs before a commit exi
 Start in a trusted checkout. Replace the two npm commands below with your actual build and **full** test commands. Check existing hooks first. This example installs Codex hooks and Git's pre-commit and pre-push hooks.
 
 ```sh
-npm install --save-dev stopbar@1.5.0
+npm install --save-dev stopbar@1.5.2
 npx stopbar init --hooks codex,git --require-run --build "npm run build" --test "npm test"
 npx stopbar doctor --canary
 ```
 
 Restart Codex in the trusted project and inspect `/hooks`. Use `--hooks git` for Git alone. Stopbar pins a runtime under `.git/stopbar/`. The canary tests the installed hook in a scratch repository. [Other clients, existing hooks and worktrees](docs/reference.md#supported-agents).
+
+**Managing several worktrees?** [The 1.6.0 rollout guide](docs/worktrees.md) shows how to require initialization in a shared Git hook, preview configuration changes and skip worktrees awaiting test review. These commands require the new CLI.
 
 With `--require-run`, use `npx stopbar run build` and `npx stopbar run test`. This lets Stopbar record actual exit codes. A line of terminal output saying “passed” cannot satisfy a gate.
 

@@ -831,7 +831,7 @@ function findReaches(cmd: string, names: string[], withDelete: boolean): {name: 
 const HUMAN_ONLY = /\b(approve-tests|approve-shell|clear-secret)\b|\bSTOPBAR_[A-Z_]+/i
 // an admin subcommand right after the program word (`stopbar`, `stopbar.mjs`, `stopbar@1.2.0`, `.../stopbar/dist/cli.js`,
 // quoted or not): `stopbar init` is human-only, `stopbar probe init` (a prober scaffold, SKILL.md) is the agent's
-const STOPBAR_ADMIN = /stopbar[^\s"'|;&]*["']?\s+(?:init|resume|reset|upgrade|doctor\b[^\n;&|]*?\s--fix)\b/i
+const STOPBAR_ADMIN = /stopbar[^\s"'|;&]*["']?\s+(?:init|resume|reset|upgrade|worktrees\b[^\n;&|]*?\s--apply|doctor\b[^\n;&|]*?\s--fix)\b/i
 
 /** Command text inspected by self-protection. For a plain single-command `git commit` (chain-free, no substitution),
  *  strips the commit message (safe heredoc body or quoted `-m` / `--message` string) because git treats it as data. */

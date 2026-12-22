@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.0] (unreleased)
+
+- Use `git config --local stopbar.required true` with the new `stopbar shared-hook` entry point to require initialization in every linked worktree. Existing `git-hook` installations remain unconditional.
+- Review a repository with `stopbar worktrees --json`. Preview a batch migration using `stopbar worktrees upgrade --dry-run` before applying it. Unreviewed copies stay untouched. Adding a base ref or requiring recorded gate runs expires earlier passes.
+- Reject unsupported options to the single-worktree `upgrade` command before writing anything. See [the worktree rollout guide](docs/worktrees.md) before upgrading older installations.
+
 ## [1.5.2] (2026-12-16)
 
 - Run `stopbar inspect-agents --repo <path>` before starting an agent. Inspect declared project hooks, tasks, MCP launchers and instruction files without running them. Compare file digests with a previous JSON inventory using `--compare`.

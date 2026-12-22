@@ -214,6 +214,9 @@ EOF
 | `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. After every `upgrade`, run the build and the full test suite again: the kept passes were recorded under the rules of the old runtime. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
 | `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. |
+| `stopbar shared-hook pre-commit` or `stopbar shared-hook pre-push -- "$@"` | shared Git hook | [Require initialization](worktrees.md#require-initialization) with `git config --local stopbar.required true`. Keep unconditional hooks in place. |
+| `stopbar worktrees [--json] [--repo <dir>]` | read only | Inspect registered worktrees, pinned versions, configuration, static Git hook calls, gates and pending reviews. |
+| `stopbar worktrees upgrade (--dry-run \| --apply) [--base-ref <ref>] [--require-run] [--json] [--repo <dir>]` | human applies | [Preview and upgrade eligible worktrees](worktrees.md#inventory-and-batch-upgrade). Check all skipped rows. Policy changes expire gate passes. |
 | `stopbar push [<remote> [<branch>]]` | agent or human | Pushes HEAD to one branch through the managed pre-push hook. Defaults to `origin` and the current branch. Direct CLI callers can select the worktree with `--repo <dir>`. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
@@ -437,6 +440,9 @@ repair it.
 
 `stopbar doctor` shows the gate mode on the `config.json` line: `gates: hook command text (use --require-run for
 exit-code-only gates)` by default, `gates: stopbar run only (--require-run)` with `requireRun`.
+
+If the manager handles repositories that do not use Stopbar, see [the shared hook rollout guide](worktrees.md).
+The repository flag needs a hook that actually calls the new entry point before any early return.
 
 **Custom `core.hooksPath`** (Husky, Lefthook, a shared hooks directory): since 1.2.1 Stopbar does not write into it.
 `init --hooks <client>` then writes no git hook and prints a `WARN`; `init --hooks git` fails closed (exit 2);
