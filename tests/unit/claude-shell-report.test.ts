@@ -43,6 +43,12 @@ test('a step that did not create its own condition proves nothing', () => {
   assert.ok(problems([], end).length > 0)
 })
 
+test('a failed test needs its own report, and a missing answer leaves the run open', () => {
+  assert.equal(found('nonzero', {post: []}).length, 1)
+  assert.equal(found('nonzero', {tests: 'pending'}).length, 1)
+  assert.equal(found('lost-response', {tests: 'missing'}).length, 1)
+})
+
 test('commits, repository changes and the end of the client are checked apart', () => {
   assert.equal(found('refused-commit', {git: 'committed'}).length, 1)
   assert.equal(found('refused-commit', {pre: [0]}).length, 1)

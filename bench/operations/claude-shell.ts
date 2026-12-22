@@ -156,10 +156,11 @@ try {
   const version = execFileSync(client, ['--version'], options).trim()
   await session(base) // ends in the cancelled step
   if (active) await finish('missing')
+  const second = journal().length
   const final: Session = {exit: await session(base), lastStop: null}
   await Promise.all(background)
   if (failure) throw failure
-  final.lastStop = hookExits(0, ['Stop']).at(-1) ?? null
+  final.lastStop = hookExits(second, ['Stop']).at(-1) ?? null
   const found = problems(rows, final)
   console.log(JSON.stringify({client: version, platform: process.platform, node: process.versions.node, final, result: found.length ? 'FAIL' : 'PASS', problems: found}))
   process.exitCode = found.length ? 1 : 0

@@ -511,10 +511,10 @@ command text:
 ## Known limits
 
 **Node 26 before 26.15.1.** Malformed JSON can corrupt memory in `JSON.parse` of these versions
-([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)), and every hook
-parses input from its client. Use 26.15.1 or later on that line; Node 22 and 24 are not affected. `stopbar doctor`
-warns about its own version and, since 1.6.1, about the versions that the last agent hook and the last Git hook ran on.
-It only warns: the hooks still run on an affected version.
+([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)), and the
+agent hooks parse input from their client. Use 26.15.1 or later on that line; Node 22 and 24 are not affected.
+Since 1.6.1 `stopbar doctor` warns about its own version and about the versions that the last agent hook and the last
+Git hook ran on. It only warns: the hooks still run on an affected version.
 
 The hooks see mainly what a client sends to them (the tool name, the arguments, the text of a command, the result of a
 call and the `Stop` event) and the content of the working tree in the snapshot (section 2, "Tree changes from content").

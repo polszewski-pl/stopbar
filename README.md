@@ -83,7 +83,7 @@ With `--require-run`, use `npx stopbar run build` and `npx stopbar run test`. Th
 - **Review what actually ran.** `npx stopbar attest --format json` reports the snapshot, gate outcomes and event log digest. [Recovery tests](tests/unit/gate-recovery.test.ts) and [test review cases](tests/unit/review-native.test.ts) exercise the wrapper.
 - **Reproduce a failure.** [PROBE](docs/probe.md) compares sequences of actions with a reference model. The [1.6.0 release checks](https://github.com/polszewski-pl/stopbar/actions/runs/51107986840) include Linux, macOS, Windows and Lean.
 
-**Keep server-side CI and branch protection.** The hooks check the working tree, which can differ from the staged diff or the commits being pushed. The Git hook warns when a commit differs, but does not stop it. Passing tests cannot tell you whether useful work was deleted. A hostile process with write access can bypass local controls. See [sandboxing](docs/reference.md#sandbox-and-client-rules) and [known limits](SECURITY.md#known-limits).
+**Keep server-side CI and branch protection.** The hooks check the working tree, which can differ from the staged diff or the commits being pushed. The Git `pre-commit` hook warns when a commit differs, but does not stop it. Passing tests cannot tell you whether useful work was deleted. A hostile process with write access can bypass local controls. See [sandboxing](docs/reference.md#sandbox-and-client-rules) and [known limits](SECURITY.md#known-limits).
 
 ## Help improve Stopbar
 

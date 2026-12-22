@@ -19,8 +19,8 @@ function commitIndexDiff(r: Repo): IndexDiff {
 }
 
 const SHOWN = 3
-/** A name as JSON; control and format characters (bidi overrides too) are escaped, so they cannot rearrange the text. */
-const shown = (path: string) => JSON.stringify(path).replace(/[\p{Cc}\p{Cf}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+/** A name as JSON; control, format and line separator characters (bidi overrides too) are escaped, so they cannot rearrange the text. */
+const shown = (path: string) => JSON.stringify(path).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)
 function indexWarning(d: IndexDiff): string | null {
   const line = (label: string, paths: string[]) => paths.length
     ? [`  ${label}: ${paths.slice(0, SHOWN).map(shown).join(', ')}${paths.length > SHOWN ? ` and ${paths.length - SHOWN} more` : ''}`] : []

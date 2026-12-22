@@ -54,4 +54,10 @@ test('doctor names the Node version of the agent hook and of the Git hook apart 
   const odd = await read()
   assert.deepEqual(odd.map(c => c.status), ['OK', 'WARN'])
   assert.doesNotMatch(JSON.stringify(odd), /private/)
+
+  // a later hook of an older Stopbar logs no version: an earlier entry must not stand for it, and the line must stay
+  appendEvent(repo, {source: 'hook-timing', event: 'PreToolUse', adapter: 'git', gitHook: 'pre-commit', exit: 0})
+  const older = await read()
+  assert.deepEqual(older.map(c => c.status), ['OK', 'SKIP'])
+  assert.match(older[1].detail, /Git hook.*not known/)
 })

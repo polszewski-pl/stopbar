@@ -46,7 +46,7 @@ calls, the answer of the client, the gate and Git are read apart.
 | Test passes | The program ended, the client reports success and the gate counts it. |
 | Test exits 3 | The client reports an error and nothing is counted. A commit is then refused and changes nothing. |
 | Test outlives its timeout | Nothing is counted, also when the program ends later. |
-| The runtime disappears before the response hook | The program ended with 0, but no hook reported it. Nothing is counted. |
+| The runtime disappears before the response hook | The program ended, but no hook reported it. Nothing is counted. |
 | The client is ended during the test | No answer exists. Nothing is counted, also when the program ends later. |
 | Retry in a new session, then a commit | The pass is counted, one commit appears and the client exits 0. |
 
@@ -58,14 +58,14 @@ client version, the Bash tool and that platform.
 ## Commits with and without the gate
 
 Run `node bench/operations/git-gate.ts`. It needs no client. Four scenarios
-(stale code after a pass, failed build with a passing test, interrupted test
-and clean pass) run in identical repositories with and without Stopbar, three times each. The
-control must commit all 12 times. The protected arm must refuse 9 commits and
-let 3 through.
+(stale code after a pass, failed build with a passing test, interrupted rerun
+after a pass, and clean pass) run in identical repositories with and without
+Stopbar, three times each. The control must commit all 12 times. The protected
+arm must refuse 9 commits and let 3 through.
 
 Git and the file system show the effect. Stopbar's log is read only for the
 entry of its hook. Exit 2 means that the control was broken or a run is
-missing, so the report says nothing about the gate.
+missing or repeated, so the report says nothing about the gate.
 
 ## HTTP characterization
 

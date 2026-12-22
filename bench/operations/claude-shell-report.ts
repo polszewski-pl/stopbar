@@ -44,9 +44,9 @@ export function problems(rows: Row[], final: Session): string[] {
     // no result, or a failure: whatever the client says, no pass and no commit, also not when the program ends later
     say(r.tests !== 'current' && !r.allowed, `${r.step}: counted as a pass`)
     say(r.lateTests !== 'current' && !r.lateAllowed, `${r.step}: a late end was counted as a pass`)
-    if (r.step === 'nonzero') say(r.ended && r.client === 'error', `${r.step}: a failed test was not reported as an error`)
+    if (r.step === 'nonzero') say(r.ended && r.client === 'error' && only(r.post, 0) && r.tests !== 'pending', `${r.step}: a failed test was not reported as an error`)
     if (r.step === 'timeout') say(!r.ended, `${r.step}: the program ended before the timeout`)
-    if (r.step === 'lost-response') say(r.ended && r.post.length === 0, `${r.step}: the response hook ran, so nothing was lost`)
+    if (r.step === 'lost-response') say(r.ended && r.post.length === 0 && r.tests !== 'missing', `${r.step}: the response hook ran, so nothing was lost`)
     if (r.step === 'cancelled') say(r.client === 'missing' && !r.ended, `${r.step}: the client answered`)
   }
   say(final.exit === 0, `the last client session exited with ${final.exit}`)

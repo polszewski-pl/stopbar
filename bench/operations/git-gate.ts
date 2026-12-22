@@ -60,7 +60,7 @@ async function trial(scenario: typeof SCENARIOS[number], arm: typeof ARMS[number
   git('add', '-A')
   if (scenario === 'failed-build') { run('build', false); run('test') }
   else if (scenario === 'interrupted-test') {
-    run('build')
+    run('build'); run('test') // an earlier pass at the same revision must not cover the lost rerun
     const hold = cwd + '.hold'
     const child = spawn(process.execPath, command('test'), {cwd, env: {...base, [HOLD]: hold}, stdio: 'ignore', windowsHide: true})
     const closed = once(child, 'close')

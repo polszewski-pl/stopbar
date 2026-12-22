@@ -356,16 +356,19 @@ function dryRun(base: string, add: (s: Check['status'], n: string, d: string) =>
  *  Node than the one that runs doctor. `stopbar run` (adapter run) is the CLI, not a hook. */
 function checkHookNode(events: Ev[], add: (status: Check['status'], name: string, detail: string) => void) {
   const timings = events.filter((e) => e.source === 'hook-timing' && e.adapter !== 'run')
-  let known = 0
+  if (!timings.length) return add('SKIP', 'hook node', 'no hook has run yet: its Node version is not known')
   for (const [label, isGit] of [['agent hook', false], ['Git hook', true]] as const) {
-    const v = timings.filter((e) => (e.adapter === 'git') === isGit).at(-1)?.node
-    if (v === undefined) continue
-    known++
+    const last = timings.filter((e) => (e.adapter === 'git') === isGit).at(-1)
+    if (!last) continue
+    const v = last.node
+    if (v === undefined) {
+      add('SKIP', 'hook node', `${label}: the last run was by a version before 1.6.1, so its Node version is not known`)
+      continue
+    }
     const valid = typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(v)
     const notice = valid ? nodeNotice(v) : 'the event log has no readable version'
     add(notice ? 'WARN' : 'OK', 'hook node', `${label}${valid ? ` v${v}` : ''}${notice ? `. ${notice}` : ' (last run)'}`)
   }
-  if (!known) add('SKIP', 'hook node', 'no hook of this version has run yet: its Node version is not known')
 }
 
 /** `strict`: a [WARN] fails too (exit 1), for CI. The repository's event log is only read (attest hashes it). */
