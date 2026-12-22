@@ -16,6 +16,7 @@ import {makePushClaim, ownsPushClaim, pushOwnerAlive, takePushClaim, validPushRe
 import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, git, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, persistenceMs, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
 import {codeDirs} from './pkg.ts'
+import {compareCommit} from './commit-index.ts'
 
 /** What one hook call saved in state.json, for `stopbar run` (never read from the event log): `code` the handler's own
  *  exit code before the hook-timing entry, `started` the gate run it started, `saved` the gate result it saved (set as
@@ -991,14 +992,16 @@ function dispatch(input: HookEvent, t0: number, fromGit: boolean): Out {
       const cfg = readConfig(repo)
       const ctx: Ctx = {repo, cfg, s: readState(repo), protect: protectOf(repo), dirty: false, facts, snapshotMs: 0, countedMs: 0}
       const ev = input.hook_event_name, meta = metaOf(input.stopbar)
-      const res = ev === 'PreToolUse' ? pre(ctx, input, fromGit)
+      const decided: Out = ev === 'PreToolUse' ? pre(ctx, input, fromGit)
         : ev === 'PostToolUse' ? post(ctx, input, false)
           : ev === 'PostToolUseFailure' ? post(ctx, input, true)
             : ev === 'Stop' ? stop(ctx, input) : {code: 0}
       if (ctx.dirty) writeState(repo, ctx.s)
-      facts.code = res.code
+      facts.code = decided.code
+      const compared = fromGit && meta.event === 'pre-commit' && decided.code === 0 ? compareCommit(repo) : null
+      const res: Out = compared ? {code: 0, msg: compared.msg} : decided
       try {
-        appendEvent(repo, {source: 'hook-timing', event: ev, tool: input.tool_name, ...(meta.adapter ? {adapter: meta.adapter} : {}), ...(meta.adapter === 'git' && meta.event ? {gitHook: meta.event} : {}), exit: res.code, gitCalls: gitCalls - g0,
+        appendEvent(repo, {source: 'hook-timing', event: ev, tool: input.tool_name, node: process.versions.node, ...(compared?.indexDiffers ? {indexDiffers: compared.indexDiffers} : {}), ...(meta.adapter ? {adapter: meta.adapter} : {}), ...(meta.adapter === 'git' && meta.event ? {gitHook: meta.event} : {}), exit: res.code, gitCalls: gitCalls - g0,
           ...(res.code === 2 ? {blockedAt: fromGit ? 'native_git' : meta.adapter === 'run' ? 'wrapper' :
             ev === 'Stop' ? 'end_of_turn' : ev === 'PreToolUse' ? 'command_precheck' : 'unknown'} : {}),
           ...handlerTiming(ctx, t0, lockWaitMs), processMs: Math.round(process.uptime() * 1000)})

@@ -510,6 +510,12 @@ command text:
 
 ## Known limits
 
+**Node 26 before 26.15.1.** Malformed JSON can corrupt memory in `JSON.parse` of these versions
+([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)), and every hook
+parses input from its client. Use 26.15.1 or later on that line; Node 22 and 24 are not affected. `stopbar doctor`
+warns about its own version and, since 1.6.1, about the versions that the last agent hook and the last Git hook ran on.
+It only warns: the hooks still run on an affected version.
+
 The hooks see mainly what a client sends to them (the tool name, the arguments, the text of a command, the result of a
 call and the `Stop` event) and the content of the working tree in the snapshot (section 2, "Tree changes from content").
 They also read a few facts from the disk, such as whether a file exists, `core.hooksPath` from the repository's git
@@ -1076,8 +1082,13 @@ Other limits:
   does not move. It does not cover a change made only in the index (next entry).
 - The gates judge the working tree: the snapshot is `git add -A` into a private index. `git commit` writes the user's
   index. Content staged with `git add` and then put back in the working tree without `git add` leaves the gates green,
-  and the commit holds the staged content (seen by running 1.2.3 and 1.3.0; no test in the repository pins it). A
-  commit of only part of the changes also holds a tree that the gates did not check. A change of an existing test or
+  and the commit holds the staged content. A commit of only part of the changes also holds a tree that the gates did
+  not check. Since 1.6.1 the native `pre-commit` hook compares the index of the commit with the working tree, prints a
+  `WARNING` with the kind of difference and up to three paths of each kind, and logs the counts as `indexDiffers`. The
+  commit still goes on (`tests/unit/commit-index.test.ts`). The comparison is that of `git status`. It does not see a file
+  marked `assume-unchanged` or `skip-worktree`, changes inside a submodule, or a file that `.gitignore` names and the
+  index no longer holds. An agent hook alone gives no such warning: it runs before
+  the command, which may still change the index. A change of an existing test or
   of test config made only in the index (`git apply --cached`, `git rm --cached`, `git update-index`) does not taint
   and goes into the commit, also with `--base-ref`. The tests at the gate run on the files of the working tree, so the
   gate judges the test as it is there, and the commit holds another one, or none. Seen in a probe of the 1.3.0 code

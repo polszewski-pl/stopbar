@@ -14,7 +14,7 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
        startsWith(github.head_ref, 'release/stopbar-'))
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +63,10 @@ jobs:
           }
           node bench/operations/claude-command.ts
           exit $LASTEXITCODE
+      - name: Observe shell gates with lost, late and cancelled results
+        run: node bench/operations/claude-shell.ts
+      - name: Compare 24 commits with and without the gate
+        run: node bench/operations/git-gate.ts
 
   lock:
     if: >-

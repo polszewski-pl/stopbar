@@ -10,6 +10,7 @@ import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
 import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
+import {nodeNotice} from './node-notice.ts'
 import {gatesWithoutResult, missingResult} from './outcomes.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {verifierCheck} from './verifier.ts'
@@ -351,12 +352,29 @@ function dryRun(base: string, add: (s: Check['status'], n: string, d: string) =>
   }
 }
 
+/** The Node version of the last agent hook and of the last Git hook, from the event log: a client or git can find another
+ *  Node than the one that runs doctor. `stopbar run` (adapter run) is the CLI, not a hook. */
+function checkHookNode(events: Ev[], add: (status: Check['status'], name: string, detail: string) => void) {
+  const timings = events.filter((e) => e.source === 'hook-timing' && e.adapter !== 'run')
+  let known = 0
+  for (const [label, isGit] of [['agent hook', false], ['Git hook', true]] as const) {
+    const v = timings.filter((e) => (e.adapter === 'git') === isGit).at(-1)?.node
+    if (v === undefined) continue
+    known++
+    const valid = typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(v)
+    const notice = valid ? nodeNotice(v) : 'the event log has no readable version'
+    add(notice ? 'WARN' : 'OK', 'hook node', `${label}${valid ? ` v${v}` : ''}${notice ? `. ${notice}` : ' (last run)'}`)
+  }
+  if (!known) add('SKIP', 'hook node', 'no hook of this version has run yet: its Node version is not known')
+}
+
 /** `strict`: a [WARN] fails too (exit 1), for CI. The repository's event log is only read (attest hashes it). */
 export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean; canary?: boolean}): Promise<{code: number; msg: string}> {
   const checks: Check[] = []
   const add = (status: Check['status'], name: string, detail: string) => { checks.push({status, name, detail}) }
   const [maj, min] = process.versions.node.split('.').map(Number)
-  add(maj > 22 || (maj === 22 && min >= 18) ? 'OK' : 'FAIL', 'node', `v${process.versions.node} (needs >= 22.18)`)
+  const notice = nodeNotice(process.versions.node)
+  add(maj > 22 || (maj === 22 && min >= 18) ? (notice ? 'WARN' : 'OK') : 'FAIL', 'node', `v${process.versions.node} (needs >= 22.18)${notice ? `. ${notice}` : ''}`)
   try { add('OK', 'git', execFileSync('git', ['--version'], {encoding: 'utf8'}).trim()) } catch { add('FAIL', 'git', 'git not found on PATH') }
   add(MACHINE.name === 'stopbar_kernel_none' ? 'OK' : 'FAIL', 'kernel', `${MACHINE.name}, kernel.ts sha256 ${MACHINE.kernelSha256.slice(0, 16)}, machine sha256 ${MACHINE.machineSha256.slice(0, 16)}`)
   const verifier = verifierCheck()
@@ -395,6 +413,7 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
+    checkHookNode(ev.events, add)
     // WARN, as for the journal chain: a crash between the two writes leaves this too
     try {
       const unrecorded = missingResult(gatesWithoutResult(ev.events, readState(repo)))

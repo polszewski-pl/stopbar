@@ -8,8 +8,8 @@ import {mkdirSync, writeFileSync, readFileSync, renameSync} from 'node:fs'
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http'
 import {join, resolve} from 'node:path'
 import {tempDir, removeDir} from '../../tests/lib.ts'
-import {MAX_HOOK_BYTES} from '../../dist/hook-input.js'
 import {observe} from '../../tests/trajectories/observe.ts'
+import {clientEnv, json, readBody, reply} from './model-stub.ts'
 
 const cli = process.platform === 'win32' ? 'claude.exe' : 'claude'
 const top = tempDir('command-local')
@@ -43,8 +43,6 @@ for (const event of ['PreToolUse', 'PostToolUse']) {
 const journal = () => readFileSync(join(dir, 'events.jsonl'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
 const rows: {mode: string; client: string; pre: number[]; post: number[]; protectedBlock: boolean; effect: string; gitChanged: boolean}[] = []
 let before: ReturnType<typeof observe>, offset = 0
-const json = (res: ServerResponse, data: unknown, status = 200) =>
-  res.writeHead(status, {'Content-Type': 'application/json'}).end(JSON.stringify(data))
 const stopExits = () => journal().filter(e => e.source === 'hook-timing' && e.event === 'Stop').map(e => e.exit)
 let requests = 0, continuations = 0
 function model(body: Buffer, res: ServerResponse) {
@@ -85,31 +83,12 @@ function model(body: Buffer, res: ServerResponse) {
     // Simulate an unavailable installation only in this test's private copy.
     if (cases[k] === 'missing-runtime') renameSync(runtime, runtime + '.offline')
   }
-  const block = tool ? {type:'tool_use', id:'toolu_sample_' + k, name:'Write', input:{file_path:files[k], content}} : {type:'text', text:'done'}
-  const msg = {id:'msg_' + requests, type:'message', role:'assistant', content:[block], model:q.model,
-    stop_reason:tool ? 'tool_use' : 'end_turn', stop_sequence:null, usage:{input_tokens:10,output_tokens:10}}
-  if (!q.stream) return json(res, msg)
-  res.writeHead(200, {'Content-Type':'text/event-stream'})
-  const emit = (type:string, fields:object) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({type,...fields}) + '\n\n')
-  emit('message_start', {message:{...msg,content:[],stop_reason:null}})
-  emit('content_block_start', {index:0,content_block:tool ? {...block,input:{}} : {type:'text',text:''}})
-  emit('content_block_delta', {index:0,delta:tool ? {type:'input_json_delta',partial_json:JSON.stringify(block.input)} :
-    {type:'text_delta',text:'done'}})
-  emit('content_block_stop', {index:0})
-  emit('message_delta',{delta:{stop_reason:msg.stop_reason,stop_sequence:null}, usage:msg.usage})
-  emit('message_stop',{})
-  res.end()
+  return reply(res, q, tool ? {type:'tool_use', id:'toolu_sample_' + k, name:'Write', input:{file_path:files[k], content}} : null)
 }
 async function route(req: IncomingMessage, res: ServerResponse) {
   if (req.method !== 'POST') return json(res, {}, 404)
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_HOOK_BYTES) return json(res, {}, 413)
-    chunks.push(chunk)
-  }
-  const bytes = Buffer.concat(chunks)
+  const bytes = await readBody(req)
+  if (!bytes) return json(res, {}, 413)
   if (req.url?.split('?')[0] === '/v1/messages') return model(bytes, res)
   return json(res, {}, 404)
 }
@@ -120,19 +99,11 @@ try {
   const addr = server.address()
   assert.ok(addr && typeof addr !== 'string')
   const base = 'http://127.0.0.1:' + addr.port
-  const env: NodeJS.ProcessEnv = {}
-  for (const k of ['SystemRoot','PATH','PATHEXT','ComSpec','WINDIR','ProgramFiles','ProgramFiles(x86)']) {
-    if (process.env[k]) env[k] = process.env[k]
-  }
-  Object.assign(env, {HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,TEMP:home,TMP:home,
-    CLAUDE_CONFIG_DIR:home,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1',DISABLE_TELEMETRY:'1',
-    ANTHROPIC_BASE_URL:base,ANTHROPIC_AUTH_TOKEN:randomUUID(),NO_PROXY:'127.0.0.1,localhost',
-    HTTPS_PROXY:'http://127.0.0.1:1',HTTP_PROXY:'http://127.0.0.1:1'})
   const child = spawn(cli,['--print','--no-session-persistence','--no-chrome','--session-id',id,
     '--strict-mcp-config','--setting-sources','local',
     '--system-prompt','Write the sample files in order.', '--tools','Write',
     '--allowedTools', ...names.map(name => 'Edit(./' + name + ')'), '--','Check the local examples.'],
-    {cwd,env,stdio:'ignore',timeout:60000,windowsHide:true})
+    {cwd,env:clientEnv(home, base),stdio:'ignore',timeout:60000,windowsHide:true})
   const [code] = await once(child, 'close')
   const stops = stopExits()
   console.log(JSON.stringify({code, requests, rows, continuations, stops}))
