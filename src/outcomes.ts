@@ -63,6 +63,24 @@ export function gateOutcomes(events: readonly EventEntry[], s: Saved, currentSna
   return {build: latest('build'), fullTests: latest('fullTests'), partialTests: latest('partialTests')}
 }
 
+/** Gates that state.json calls passed at the current revision while no entry since the last init or reset records that
+ *  result. A crash between the two writes leaves this, and so does an edit of state.json. Running the gate settles it. */
+export function gatesWithoutResult(events: readonly EventEntry[], s: Saved): ('build' | 'test')[] {
+  const v = decode(s.kernel)
+  const claimed = (['build', 'test'] as const).filter(g => (g === 'build' ? v.buildOkRev : v.testsOkRev) === v.treeRev)
+  const recorded = new Set<string>()
+  for (let i = events.length - 1; i >= 0 && recorded.size < claimed.length; i--) {
+    const e = events[i]
+    if (e.source === 'human:init' || e.source === 'human:reset') break
+    const req = e.req as {op?: string; passed?: boolean; fullSuite?: boolean} | undefined
+    if (req?.passed !== true || e.notExecuted) continue
+    if (req.op === 'RUN_BUILD' && e.buildOkRev === v.treeRev) recorded.add('build')
+    if (req.op === 'RUN_TESTS' && req.fullSuite && e.testsOkRev === v.treeRev) recorded.add('test')
+  }
+  return claimed.filter(g => !recorded.has(g))
+}
+export const missingResult = (gates: readonly string[]) => gates.length ? `no recorded result for ${gates.join(' and ')}; run it again` : undefined
+
 export function readGateOutcomes(repo: Repo, s: Saved, currentSnapshot: string, cfg: Config, observe?: (events: readonly EventEntry[]) => void): Outcomes {
   const f = paths(repo).events
   const raw = existsSync(f) ? readFileSync(f) : Buffer.alloc(0)

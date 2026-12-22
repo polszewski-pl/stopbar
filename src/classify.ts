@@ -326,6 +326,12 @@ const ENV_DUMP: [RegExp, string][] = [
   [/(?:^|[;&|(`\n])\s*env\s*(?:-0\s*)?(?=$|[;&|>)\n])/i, 'env:env'],
   [/\/proc\/(?:self|\d+|\$\$)\/environ\b/i, 'env:/proc/environ'],
 ]
+/** Commands of known clients that print a stored credential. The other spellings of a client stay a known limit. */
+const CREDENTIAL_PRINT: [RegExp, string][] = [
+  [/(?:^|[\s;&|(`])gh(?:\.exe)?\s+auth\s+token(?![\w.\-])/i, 'cli:gh auth token'],
+  [/(?:^|[\s;&|(`])gh(?:\.exe)?\s+auth\s+status\b[^;&|\n]*\s(?:-t|--show-token)(?![\w\-])/i, 'cli:gh auth token'],
+  [/(?:^|[\s;&|(`])aws(?:\.exe)?\s(?:[^;&|\n]*\s)?configure\s+export-credentials(?![\w.\-])/i, 'cli:aws configure export-credentials'],
+]
 const HAS_GLOB = /[*?[{]/
 
 /** One path segment of a shell glob (`*`, `?`, `[...]`, `{a,b}`) as a RegExp (case-insensitive: Windows, and wider is
@@ -371,7 +377,7 @@ export function secretInCommand(cmd: string, paths: Paths, exists: (p: string) =
   const words = (s: string) => s.split(/[\s'"=(),;|&<>@:]+/).filter(Boolean)
   const texts = [cmd, unsplice(cmd), unquoteShellWords(cmd)]
   if (paths.secrets.length) {
-    for (const t of texts) for (const [re, pattern] of ENV_DUMP) {
+    for (const t of texts) for (const [re, pattern] of [...ENV_DUMP, ...CREDENTIAL_PRINT]) {
       const m = re.exec(t)
       if (m) return {token: m[0].replace(/^[\s;&|(`]+/, '').trim(), pattern}
     }
@@ -831,7 +837,7 @@ function findReaches(cmd: string, names: string[], withDelete: boolean): {name: 
 const HUMAN_ONLY = /\b(approve-tests|approve-shell|clear-secret)\b|\bSTOPBAR_[A-Z_]+/i
 // an admin subcommand right after the program word (`stopbar`, `stopbar.mjs`, `stopbar@1.2.0`, `.../stopbar/dist/cli.js`,
 // quoted or not): `stopbar init` is human-only, `stopbar probe init` (a prober scaffold, SKILL.md) is the agent's
-const STOPBAR_ADMIN = /stopbar[^\s"'|;&]*["']?\s+(?:init|resume|reset|upgrade|doctor\b[^\n;&|]*?\s--fix)\b/i
+const STOPBAR_ADMIN = /stopbar[^\s"'|;&]*["']?\s+(?:init|resume|reset|upgrade|worktrees\b[^\n;&|]*?\s--apply|doctor\b[^\n;&|]*?\s--fix)\b/i
 
 /** Command text inspected by self-protection. For a plain single-command `git commit` (chain-free, no substitution),
  *  strips the commit message (safe heredoc body or quoted `-m` / `--message` string) because git treats it as data. */

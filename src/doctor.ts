@@ -10,6 +10,7 @@ import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
 import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
+import {gatesWithoutResult, missingResult} from './outcomes.ts'
 import {PKG_ROOT} from './pkg.ts'
 import {verifierCheck} from './verifier.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
@@ -394,6 +395,11 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
+    // WARN, as for the journal chain: a crash between the two writes leaves this too
+    try {
+      const unrecorded = missingResult(gatesWithoutResult(ev.events, readState(repo)))
+      add(unrecorded ? 'WARN' : 'OK', 'gate evidence', unrecorded ? `state.json calls a gate passed, but events.jsonl has ${unrecorded}` : 'every gate that state.json calls passed has its result in events.jsonl')
+    } catch { /* reported by the state.json check */ }
     // the hash chain of the log and the head state.json names: FAIL for what no crash leaves, WARN for what one does.
     // Not OK where the head was not checked: WARN when a journal has no readable state.json to check against, SKIP when
     // a live process held the lock for the whole read (its call is in progress, no process has ended).

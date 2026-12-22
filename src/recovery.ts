@@ -2,10 +2,10 @@ import {agentStatus} from './agent-status.ts'
 import type {Config} from './config.ts'
 import {decode} from './engine.ts'
 import {classifyChanges, commitVerdict, openRuns} from './hook.ts'
-import {readGateOutcomes} from './outcomes.ts'
+import {gatesWithoutResult, missingResult, readGateOutcomes} from './outcomes.ts'
 import {changesSinceHead, countedEntries, diffEntries, type Repo, type Snap} from './repo.ts'
 import {reviewIssue, testReview} from './review-tests.ts'
-import type {EventEntry, Saved} from './store.ts'
+import {type EventEntry, readEvents, type Saved} from './store.ts'
 
 const surfaces = ['end_of_turn', 'command_precheck', 'native_git', 'wrapper'] as const
 function lastRefusal(events: readonly EventEntry[]) {
@@ -34,16 +34,17 @@ export function recovery(repo: Repo, cfg: Config, s: Saved, now: Snap) {
       const report = testReview(repo, cfg, now, s.snapshot, view.suspRev)
       comparison = report.digest
       issue = reviewIssue(repo, cfg, s, now, report) ?? issue
-    }
+    } else issue = reviewIssue(repo, cfg, s, now)
   } catch { issue = 'review unavailable' }
   let lastBlock: ReturnType<typeof lastRefusal> = null
   const gateOutcomes = readGateOutcomes(repo, s, now.id, cfg, events => { lastBlock = lastRefusal(events) })
+  const unrecorded = gatesWithoutResult(readEvents(repo).events, s)
   const status = agentStatus({
     view: {treeRev, suspRev, testsOkRev, buildOkRev, testsTainted, halted},
     saved: s.snapshot, current: now.id, open,
     attempts: open.map(g => s.runs![g]!.id),
     uncertain: open.filter(g => s.runs![g]!.via === 'uncertain'),
-    reviewIssue: issue, comparison, allowed: commitVerdict(s, cfg, now.id, issue).allowed,
+    unrecorded, reviewIssue: issue, comparison, allowed: commitVerdict(s, cfg, now.id, issue ?? missingResult(unrecorded)).allowed,
   })
   return {...status, reviewRevision: status.counted ? status.reviewRevision : null,
     lastBlock, stopGate: cfg.stopGate === 'warn' ? 'warn' : 'block', gateOutcomes}

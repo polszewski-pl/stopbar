@@ -33,7 +33,8 @@ checked the certificate. The laws hold for every sequence of requests, every bud
 | L4.4 | In the halted state no action except RESUME changes the key state fields. |
 
 Since 1.3.0 (kernel version 3) `approve-tests` approves only the current suspicious revision. The approval stays valid
-after code edits and is void after the next suspicious edit. `clear-secret` lifts the secret gate and needs a reason,
+after code edits and is void after the next suspicious edit. Since 1.6.0 the wrapper, not the kernel, also refuses a
+commit when the base has changed a protected file since the approval. `clear-secret` lifts the secret gate and needs a reason,
 which goes to `events.jsonl`. Both, and `approve-shell`, do nothing in the halted state (L4.4). The laws that changed
 from 1.2.x: L2.1 (the approval of a suspicious revision), L2.3 (new), L3.1 (`CLEAR_SECRET`), L4.2 (`CLEAR_SECRET`, like
 the other human steps, does not halt at the budget cap) and L4.4 (the secret gate and the suspicious revision are key
@@ -391,7 +392,8 @@ that tries to defeat it:
    `read_file`) records no secret read; an MCP tool is still outbound. Seen in a probe of the 1.3.0 code (the hook's
    decision only). A command that prints the whole environment counts as a secret read since 1.2.1; one variable in
    a command (`echo $TOKEN`) or a dump through another program (`export -p`, `node -e "console.log(process.env)"`)
-   is not seen. The exfiltration gate works on command text only. In a shell command, a bare token that matches only
+   is not seen. Since 1.6.0 `gh auth token`, `gh auth status --show-token` and `aws configure export-credentials` count
+   as a secret read. Other clients that print a credential do not. The exfiltration gate works on command text only. In a shell command, a bare token that matches only
    an extension pattern such as `*.key` counts only if that file exists in the shell's working directory as reported
    by the client (a field access like `claim.key` is not a
    file); a command that names a `.key` file which does not exist yet is therefore not a read.
@@ -997,6 +999,8 @@ Hash chain of the event log (since 1.3.0):
 
 - The chain has no key. Whoever can write `events.jsonl` and `state.json` can rewrite the whole log with new hashes
   and put the new head into `state.json`; the check then passes.
+- An edit of the gate fields in `state.json` alone lets the commit hooks pass: they do not compare the state with the
+  log. Since 1.6.0 `status`, `attest` and `doctor` report a passed gate that has no result in the log.
 - A `state.json` put back by one call, and entries after the head that `state.json` names removed or replaced, leave
   what a process that ended mid-call leaves: a `[WARN]` until the next call, then `ok`. `doctor` and `attest`
   (`log.chain.afterStateHead`; Markdown: `entries after the head state.json names`) give the number of entries after

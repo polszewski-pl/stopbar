@@ -8,7 +8,7 @@ import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
 import {reviewIssue} from './review-tests.ts'
 import {commitVerdict, openRuns} from './hook.ts'
-import {gateOutcomes} from './outcomes.ts'
+import {gateOutcomes, gatesWithoutResult, missingResult} from './outcomes.ts'
 import {findRepo, git, snapshot} from './repo.ts'
 import {type JournalChain, KERNEL_VERSION, kernelVersionOf, paths, readConfig, readState, VERSION, verifyJournal, withLock} from './store.ts'
 
@@ -104,11 +104,12 @@ export function attestation(repoDir: string) {
 
     // a gate with a run at this revision without a saved result is not passed, whatever an earlier run left in the kernel;
     // a commit needs the working tree of the counted snapshot (the same verdict as `stopbar status`)
-    const open = openRuns(s)
-    const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now)), commitNow = verdict.allowed
+    const open = openRuns(s), unrecorded = gatesWithoutResult(events.map(({e}) => e), s)
+    checks.push({name: 'gate results recorded', ok: !unrecorded.length, detail: missingResult(unrecorded) ?? 'every passed gate has its entry'})
+    const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded)), commitNow = verdict.allowed
     const sha256 = createHash('sha256').update(raw).digest('hex')
     const outcomes = gateOutcomes(events.map(({e}) => e), s, now.id, cfg,
-      chain.status === 'ok' && checks.every(c => c.ok || c.name === 'working tree counted'))
+      chain.status === 'ok' && checks.every(c => c.ok || c.name === 'working tree counted' || c.name === 'gate results recorded'))
     const build = outcomes.build.outcome, fullTests = outcomes.fullTests.outcome
     const evidence = {
       version: 1, tool: 'stopbar', toolVersion: VERSION, operationId: `stopbar:${sha256}:${now.id}`, inputHash: now.id,
@@ -122,7 +123,8 @@ export function attestation(repoDir: string) {
       repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev, suspiciousRevision: v.suspRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
         stopGate: cfg.stopGate ?? 'block', ...(cfg.cliCmd ? {cliCmd: cfg.cliCmd} : {}), ...(cfg.requireRun ? {requireRun: true} : {})},
-      gates: {build: v.buildOkRev === v.treeRev && !open.includes('build'), fullTests: v.testsOkRev === v.treeRev && !open.includes('test'),
+      gates: {build: v.buildOkRev === v.treeRev && !open.includes('build') && !unrecorded.includes('build'),
+        fullTests: v.testsOkRev === v.treeRev && !open.includes('test') && !unrecorded.includes('test'),
         ...(open.length ? {unconfirmed: open} : {}), tainted: v.testsTainted, secretRead: v.secretTainted,
         ...(v.secretTainted ? {secretReadBy: secretReason(repo)?.text ?? 'not in the event log'} : {}),
         shellApprovalHeld: v.shellToken, halted: v.halted, commitAllowedNow: commitNow, ...(commitNow ? {} : {why: verdict.why}),
