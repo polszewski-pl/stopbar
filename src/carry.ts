@@ -19,18 +19,19 @@ function sourceWorktree(target: Repo, path: string): Repo | undefined {
   const common = commonDirectory(target)
   const entry = enumerate(target).find(e => (!e.omit || e.omit === 'locked') && isRepoRoot(e.path, path))
   if (!entry) return
-  const source = resolveEntry(entry.path, common)
+  let source: Repo
+  try { source = resolveEntry(entry.path, common) } catch { return }
   return relative(source.stateDir, target.stateDir) ? source : undefined
 }
 
 /** The approvals by digest since the last init or reset. Undefined: the journal and its state do not agree. */
 function approvalsOf(source: Repo): EventEntry[] | undefined {
-  const {journalHead} = readState(source)
+  const {journalHead, epoch} = readState(source)
   const chain = verifyJournal(readFileSync(paths(source).events), journalHead)
   if (chain.status !== 'ok' || !chain.stateBound || chain.afterStateHead) return
   const log = readEvents(source)
   const start = log.events.findLastIndex(e => e.source === 'human:init' || e.source === 'human:reset')
-  return log.events.slice(start + 1).filter(e => e.source === 'human:approve-tests' && e.decision === 'ALLOW' && typeof e.reviewDigest === 'string')
+  return log.events.slice(start + 1).filter(e => e.source === 'human:approve-tests' && e.decision === 'ALLOW' && typeof e.reviewDigest === 'string' && e.epoch === epoch)
 }
 
 export function carryApproval(from: string, dir = process.cwd()): Out {

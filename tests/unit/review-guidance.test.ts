@@ -195,3 +195,21 @@ test('attest refuses an unknown option, so a misspelled --require-allow cannot p
 test('a control character in a file name is shown escaped', () => {
   assert.equal(listed(['M a\n\u001b[2Kcommit     allowed.test.js']), 'M a\\u{a}\\u{1b}[2Kcommit     allowed.test.js')
 })
+
+test('without a base ref, a merge after the commit of an approved change says that HEAD moved', t => {
+  const repo = repository(t)
+  const one = repo.worktree('one', 'main')
+  one.init()
+  one.write('a.test.js', 'one\nthree\n')
+  one.gates()
+  one.approve()
+  one.git('commit', '-am', 'approved test change')
+  repo.git('rm', '-q', 'b.test.js')
+  repo.git('commit', '-m', 'remove a test')
+  one.git('merge', '-q', '--no-edit', 'main')
+  one.gates()
+  assert.match(one.ok('status'), /review changed: HEAD moved\. A human/)
+  one.write('late.test.js', 'new\n')
+  one.gates()
+  assert.match(one.ok('status'), /review changed: 1 change\(s\).*\(A late\.test\.js\)/)
+})

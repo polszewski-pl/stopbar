@@ -1,5 +1,6 @@
 // Human commands: init, upgrade, status, approve-tests, approve-shell, clear-secret, resume, reset. The agent cannot run them
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
+import {randomBytes} from 'node:crypto'
 import {approvedChanges, approveHint, listed, reviewedChanges, reviewProblem, reviewUnavailable, testReview, withLineCounts} from './review-tests.ts'
 import {githubSummary, recovery} from './recovery.ts'
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
@@ -22,7 +23,7 @@ function freshWithSnap(r: Repo, c: Config): {s: Saved; snap: Snap} {
   const params = {maxRetries: c.maxRetries, cap: c.cap}
   const snap = snapshot(r)
   markCounted(r)
-  return {s: {version: KERNEL_VERSION, kernel: initKernel(params), snapshot: snap.id, params}, snap}
+  return {s: {version: KERNEL_VERSION, kernel: initKernel(params), snapshot: snap.id, params, epoch: randomBytes(32).toString('hex')}, snap}
 }
 export const fresh = (r: Repo, c: Config): Saved => freshWithSnap(r, c).s
 
@@ -78,7 +79,7 @@ function approveStep(r: Repo, s: Saved, rev: number, extra: Record<string, unkno
 /** Approves the counted comparison of `report` and writes the state. The caller holds the lock and checked the digest. */
 export function bindApproval(r: Repo, s: Saved, report: ReturnType<typeof testReview>, extra: Record<string, unknown> = {}): Out {
   const {digest, protectedHash, tree, reviewRevision} = report
-  const res = approveStep(r, s, reviewRevision, {reviewDigest: digest, reviewTree: tree, ...extra}, () => {
+  const res = approveStep(r, s, reviewRevision, {reviewDigest: digest, reviewTree: tree, ...(s.epoch ? {epoch: s.epoch} : {}), ...extra}, () => {
     s.review = {digest, protectedHash, tree, changes: reviewedChanges(report)}
     delete s.approvedChanges
   })
@@ -282,7 +283,7 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
     `build      ${ok(v.buildOkRev, 'build')}      (${cfg.buildCmd})`,
     `full tests ${ok(v.testsOkRev, 'test')}      (${cfg.fullTestCmd})`,
     `tainted    ${v.testsTainted ? `yes (suspicious revision ${v.suspRev}: a human must review the changes)` : 'no'}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
-    ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\`, or \`stopbar review-tests\` and \`stopbar approve-tests\``] : []),
+    ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\`, or \`stopbar review-tests\` and \`stopbar approve-tests\` with \`--rev\` and \`--digest\` from that report`] : []),
     `session    ${v.halted ? 'HALTED' : 'running'}   spent ${v.spent}/${v.capNow}   test failures ${v.testFails}/${s.params.maxRetries}   build failures ${v.buildFails}/${s.params.maxRetries}`,
     `commit     ${commit}`,
     `stop gate  ${cfg.stopGate ?? 'block'}${cfg.stopGate === 'warn' ? '   (Stop only warns; git commit and git push stay blocked until the gates pass)' : ''}`,

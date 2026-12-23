@@ -1,7 +1,7 @@
 // `stopbar approve-tests --from <worktree>`: a human reuses the approval of an identical protected comparison.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs'
+import {appendFileSync, existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {handle} from '../../dist/adapters/index.js'
 import {type Checkout, repository} from './review-helpers.ts'
@@ -103,6 +103,29 @@ test('a locked source and a source whose journal recovered from a torn write can
   assert.ok(out.includes(original.ts), out)
   assert.match(out, /M a\.test\.js/)
   assert.equal(two.commitGate().status, 0)
+})
+
+test('an interrupted reset or init ends the earlier approvals too', t => {
+  for (const args of [['reset'], ['init', '--build', 'node --check app.js', '--test', 'node --version', '--base-ref', 'main', '--no-pin', '--force']]) {
+    const {one, two} = stacked(t)
+    const journal = join(one.stateDir(), 'events.jsonl'), file = join(one.stateDir(), 'state.json')
+    const before = readFileSync(journal), head = one.journal().at(-1)!.hash
+    one.ok(...args)
+    // the process ended after it wrote the new state and before it wrote the journal entry
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, JSON.stringify({...saved, journalHead: head}))
+    writeFileSync(journal, before)
+    one.gates()
+    refused(two, one.cwd, /no approval of this comparison/)
+  }
+})
+
+test('a source that another repository has replaced is refused', t => {
+  const {main, one, two} = stacked(t)
+  main.git('worktree', 'lock', one.cwd)
+  renameSync(one.cwd, one.cwd + '-moved')
+  main.git('clone', '-q', main.cwd, one.cwd)
+  refused(two, one.cwd, /no other worktree of this clone/)
 })
 
 test('uncounted changes of this worktree are refused', t => {

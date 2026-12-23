@@ -104,7 +104,8 @@ export function reviewProblem(repo: Repo, cfg: Config, s: Saved, now: Snap, file
   const known = s.review ? s.review.changes : s.approvedChanges ?? []
   const changes = report.changes.filter(c => (s.review || isSuspicious(c)) && known && !known.includes(changeId(c)))
   const same = report.protectedHash === s.review?.protectedHash
-  const moved = same || (!!cfg.baseRef && !!s.review?.tree && s.review.tree !== report.tree)
+  // without a base ref every commit moves HEAD: say it only when no file explains the refusal
+  const moved = same || ((!!cfg.baseRef || !changes.length) && !!s.review?.tree && s.review.tree !== report.tree)
   const why = [
     ...(moved ? [`${baseName(cfg)} moved`] : []),
     // with the approved files in place, only the base can have added or removed a change
