@@ -15,7 +15,7 @@ import {PKG_ROOT} from '../pkg.ts'
 import {findRepo, snapshot} from '../repo.ts'
 import {appendEvent, paths, readConfig, readState, withLock} from '../store.ts'
 import {unguardedModels} from '../models.ts'
-import {closeCase, openCases, readRegression, regressionFiles, samePath, sha, writeCase} from './cases.ts'
+import {type CaseOwner, closeCase, openCases, otherCode, readRegression, regressionFiles, samePath, sha, writeCase} from './cases.ts'
 import {actionName, failureKey, groupFailures, mergeGroups, sameFailure, survivalText, type Variant, variantsOf, Walk, type WalkReport} from './failures.ts'
 import type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
 import {AnsweredError, CmdClient, commandFile, ProbeError} from './stdio.ts'
@@ -276,6 +276,8 @@ export async function probe(o: ProbeOptions = {}) {
   const repoDir = o.repo ?? process.cwd()
   if (o.cmd !== undefined && o.target !== undefined) throw new ProbeError('--target and --cmd exclude each other: give a file or name with --target, or a command with --cmd')
   if (o.targetFile !== undefined && o.cmd === undefined) throw new ProbeError('--target-file needs --cmd (a --target file is hashed anyway)')
+  // a run that stops with an error must not leave the result of another
+  rmSync(join(o.out ?? join(o.work ?? defaultWork(repoDir), 'out'), 'summary.json'), {force: true})
   const R = o.cmd !== undefined ? await loadCmd(o.cmd, {repo: o.repo, targetFile: o.targetFile, timeoutMs: o.cmdTimeoutMs}) : await loadTarget(o.target ?? 'wrapper', process.cwd(), o.repo)
   // the main process needs only info from a --cmd target: its process is not kept while the workers run
   await R.t.close?.()
@@ -311,12 +313,12 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   if (!regs.length && !seeds.length) throw new ProbeError('no probe cases: specify --runs or a nonempty --regressions directory')
   mkdirSync(work, {recursive: true}); mkdirSync(out, {recursive: true})
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
-  rmSync(join(out, 'summary.json'), {force: true}) // a run that stops with an error must not leave the result of another
   const replayInPlace = regDir !== null && samePath(regDir, out)
   const targetPath = R.file ? relPath(repoDir, R.file) : t.name, modelPath = R.model ? relPath(repoDir, R.model) : null
   // a failing regression leaves a copy in `out`: the regression itself is replayed, so the copy goes
   const kept = new Set(regs.map((f) => JSON.stringify(readRegression(f))))
-  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: modelPath, file: R.model, code: R.cmd !== undefined && R.file && !(R.model && samePath(R.file, R.model)) ? R.file : null, root: rootOf(repoDir)}, log).filter((f) => {
+  const owner: CaseOwner = {name: t.name, path: modelPath, file: R.model, code: R.cmd !== undefined && R.file && !(R.model && samePath(R.file, R.model)) ? R.file : null, root: rootOf(repoDir)}
+  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, owner, log).filter((f) => {
     if (!kept.has(JSON.stringify(readRegression(f)))) return true
     rmSync(f)
     return false
@@ -390,7 +392,11 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
     log(`${details}  ${kind} (${run.actions.length} steps): ${join(out, report.repro)}\n${about}`)
   }
   const replayed = results.filter((r) => r.regression !== undefined && open.includes(r.regression))
-  const fixed = replayed.filter((r) => r.ok).map((r) => r.regression!)
+  const fixed = replayed.filter((r) => r.ok).map((r) => r.regression!).filter((f) => {
+    const other = otherCode(f, owner)
+    if (other) log(`note: the open case ${basename(f)} passes here, but it is a case of ${other}. It stays: run it with --target-file ${other}`)
+    return !other
+  })
   for (const f of fixed) log(`fixed: the open case ${basename(f)} passes now and moved to ${closeCase(f)}`)
   const planned = seeds.length + regs.length + open.length
   const ok = results.filter((r): r is RunResult & {ok: true} => r.ok)
@@ -423,7 +429,7 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   const ran = {seeds: results.filter((r) => r.regression === undefined).length, regs: results.filter((r) => r.regression !== undefined).length - replayed.length}
   const summary = {target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, targetSha256: R.sha256, ok: passOk, complete: finished, runs: ran.seeds, regressions: ran.regs,
     passed: results.filter((r) => r.ok).length, failed: failed.length, unconfirmed: failures.filter((x) => x.unconfirmed).reduce((n, x) => n + x.count, 0), failures,
-    ...(open.length ? {open: {replayed: replayed.length, failing: replayed.length - fixed.length, fixed: fixed.length}} : {}),
+    ...(open.length ? {open: {replayed: replayed.length, failing: replayed.filter((r) => !r.ok).length, fixed: fixed.length}} : {}),
     steps: ok.reduce((s, r) => s + r.steps, 0), hookCalls: ok.reduce((s, r) => s + (r.hooks ?? 0), 0), seeds: seeds.length ? `${seed0}..${seed0 + seeds.length - 1}${ran.seeds < seeds.length ? ' (not all)' : ''}` : '-',
     jobs, seconds: Math.round((Date.now() - t0) / 1000), coverage, ...(mutants ? {mutants} : {})}
   const summaryFile = join(out, 'summary.json'), summaryText = JSON.stringify(summary, null, 1) + '\n'

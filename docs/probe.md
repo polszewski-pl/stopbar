@@ -66,8 +66,8 @@ crashes on a case is reported as such, because the crash can be the bug.
 A case belongs to the target by its name and by the path of its model (with `--cmd`, the first file in the command). It is also replayed when that path is gone,
 after a rename for example. PROBE names a case of another model with the same name and leaves it alone, as it does with
 files that it cannot read. When one `--cmd` model tests several implementations, name each with `--target-file`: a case
-is then replayed only against its own. `--regressions-only` skips the open cases. Do not start two runs with the same
-`--out` at the same time.
+then leaves only when it passes against its own. `--regressions-only` skips the open cases. Do not start two runs with
+the same `--out` at the same time.
 
 To keep a case for good, move it to the regressions:
 

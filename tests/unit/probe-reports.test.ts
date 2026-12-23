@@ -450,11 +450,13 @@ createInterface({input: process.stdin}).on('line', l => {
     : process.argv[2] === 'b' || m.run.seed > 9 ? {ok: true, steps: 1, cov: {}} : {ok: false, mismatch: {step: 0, action: m.run.actions[0], what: 'w', expected: 0, actual: 1}}
   process.stdout.write(JSON.stringify(r) + '\\n')
 })`)
-  const run = (name: string, seed: number) => f.run({target: undefined, cmd: `"${process.execPath}" "${server}" ${name}`, targetFile: join(dir, `${name}.mjs`), runs: 1, seed})
+  const run = (name: string, seed: number, named = true) => f.run({target: undefined, cmd: `"${process.execPath}" "${server}" ${name}`, targetFile: named ? join(dir, `${name}.mjs`) : undefined, runs: 1, seed})
   assert.equal((await run('a', 1)).ok, false)
-  const other = await run('b', 50)
-  assert.equal(other.ok, true)
-  assert.match(other.text, /repro-1\.json is a case of .*a\.mjs.*stays/)
+  for (const named of [true, false]) {
+    const other = await run('b', 50, named)
+    assert.deepEqual([other.ok, other.summary.open], [true, {replayed: 1, failing: 0, fixed: 0}])
+    assert.match(other.text, /repro-1\.json passes here, but it is a case of .*a\.mjs.*stays/)
+  }
   const again = await run('a', 50)
   assert.deepEqual([again.ok, again.summary.open?.failing], [false, 1])
 })
@@ -477,5 +479,10 @@ test('a saved case that makes the target throw fails alone, and an aborted run l
   assert.deepEqual([summary.passed, summary.failed], [3, 1])
   assert.match(text, /repro-99\.json\): the program failed: broken target/)
   await assert.rejects(f.run({runs: 1, seed: 95}))
+  assert.equal(existsSync(join(f.out, 'summary.json')), false)
+  writeFileSync(join(f.out, 'summary.json'), '{"ok": true}')
+  const broken = join(f.out, '..', 'broken.mjs') // a new path: Node keeps the module of the old one
+  writeFileSync(broken, 'export default {')
+  await assert.rejects(f.run({runs: 1, target: broken}))
   assert.equal(existsSync(join(f.out, 'summary.json')), false)
 })

@@ -54,20 +54,21 @@ export function openCases(out: string, owner: CaseOwner, log: (s: string) => voi
       if (path !== undefined && path === owner.path) log(`note: ${f} belongs to the target ${saved.target} of this model. It was not replayed and stays`)
       return false
     }
-    // one --cmd model can test several implementations: a pass of one says nothing about a case of another
-    if (saved.targetCmd !== undefined && typeof saved.targetPath === 'string' && saved.targetPath !== path && owner.code !== null) {
-      const code = resolve(owner.root, saved.targetPath)
-      if (existsSync(code) && !samePath(code, owner.code)) {
-        log(`note: ${f} is a case of ${saved.targetPath}, not of this --target-file. It was not replayed and stays`)
-        return false
-      }
-    }
     if (owner.path === null || owner.file === null || typeof path !== 'string' || path === owner.path) return true
     const other = resolve(owner.root, path)
     if (!existsSync(other) || samePath(other, owner.file)) return true
     log(`note: ${f} belongs to ${path}, a model of the same name. It was not replayed and stays`)
     return false
   })
+}
+
+/** One --cmd model can test several implementations, and a pass of one says nothing about a case of another. The
+ *  implementation that a case names with --target-file, when it exists and this run does not name it. */
+export function otherCode(file: string, owner: CaseOwner): string | null {
+  const saved = JSON.parse(readFileSync(file, 'utf8')) as {targetCmd?: unknown; targetPath?: unknown; modelPath?: unknown}
+  if (saved.targetCmd === undefined || typeof saved.targetPath !== 'string' || saved.targetPath === saved.modelPath) return null
+  const code = resolve(owner.root, saved.targetPath)
+  return existsSync(code) && !(owner.code !== null && samePath(code, owner.code)) ? saved.targetPath : null
 }
 
 /** Writes a new case and returns its file name. It never replaces a file: `text` goes to a name with a hash instead. */
