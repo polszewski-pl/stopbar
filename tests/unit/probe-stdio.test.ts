@@ -233,3 +233,10 @@ test('1.2.1 CLI `stopbar probe --cmd` never exits 0 without PROBE PASS; await pr
   const ok = cli(cmd(), '--runs', '4', '--jobs', '1', '--work', join(TMP, 'work-cli'), '--no-record')
   assert.ok(ok.status === 0 && /PROBE PASS/.test(ok.stdout), `${ok.status} ${ok.stdout.slice(-300)}${ok.stderr.slice(-300)}`)
 })
+
+test('a relative program with forward slashes gets a hint on Windows', {skip: process.platform !== 'win32'}, async () => {
+  await assert.rejects(within(loadCmd('t/py/x.exe model.py', {cwd: TMP})), /exited with code 1[\s\S]*backslashes/)
+  const quiet = (e: Error) => !/backslashes/.test(e.message)
+  await assert.rejects(within(loadCmd('no-such-program model.py', {cwd: TMP})), quiet)
+  await assert.rejects(within(loadCmd('C:/no/such/x.exe model.py', {cwd: TMP})), quiet)
+})

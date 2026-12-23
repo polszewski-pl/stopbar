@@ -15,7 +15,8 @@ const ZERO_FP = String.raw`Zero false positives: a failure must always be a real
      the same seed gives the same run on every machine.
   2. The model is the oracle: compare the system with the model, never with itself.
   3. No clock, network or shared global state; files only under the scratch directory of the run.
-  4. A mutant is a small, real bug; --check-mutants passes only when the prober catches every one.`
+  4. A mutant is a small, real bug; --check-mutants passes only when the prober catches every one.
+If a run is slow, lower --runs before maxSteps: some failures need many steps in a row.`
 
 const TS = String.raw`// PROBE target __NAME__, written by 'stopbar probe init'. Run it:
 //   __RUN__
