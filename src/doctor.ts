@@ -425,7 +425,9 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
     checkHookNode(ev.events, add)
-    const models = [...new Set(ev.events.filter((e) => e.source === 'probe:result' && typeof e.targetPath === 'string' && e.targetPath !== e.target).map((e) => e.targetPath as string))]
+    // the latest run of each target; an entry of 1.7 with a command does not name its model
+    const probed = new Map(ev.events.filter((e) => e.source === 'probe:result').map((e) => [e.target, e.modelPath ?? (e.targetCmd === undefined && e.targetPath !== e.target ? e.targetPath : null)]))
+    const models = [...new Set([...probed.values()].filter((p) => typeof p === 'string'))]
     if (models.length && cfgOk) {
       const open = unguardedModels(repo.root, models)
       add(open.length ? 'WARN' : 'OK', 'probe models', open.length ? `${open.join(', ')} not guarded: an agent can weaken a model without a review. A human adds it to paths.tests in config.json`

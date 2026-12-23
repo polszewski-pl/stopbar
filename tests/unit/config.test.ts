@@ -101,6 +101,6 @@ test('a probe model is a test path in every profile, under the names that `probe
   for (const profile of ['default', 'ts', 'python', 'strict']) {
     const p = makeConfig({buildCmd: 'b', fullTestCmd: 't', profile}).paths
     for (const f of ['probes/sample.probe.ts', 'queue.probe.mjs', 'probes/sample_probe.py']) assert.ok(isTestPath(f, p), `${profile}: ${f}`)
-    for (const f of ['src/probe.ts', 'src/probe/index.ts', 'app/health.py']) assert.ok(!isTestPath(f, p), `${profile}: ${f}`)
+    for (const f of ['src/probe.ts', 'src/probe/index.ts', 'app/health.py', 'app/liveness_probe.py']) assert.ok(!isTestPath(f, p), `${profile}: ${f}`)
   }
 })

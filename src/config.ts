@@ -32,7 +32,7 @@ export const STOP_GATES: readonly StopGate[] = ['block', 'warn']
 export const DEFAULT_CLI = 'npx --no-install stopbar'
 
 const TEST_COMMON = ['**/tests/**', '**/test/**', '**/__tests__/**', 'scripts/*test*',
-  '**/*.probe.*', '**/*_probe.py'] // the models that `stopbar probe init` writes
+  'probes/**', '**/*.probe.*'] // the models that `stopbar probe init` writes
 const TEST_JS = ['**/*.test.*', '**/*.spec.*', '**/e2e/**']
 const TEST_PY = ['**/test_*.py', '**/*_test.py']
 const TEST_OTHER = ['**/*_test.go', '**/*_test.rs', '**/*Test.java', '**/*Tests.cs']

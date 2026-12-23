@@ -236,5 +236,7 @@ test('1.2.1 CLI `stopbar probe --cmd` never exits 0 without PROBE PASS; await pr
 
 test('a relative program with forward slashes gets a hint on Windows', {skip: process.platform !== 'win32'}, async () => {
   await assert.rejects(within(loadCmd('t/py/x.exe model.py', {cwd: TMP})), /exited with code 1[\s\S]*backslashes/)
-  await assert.rejects(within(loadCmd('no-such-program model.py', {cwd: TMP})), (e: Error) => !/backslashes/.test(e.message))
+  const quiet = (e: Error) => !/backslashes/.test(e.message)
+  await assert.rejects(within(loadCmd('no-such-program model.py', {cwd: TMP})), quiet)
+  await assert.rejects(within(loadCmd('C:/no/such/x.exe model.py', {cwd: TMP})), quiet)
 })

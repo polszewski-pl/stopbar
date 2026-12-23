@@ -27,3 +27,33 @@ test('probe and doctor name a model that the gates do not guard, until a human a
   assert.doesNotMatch(probe('queue.mjs'), /not guarded/)
   assert.match(doctor(), /\[OK +\] probe models +/)
 })
+
+test('with --target-file, the model is the program of --cmd and not the hashed file', t => {
+  const repo = repository(t).worktree('one', 'main')
+  repo.init()
+  mkdirSync(join(repo.cwd, 'models'))
+  repo.write('models/server.probe.mjs', `import {createInterface} from 'node:readline'
+createInterface({input: process.stdin}).on('line', l => {
+  const m = JSON.parse(l)
+  console.log(JSON.stringify(m.op === 'info' ? {name: 's', description: 'd'} : m.op === 'generate' ? {seed: m.seed, actions: ['a']} : {ok: true, steps: 1, cov: {}}))
+})`)
+  const probe = (cmd: string) => repo.ok('probe', '--cmd', cmd, '--target-file', 'app.js', '--runs', '1', '--jobs', '1')
+  const doctor = () => { const r = repo.sb('doctor'); return r.stdout + r.stderr }
+  assert.doesNotMatch(probe('node models/server.probe.mjs'), /not guarded/)
+  assert.match(doctor(), /\[OK +\] probe models/)
+  repo.write('models/server.mjs', readFileSync(join(repo.cwd, 'models', 'server.probe.mjs')))
+  assert.match(probe('node models/server.mjs'), /note: models\/server\.mjs is not guarded/)
+  assert.match(doctor(), /\[WARN\] probe models +models\/server\.mjs/)
+})
+
+test('attest calls a probe that the time limit cut short incomplete', t => {
+  const repo = repository(t).worktree('one', 'main')
+  repo.init()
+  repo.write('slow.probe.mjs', MODEL.replace('run: () => {}', 'run: () => new Promise(r => setTimeout(r, 30))'))
+  assert.equal(repo.sb('probe', '--target', 'slow.probe.mjs', '--runs', '2000', '--jobs', '1', '--max-time', '2').status, 1)
+  const entry = repo.journal().at(-1)!
+  assert.deepEqual([entry.source, entry.ok, entry.complete], ['probe:result', false, false])
+  assert.ok(entry.runs > 0 && entry.runs < 2000)
+  const r = repo.sb('attest', '--format', 'md')
+  assert.match(r.stdout + r.stderr, /- m: INCOMPLETE, \d+ runs/)
+})

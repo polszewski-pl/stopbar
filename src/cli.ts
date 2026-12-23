@@ -65,7 +65,7 @@ Four pillars:
           stateful probing: --target wrapper (default) checks the hooks against the proven kernel on real git
           repositories; --target <file.ts|.mts|.js|.mjs> runs a model of any TS/JS project (defineModel from
           'stopbar/probe', export default or export target). Each kind of failure is shrunk once
-          to repro-<seed>.json in --out. The next run with the same --out replays it first and removes it when it passes.
+          to repro-<seed>.json in --out. The next run with the same --out replays it first, until it passes.
           --cmd: a program in any language (Python, Go, Rust, ...), one process per job, NDJSON on stdin/stdout:
             {"op":"info"} -> {"name","description","mutants"?}   {"op":"generate","seed":N} -> {"seed":N,"actions":[...]}
             {"op":"execute","run":{...},"dir":"...","mutant"?} -> {"ok":true,"steps","cov"} | {"ok":false,"mismatch":{...}}

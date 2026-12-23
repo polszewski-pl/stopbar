@@ -15,6 +15,8 @@ export interface ProbeTarget<R extends ProbeRun> {
   description: string
   /** Names of the mutants `execute` accepts as its third argument (for `stopbar probe --check-mutants`). */
   mutants?: string[]
+  /** Names of the actions `generate` can choose, so that a report can name those that never ran. */
+  actions?: string[]
   generate(seed: number): R
   /** Runs `run` in the empty scratch directory `dir` (against `mutant` if given); never throws for a mismatch, returns it. */
   execute(run: R, dir: string, mutant?: string): Promise<Outcome>
@@ -180,6 +182,7 @@ export function defineModel<S>(spec: ModelSpec<S>): ProbeTarget<ModelRun> & {mut
     name: spec.name,
     description: spec.description,
     mutants: [...mutants.keys()],
+    actions: [...byName.keys()],
     generate(seed: number): ModelRun {
       const r = createRng(seed)
       const n = r.int(minSteps, maxSteps)

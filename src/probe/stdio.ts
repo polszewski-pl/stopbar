@@ -69,7 +69,7 @@ export class CmdClient {
   private stderrTail(): string {
     const t = this.err.trim()
     // cmd.exe reads `t/py/x.exe` as the program `t` with the option `/py/x.exe`
-    const slash = process.platform === 'win32' && this.exited !== null && /^[^\s"'/\\]+\//.test(this.cmd.trim())
+    const slash = process.platform === 'win32' && this.exited !== null && /^(?![A-Za-z]:)[^\s"'/\\]+\//.test(this.cmd.trim())
     return (t ? `; stderr: ${t.length > 600 ? '...' + t.slice(-600) : t}` : '; stderr: (empty)') +
       (slash ? '\nOn Windows, write a relative path to the program with backslashes or in double quotes' : '')
   }

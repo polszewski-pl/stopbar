@@ -2,12 +2,15 @@
 
 ## [1.8.0] (unreleased)
 
-- Report each kind of `probe` failure once, with the number of sequences and their seeds. Before, every failing seed was shrunk and reported on its own. `summary.json` has the groups in `failures`, and `failed` still counts sequences.
-- Keep the reproductions in `--out` until they pass. The next run replays them first. Before, every run deleted the files of the run before. A CI job that shares `--out` between runs now fails until the failure is fixed or the file is removed.
+- Report each kind of `probe` failure once, with the number of sequences, their seeds and the different values behind the same check. Before, every failing seed was shrunk and reported on its own. `summary.json` has the groups in `failures`, and `failed` still counts sequences.
+- Keep the action of a failure while shrinking. Before, a reproduction could end with another action that fails at the same check.
+- Keep the reproductions in `--out` until they pass. The next run replays them first, and a case that passes moves to `fixed/`. Before, every run deleted the files of the run before. A CI job that shares `--out` between runs now fails until the failure is fixed or the file is removed.
 - Add `stopbar probe keep <repro.json> --regressions <dir>`, which moves a case to the permanent regressions.
-- Say why a mutant survived: the lengths of its sequences, the actions that never followed each other and, when the model reports it with `reached`, whether the changed code ran.
-- Add `stopbar probe --max-time <seconds>`. A run that the limit cut short exits 1 as `INCOMPLETE`, and `attest` shows it.
-- Count `*.probe.*` and `*_probe.py` as tests in new setups, so a change to a probe model needs a review. `probe` and `doctor` name a model that `paths.tests` does not cover. The `doctor` warning fails `doctor --strict`.
+- Report a saved case that the target cannot run any more as a failure of that case. Before, it stopped the whole run.
+- Recognize `--regressions` and `--out` as one directory also through a link or another case of the name. Before, the run could delete the regressions.
+- Say why a mutant survived: the lengths of its sequences, the actions that never ran or never followed each other and, when the model reports it with `reached`, whether the changed code ran.
+- Add `stopbar probe --max-time <seconds>`. A run that the limit cut short never passes, and `attest` shows it as `INCOMPLETE`.
+- Count the directory `probes` and `*.probe.*` files as tests in new setups, so a change to a probe model needs a review. `probe` and `doctor` name a model that `paths.tests` does not cover. The `doctor` warning fails `doctor --strict`.
 - Explain on Windows how to write a relative program path in `--cmd`.
 
 ## [1.7.0] (2026-12-23)

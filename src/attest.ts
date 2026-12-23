@@ -172,7 +172,7 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     `| Kernel steps / blocks / commits allowed | ${a.log.kernelSteps} / ${a.log.blocks} / ${a.log.commitsAllowed} |`,
     `| Consistent | ${yn(a.consistent)} |`, '',
     `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${h.carriedFrom ? ` carried from entry ${h.carriedFrom.entry}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${'reason' in h ? ` reason ${JSON.stringify(h.reason)}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
-    `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : p.complete === false && !p.failed ? 'INCOMPLETE' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
+    `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : p.complete === false && !p.failed && !p.mutants?.survived.length ? 'INCOMPLETE' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
       `${p.mutants ? `, mutants ${p.mutants.killed}/${p.mutants.total} killed${p.mutants.survived.length ? ` (survived: ${p.mutants.survived.join(', ')})` : ''}` : ''}` +
       `, at current snapshot: ${yn(p.atCurrentSnapshot)}${p.targetSha256 ? `, target sha256 \`${String(p.targetSha256).slice(0, 16)}\`` : ''} (line ${p.line})`) : ['- none']), '',
     `## Checks`, '', ...a.checks.map((c) => `- [${c.ok ? 'x' : ' '}] ${c.name}: ${c.detail}`), '',

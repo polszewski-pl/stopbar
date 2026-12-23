@@ -6,7 +6,6 @@
 // any language that speaks NDJSON on stdin/stdout (`stopbar probe --cmd "python x_probe.py"`, see stdio.ts).
 // With --check-mutants every mutant the target declares must be caught; a result is recorded in events.jsonl.
 import {spawn} from 'node:child_process'
-import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {registerHooks} from 'node:module'
 import {availableParallelism, tmpdir} from 'node:os'
@@ -16,9 +15,11 @@ import {PKG_ROOT} from '../pkg.ts'
 import {findRepo, snapshot} from '../repo.ts'
 import {appendEvent, paths, readConfig, readState, withLock} from '../store.ts'
 import {unguardedModels} from '../models.ts'
-import {actionName, failureKey, groupFailures, mergeGroups, sameFailure, survivalText, Walk, type WalkReport} from './failures.ts'
+import {closeCase, openCases, readRegression, regressionFiles, samePath, sha, writeCase} from './cases.ts'
+import {actionName, failureKey, groupFailures, mergeGroups, sameFailure, survivalText, type Variant, variantsOf, Walk, type WalkReport} from './failures.ts'
 import type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
 import {CmdClient, commandFile, ProbeError} from './stdio.ts'
+export {keepCase} from './cases.ts'
 
 export type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
 export {ProbeError} from './stdio.ts'
@@ -31,7 +32,6 @@ export const TARGETS: Record<string, () => Promise<ProbeTarget<ProbeRun>>> = {
   },
 }
 
-const sha = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
 
 function isTarget(v: unknown): v is ProbeTarget<ProbeRun> {
   if (!v || typeof v !== 'object') return false
@@ -43,7 +43,8 @@ function isTarget(v: unknown): v is ProbeTarget<ProbeRun> {
 
 /** What the runner drives: a ProbeTarget, or a --cmd target whose generate answers asynchronously and that must be closed. */
 export type Runnable = Omit<ProbeTarget<ProbeRun>, 'generate'> & {generate(seed: number): ProbeRun | Promise<ProbeRun>; close?(): Promise<void>}
-export type Resolved = {t: Runnable; spec: string; file: string | null; sha256: string | null; cmd?: string}
+/** `file` is hashed for the evidence. `model` decides what the probe can find: with --cmd, the program itself. */
+export type Resolved = {t: Runnable; spec: string; file: string | null; model: string | null; sha256: string | null; cmd?: string}
 
 let probeHook = false
 /** `import ... from 'stopbar/probe'` in a target file resolves to this package's SDK, also where no node_modules on the
@@ -60,7 +61,7 @@ function resolveStopbarProbe() {
 /** A name in TARGETS, else a .ts/.mts/.js/.mjs file (absolute, or relative to `cwd`, then to `repo`) that exports a
  *  ProbeTarget as `default` or as `target`. */
 export async function loadTarget(spec: string, cwd = process.cwd(), repo?: string): Promise<Resolved> {
-  if (Object.hasOwn(TARGETS, spec)) return {t: await TARGETS[spec](), spec, file: null, sha256: null}
+  if (Object.hasOwn(TARGETS, spec)) return {t: await TARGETS[spec](), spec, file: null, model: null, sha256: null}
   const cands = isAbsolute(spec) ? [spec] : [resolve(cwd, spec), ...(repo ? [resolve(repo, spec)] : [])]
   const file = cands.find((f) => existsSync(f))
   if (!file) throw new ProbeError(`probe target ${JSON.stringify(spec)} is neither a known target (${Object.keys(TARGETS).join(', ')}) nor an existing file`)
@@ -72,7 +73,7 @@ export async function loadTarget(spec: string, cwd = process.cwd(), repo?: strin
   }
   const t = isTarget(mod?.default) ? mod.default : isTarget(mod?.target) ? mod.target : null
   if (!t) throw new ProbeError(`probe target ${file} has no valid export: export default (or export const target) an object with name, description, generate(seed) and execute(run, dir), e.g. defineModel({...}) from 'stopbar/probe'`)
-  return {t, spec: file, file, sha256: sha(readFileSync(file))}
+  return {t, spec: file, file, model: file, sha256: sha(readFileSync(file))}
 }
 
 /** A --cmd target: asks the program for info (it is started now and again on demand after `close`). `targetFile`
@@ -94,7 +95,7 @@ export async function loadCmd(cmd: string, o: {cwd?: string; repo?: string; targ
     execute: (run, dir, mutant) => c.execute(run, dir, mutant),
     close: () => c.close(),
   }
-  return {t, spec: info.name, file, sha256: file ? sha(readFileSync(file)) : null, cmd}
+  return {t, spec: info.name, file, model: commandFile(cmd, cwd) ?? file, sha256: file ? sha(readFileSync(file)) : null, cmd}
 }
 
 /** Every execute starts in an empty scratch directory. */
@@ -156,12 +157,13 @@ export async function worker(p: Part) {
   } finally { await t?.close?.() }
 }
 
+const CANNOT_REPLAY = 'cannot replay'
 async function share(t: Runnable, p: Part): Promise<unknown[]> {
   const res: unknown[] = []
   const late = () => p.until !== undefined && Date.now() >= p.until
   const clean = (dir: string) => rmSync(dir, {recursive: true, force: true, maxRetries: 5})
   if (p.mutant !== undefined) {
-    const walk = new Walk()
+    const walk = new Walk(t.actions)
     let tried = 0
     for (const seed of p.seeds) {
       if (late()) break
@@ -179,10 +181,17 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
   if (p.shrink) return [await shorten(t, p.seeds[0], p.shrink, join(p.work, `run-${p.seeds[0]}`), late)]
   for (const f of p.regs) {
     if (late()) return res
-    const run = readRegression(f)
-    const dir = join(p.work, `reg-${run.seed}-${process.pid}`)
-    const x = await exec(t, run, dir)
-    res.push({regression: f, seed: run.seed, ...x, ...(x.ok ? {} : {run})})
+    let run: ProbeRun | undefined
+    const dir = join(p.work, `reg-${process.pid}-${res.length}`)
+    try {
+      run = readRegression(f)
+      const x = await exec(t, run, dir)
+      res.push({regression: f, seed: run.seed, ...x, ...(x.ok ? {} : {run})})
+    } catch (e) {
+      // the model changed since: this case fails by name, and the rest still runs
+      if (!(e instanceof ProbeError)) throw e
+      res.push({regression: f, seed: run?.seed ?? 0, run, ok: false, mismatch: {step: -1, action: null, what: CANNOT_REPLAY, expected: 'a sequence that this target can run', actual: e.message}})
+    }
     clean(dir)
   }
   for (const seed of p.seeds) {
@@ -194,13 +203,16 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
   return res
 }
 
-/** The shortest sequence for the failure of one seed, confirmed by one more run. */
+/** The shortest sequence for the failure of one seed, confirmed by one more run. At the time limit, the best one so far. */
 async function shorten(t: Runnable, seed: number, mismatch: Mismatch, dir: string, late: () => boolean): Promise<Shortened> {
-  const run = await t.generate(seed), same = (m: Mismatch) => sameFailure(m, mismatch)
+  const run = await t.generate(seed)
+  let last: Mismatch | undefined // of the last sequence that failed the same way: the shortest one
+  const same = (m: Mismatch) => { if (!sameFailure(m, mismatch)) return false; last = m; return true }
   try {
     const min = await shrink(t, run, dir, mismatch.what, same, late)
+    if (late()) return last ? {seed, minimal: min, minimalMismatch: last, cutShort: true} : {seed, run, unconfirmed: true}
     const again = await exec(t, min, dir)
-    if (!again.ok && same(again.mismatch)) return {seed, minimal: min, minimalMismatch: again.mismatch, ...(late() ? {cutShort: true} : {})}
+    if (!again.ok && same(again.mismatch)) return {seed, minimal: min, minimalMismatch: again.mismatch}
     // Keep the failure, but never advertise a passing or unrelated sequence as its reproduction.
     const original = await exec(t, run, dir)
     return {seed, run, unconfirmed: original.ok || !same(original.mismatch)}
@@ -224,7 +236,9 @@ let workerFiles = 0
 type RunResult = Outcome & {seed: number; regression?: string; run?: ProbeRun}
 type Shortened = {seed: number; run?: ProbeRun; minimal?: ProbeRun; minimalMismatch?: Mismatch; unconfirmed?: boolean; cutShort?: boolean}
 /** One kind of failure in summary.json. `repro`: the file in `out`. */
-type FailureReport = {what: string; action: string; count: number; seeds: number[]; steps: number | null; repro: string | null; unconfirmed?: true}
+type FailureReport = {what: string; action: string; count: number; seeds: number[]; steps: number | null; repro: string | null; unconfirmed?: true
+  /** At most 100 of `variantCount`. */
+  variants: Variant[]; variantCount: number}
 type MutantResult = {mutant: string; killed: true; seed: number; tried: number; mismatch: Mismatch} | {mutant: string; killed: false; tried: number; walk: WalkReport}
 
 function spawnWorker<T extends RunResult | Shortened | MutantResult>(p: Part): Promise<T[]> {
@@ -257,52 +271,6 @@ async function pool<T, U>(xs: T[], jobs: number, f: (x: T) => Promise<U>): Promi
   return out
 }
 
-function readRegression(f: string): ProbeRun {
-  let run: ProbeRun | undefined
-  try { run = JSON.parse(readFileSync(f, 'utf8'))?.run }
-  catch { throw new ProbeError(`cannot read regression JSON: ${f}`) }
-  if (!run || !Array.isArray(run.actions) || !Number.isSafeInteger(run.seed)) {
-    throw new ProbeError(`invalid regression: ${f} (expected run.seed and run.actions)`)
-  }
-  return run
-}
-
-const REPRO = /^repro--?\d+(?:-[a-f0-9]{16})?\.json$/
-type SavedCase = {target?: unknown; targetPath?: unknown}
-/** The reproductions of this target that an earlier run left in `out`. They stay open until they pass. */
-function openCases(out: string, name: string, path: string | null, log: (s: string) => void): string[] {
-  return readdirSync(out).filter((f) => REPRO.test(f)).sort().map((f) => join(out, f)).filter((f) => {
-    let saved: SavedCase
-    try { readRegression(f); saved = JSON.parse(readFileSync(f, 'utf8')) as SavedCase }
-    catch { log(`note: ${f} is no readable case. It was not replayed and stays`); return false }
-    return saved.target === name && (path === null || saved.targetPath === undefined || saved.targetPath === path)
-  })
-}
-
-/** `stopbar probe keep`: a reproduction becomes a permanent regression. */
-export function keepCase(file: string, dir: string): string {
-  if (!existsSync(file)) throw new ProbeError(`no such case: ${file}`)
-  readRegression(file)
-  const text = readFileSync(file)
-  mkdirSync(dir, {recursive: true})
-  let to = join(dir, basename(file))
-  if (existsSync(to) && !readFileSync(to).equals(text)) to = join(dir, basename(file, '.json') + '-' + sha(text).slice(0, 16) + '.json')
-  if (resolve(to) === resolve(file)) throw new ProbeError(`${file} is already in ${dir}`)
-  writeFileSync(to, text)
-  rmSync(file)
-  return `kept as ${to}\nReplay it with every run: --regressions ${dir}`
-}
-
-function regressionFiles(dir: string): string[] {
-  let files: string[]
-  try { files = readdirSync(dir) }
-  catch { throw new ProbeError(`cannot read regression directory: ${dir}`) }
-  const cases = files.filter((f) => f.endsWith('.json') && f !== 'summary.json').sort().map((f) => join(dir, f))
-  if (!cases.length) throw new ProbeError(`no regression cases in ${dir}`)
-  for (const f of cases) readRegression(f)
-  return cases
-}
-
 export async function probe(o: ProbeOptions = {}) {
   const log = o.log ?? ((s: string) => process.stdout.write(s + '\n'))
   const repoDir = o.repo ?? process.cwd()
@@ -312,6 +280,18 @@ export async function probe(o: ProbeOptions = {}) {
   // the main process needs only info from a --cmd target: its process is not kept while the workers run
   await R.t.close?.()
   try { return await probeWith(R, o, log, repoDir) } finally { await R.t.close?.() }
+}
+
+/** The size of a group and how else its sequences failed. */
+function groupText(members: RunResult[], variants: Variant[]): string {
+  const seen = members.filter((m) => m.regression === undefined).map((m) => m.seed)
+  const more = (n: number, shown: number, where = '') => n > shown ? ` and ${n - shown} more${where}` : ''
+  const lines = [`  ${members.length} sequence${members.length > 1 ? 's fail' : ' fails'} at this check${seen.length ? `, seeds ${seen.slice(0, 10).join(', ')}${more(seen.length, 10)}` : ''}`]
+  if (variants.length > 1) {
+    lines.push('  with different values, which can be different bugs:', ...variants.slice(0, 6).map((v) => `    ${v.text}: ${v.count} sequence${v.count > 1 ? 's' : ''}, first seed ${v.seed}`))
+    if (variants.length > 6) lines.push(`   ${more(variants.length, 6, ' in summary.json')}`)
+  }
+  return lines.join('\n')
 }
 
 async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void, repoDir: string) {
@@ -331,11 +311,11 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   if (!regs.length && !seeds.length) throw new ProbeError('no probe cases: specify --runs or a nonempty --regressions directory')
   mkdirSync(work, {recursive: true}); mkdirSync(out, {recursive: true})
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
-  const replayInPlace = regDir !== null && resolve(regDir) === resolve(out)
+  const replayInPlace = regDir !== null && samePath(regDir, out)
   const targetPath = R.file ? relPath(repoDir, R.file) : t.name
   // a failing regression leaves a copy in `out`: the regression itself is replayed, so the copy goes
   const kept = new Set(regs.map((f) => JSON.stringify(readRegression(f))))
-  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, t.name, R.file ? targetPath : null, log).filter((f) => {
+  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: R.file ? targetPath : null, file: R.file, root: rootOf(repoDir)}, log).filter((f) => {
     if (!kept.has(JSON.stringify(readRegression(f)))) return true
     rmSync(f)
     return false
@@ -354,66 +334,70 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
 
   // Saved cases are short already. A new sequence that fails like one of them needs no report of its own.
   const saved = failed.filter((f) => f.regression !== undefined)
-  const known = mergeGroups(saved.map((f) => ({first: f, members: [f], texts: [], minimal: f.run})).filter((g) => open.includes(g.first.regression!)))
-    .concat(saved.filter((f) => !open.includes(f.regression!)).map((f) => ({first: f, members: [f], texts: []})))
+  const known = mergeGroups(saved.map((f) => ({first: f, members: [f], minimal: f.run})).filter((g) => open.includes(g.first.regression!)))
+    .concat(saved.filter((f) => !open.includes(f.regression!)).map((f) => ({first: f, members: [f]})))
   const fresh = groupFailures(failed.filter((f) => f.regression === undefined)).filter((g) => {
     const same = known.find((k) => failureKey(k.first.mismatch) === failureKey(g.first.mismatch))
     same?.members.push(...g.members)
     return !same
   })
   // A failure that comes and goes may not repeat for one sequence: the next shortest ones of the group get a try too.
-  const short = new Map<number, Shortened>()
+  const short = new Map<number, Shortened>(), late = () => until !== undefined && Date.now() >= until
   await pool(fresh, jobs, async (g) => {
+    if (late()) return
     for (const f of g.members.toSorted((a, b) => a.mismatch.step - b.mismatch.step).slice(0, 3)) {
       const [s] = await spawnWorker<Shortened>({...shared, seeds: [f.seed], regs: [], shrink: f.mismatch})
       short.set(f.seed, s)
-      if (s.minimal) g.first = f
-      if (s.minimal || (until !== undefined && Date.now() >= until)) break
+      if (!s.unconfirmed) g.first = f
+      if (!s.unconfirmed || late()) break
     }
   })
   const groups = [...known, ...mergeGroups(fresh.map((g) => ({...g, minimal: short.get(g.first.seed)?.minimal})))]
 
-  const used = new Set<string>()
   const failures: FailureReport[] = []
-  for (const {first: f, members, texts} of groups) {
+  for (const {first: f, members} of groups) {
     const s = f.regression === undefined ? short.get(f.seed) : undefined // a saved case can share its seed with a random run
-    const seen = members.filter((m) => m.regression === undefined).map((m) => m.seed)
     const isOpen = f.regression !== undefined && open.includes(f.regression)
-    const report: FailureReport = {what: f.mismatch.what, action: actionName(f.mismatch.action), count: members.length, seeds: members.map((m) => m.seed), steps: null, repro: null}
+    const m = s?.minimalMismatch ?? f.mismatch, variants = variantsOf(members)
+    const report: FailureReport = {what: m.what, action: actionName(m.action), count: members.length, seeds: members.map((x) => x.seed), steps: null, repro: null,
+      variants: variants.slice(0, 100), variantCount: variants.length}
     failures.push(report)
-    const others = [...(members.length > 1 ? [`  ${members.length} sequences fail this way${seen.length ? `, seeds ${seen.slice(0, 10).join(', ')}${seen.length > 10 ? ` and ${seen.length - 10} more` : ''}` : ''}`] : [`  1 sequence fails this way`]),
-      ...[...new Set(texts)].slice(0, 5).map((x) => `  the same steps also gave: ${x}`)].join('\n')
-    if (f.regression === undefined && s?.unconfirmed) {
+    const about = groupText(members, variants)
+    const title = `FAIL seed ${f.seed}${f.regression === undefined ? '' : isOpen ? ` (open case ${basename(f.regression)})` : ` (regression ${f.regression})`}: ${m.what} at step ${m.step}`
+    if (m.what === CANNOT_REPLAY) {
+      report.repro = basename(f.regression!)
+      log(`FAIL ${isOpen ? 'open case' : 'regression'} (${f.regression}): cannot replay: ${m.actual}\n  The model may have changed since. If the case has no meaning now, delete the file`)
+      continue
+    }
+    if (s?.unconfirmed) {
       report.unconfirmed = true
-      log(`FAIL seed ${f.seed}: ${f.mismatch.what} at step ${f.mismatch.step} (unconfirmed on replay; no reproduction saved)\n${others}`)
+      log(`${title} (unconfirmed on replay; no reproduction saved)\n${about}`)
       continue
     }
     const run = s?.minimal ?? f.run ?? s?.run ?? await t.generate(f.seed)
     report.steps = run.actions.length
-    if (f.regression && (replayInPlace || isOpen)) {
+    const details = `${title} ${JSON.stringify(m.action)}\n  expected ${JSON.stringify(m.expected)}\n  actual   ${JSON.stringify(m.actual)}\n`
+    if (f.regression !== undefined && (replayInPlace || isOpen)) {
       report.repro = basename(f.regression)
-      log(`FAIL seed ${f.seed}: ${f.mismatch.what} at step ${f.mismatch.step} (${isOpen ? 'open case ' + basename(f.regression) : 'regression ' + f.regression})\n  expected ${JSON.stringify(f.mismatch.expected)}\n  actual   ${JSON.stringify(f.mismatch.actual)}\n${others}`)
+      log(details + about)
       continue
     }
-    const plain = `repro-${f.seed}.json`
-    const name = used.has(plain) || replayInPlace || existsSync(join(out, plain)) ? `repro-${f.seed}-${sha(JSON.stringify([f.regression ?? null, run])).slice(0, 16)}.json` : plain
-    used.add(name)
-    report.repro = name
-    const file = join(out, name)
-    writeFileSync(file, JSON.stringify({target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, found: new Date().toISOString(), mismatch: s?.minimalMismatch ?? f.mismatch, run}, null, 1) + '\n')
-    log(`FAIL seed ${f.seed}${f.regression ? ' (regression ' + f.regression + ')' : ''}: ${f.mismatch.what} at step ${f.mismatch.step} ${JSON.stringify(f.mismatch.action)}\n  expected ${JSON.stringify(f.mismatch.expected)}\n  actual   ${JSON.stringify(f.mismatch.actual)}\n` +
-      `  ${s?.cutShort ? 'reproduction, shortened until the time limit' : 'minimal reproduction'} (${run.actions.length} steps): ${file}\n${others}`)
+    report.repro = writeCase(out, f.seed, JSON.stringify([f.regression ?? null, run]),
+      JSON.stringify({target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, found: new Date().toISOString(), mismatch: m, run}, null, 1) + '\n', !replayInPlace)
+    const kind = f.regression !== undefined ? 'reproduction' : !s ? 'reproduction, not shortened because of the time limit'
+      : s.cutShort ? 'reproduction, shortened until the time limit' : s.minimal ? 'minimal reproduction' : 'reproduction, not shortened: no shorter sequence fails every time'
+    log(`${details}  ${kind} (${run.actions.length} steps): ${join(out, report.repro)}\n${about}`)
   }
-  const fixed = results.filter((r) => r.ok && r.regression !== undefined && open.includes(r.regression)).map((r) => r.regression!)
-  for (const f of fixed) { rmSync(f, {force: true}); log(`fixed: the open case ${basename(f)} passes now and was removed`) }
-  const failingOpen = saved.filter((f) => open.includes(f.regression!)).length
+  const replayed = results.filter((r) => r.regression !== undefined && open.includes(r.regression))
+  const fixed = replayed.filter((r) => r.ok).map((r) => r.regression!)
+  for (const f of fixed) log(`fixed: the open case ${basename(f)} passes now and moved to ${closeCase(f)}`)
   const planned = seeds.length + regs.length + open.length
   const ok = results.filter((r): r is RunResult & {ok: true} => r.ok)
   const coverage: Record<string, number> = {}
   for (const r of ok) for (const [k, v] of Object.entries(r.cov)) coverage[k] = (coverage[k] ?? 0) + v
 
   // mutants: only on a passing original; each mutant in its own worker, seeds in order, the first failure kills it
-  let mutants: {total: number; killed: number; survived: string[]; runsPerMutant: number; details: Record<string, unknown>[]} | null = null
+  let mutants: {total: number; killed: number; survived: string[]; unfinished?: string[]; runsPerMutant: number; details: Record<string, unknown>[]} | null = null
   let finished = results.length === planned
   if (o.checkMutants && failed.length) log(`mutants: not checked, the original fails`)
   else if (o.checkMutants && !finished) log(`mutants: not checked, the time limit ended the run`)
@@ -424,39 +408,43 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
       ? {name: r.mutant, status: 'KILLED', seed: r.seed, step: r.mismatch.step, what: r.mismatch.what, action: r.mismatch.action, runs: r.tried}
       : {name: r.mutant, status: r.tried < mutantRuns ? 'UNFINISHED' : 'SURVIVED', runs: r.tried, ...r.walk})
     finished = details.every((d) => d.status !== 'UNFINISHED')
-    const survived = details.filter((d) => d.status !== 'KILLED').map((d) => d.name as string)
-    mutants = {total: details.length, killed: details.length - survived.length, survived, runsPerMutant: mutantRuns, details}
-    for (const d of details) log(d.status === 'KILLED' ? `  mutant ${d.name}: KILLED at seed ${d.seed}, step ${d.step}: ${d.what} ${JSON.stringify(d.action)}` : `  mutant ${d.name}: ${d.status} ${d.runs} runs: ${survivalText(d.runs, d as unknown as WalkReport)}`)
-    log(`MUTANTS ${survived.length ? 'FAIL' : 'PASS'}: ${mutants.killed}/${mutants.total} killed${survived.length ? `; survived: ${survived.join(', ')}` : ''} (up to ${mutantRuns} runs each)`)
+    const named = (status: string) => details.filter((d) => d.status === status).map((d) => d.name as string)
+    const survived = named('SURVIVED'), unfinished = named('UNFINISHED')
+    mutants = {total: details.length, killed: named('KILLED').length, survived, ...(unfinished.length ? {unfinished} : {}), runsPerMutant: mutantRuns, details}
+    for (const d of details) log(d.status === 'KILLED' ? `  mutant ${d.name}: KILLED at seed ${d.seed}, step ${d.step}: ${d.what} ${JSON.stringify(d.action)}`
+      : d.status === 'UNFINISHED' ? `  mutant ${d.name}: UNFINISHED after ${d.runs} of ${mutantRuns} runs (time limit)`
+      : `  mutant ${d.name}: SURVIVED ${d.runs} runs: ${survivalText(d.runs, d as unknown as WalkReport)}`)
+    log(`MUTANTS ${survived.length ? 'FAIL' : unfinished.length ? 'INCOMPLETE' : 'PASS'}: ${mutants.killed}/${mutants.total} killed${survived.length ? `; survived: ${survived.join(', ')}` : ''}${unfinished.length ? `; unfinished: ${unfinished.join(', ')}` : ''} (up to ${mutantRuns} runs each)`)
   }
 
   // a run that the time limit cut short proves less than a full one, so it never passes
-  const passOk = finished && failed.length === 0 && (!mutants || mutants.survived.length === 0)
-  const summary = {target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, targetSha256: R.sha256, ok: passOk, complete: finished, runs: seeds.length, regressions: regs.length,
+  const failedAny = failed.length > 0 || !!mutants?.survived.length, passOk = finished && !failedAny
+  const ran = {seeds: results.filter((r) => r.regression === undefined).length, regs: results.filter((r) => r.regression !== undefined).length - replayed.length}
+  const summary = {target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, targetSha256: R.sha256, ok: passOk, complete: finished, runs: ran.seeds, regressions: ran.regs,
     passed: results.filter((r) => r.ok).length, failed: failed.length, unconfirmed: failures.filter((x) => x.unconfirmed).reduce((n, x) => n + x.count, 0), failures,
-    ...(open.length ? {open: {replayed: open.length, failing: failingOpen, fixed: fixed.length}} : {}),
-    steps: ok.reduce((s, r) => s + r.steps, 0), hookCalls: ok.reduce((s, r) => s + (r.hooks ?? 0), 0), seeds: seeds.length ? `${seed0}..${seed0 + seeds.length - 1}` : '-',
+    ...(open.length ? {open: {replayed: replayed.length, failing: replayed.length - fixed.length, fixed: fixed.length}} : {}),
+    steps: ok.reduce((s, r) => s + r.steps, 0), hookCalls: ok.reduce((s, r) => s + (r.hooks ?? 0), 0), seeds: seeds.length ? `${seed0}..${seed0 + seeds.length - 1}${ran.seeds < seeds.length ? ' (not all)' : ''}` : '-',
     jobs, seconds: Math.round((Date.now() - t0) / 1000), coverage, ...(mutants ? {mutants} : {})}
   const summaryFile = join(out, 'summary.json'), summaryText = JSON.stringify(summary, null, 1) + '\n'
   writeFileSync(summaryFile, summaryText)
-  log(`PROBE ${passOk ? 'PASS' : finished || failed.length ? 'FAIL' : 'INCOMPLETE'}: ${summary.passed}/${planned} sequences (${summary.runs} random, ${summary.regressions} regression${open.length ? `, ${open.length} open` : ''})${finished ? '' : `, ended by --max-time ${o.maxTime}`}, ` +
+  log(`PROBE ${passOk ? 'PASS' : failedAny ? 'FAIL' : 'INCOMPLETE'}: ${summary.passed}/${planned} sequences (${summary.runs} random, ${summary.regressions} regression${open.length ? `, ${open.length} open` : ''})${finished ? '' : `, ended by --max-time ${o.maxTime}`}, ` +
     `${summary.steps} steps${summary.hookCalls ? `, ${summary.hookCalls} hook calls` : ''}, ${summary.seconds} s, ${jobs} jobs\n  coverage ${JSON.stringify(coverage)}\n  summary ${summaryFile}`)
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
 
-  if (R.file && unguardedModels(repoDir, [targetPath]).length) {
-    log(`note: ${targetPath} is not guarded: an agent can weaken this model without a review. A human adds it to paths.tests in config.json`)
+  const modelPath = R.model ? relPath(repoDir, R.model) : null
+  if (modelPath && unguardedModels(repoDir, [modelPath]).length) {
+    log(`note: ${modelPath} is not guarded: an agent can weaken this model without a review. A human adds it to paths.tests in config.json`)
   }
-  const recorded = o.record === false ? null : record(repoDir, {target: t.name, targetPath, ...cmdField, targetSha256: R.sha256, runs: summary.runs, regressions: summary.regressions,
+  const recorded = o.record === false ? null : record(repoDir, {target: t.name, targetPath, ...(modelPath && modelPath !== targetPath ? {modelPath} : {}), ...cmdField, targetSha256: R.sha256, runs: summary.runs, regressions: summary.regressions,
     passed: summary.passed, failed: summary.failed, steps: summary.steps, ok: passOk, ...(finished ? {} : {complete: false}), kinds: failures.length, mutants: mutants ? {killed: mutants.killed, total: mutants.total, survived: mutants.survived} : null,
     summarySha256: sha(summaryText)})
   if (recorded) log(`recorded probe:result in ${recorded}`)
   return {ok: passOk, summary, recorded}
 }
 
+const rootOf = (dir: string) => { try { return findRepo(dir).root } catch { return dir /* not a git repository */ } }
 const relPath = (repoDir: string, file: string) => {
-  let root = repoDir
-  try { root = findRepo(repoDir).root } catch { /* not a git repository */ }
-  return relative(root, file).replace(/\\/g, '/') || file
+  return relative(rootOf(repoDir), file).replace(/\\/g, '/') || file
 }
 
 /** Appends `probe:result` to events.jsonl if `dir` is in a repository with a valid Stopbar config and state. No `req`:

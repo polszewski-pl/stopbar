@@ -45,9 +45,13 @@ export default defineModel<{q: BoundedQueue<number>; model: number[]}>({
 ### One report per kind of failure
 
 PROBE groups the failing sequences by the check (`what`) and the action. Exceptions also differ by the first line of
-their text, without numbers. Only the shortest sequence of a group is shrunk. After that, groups with the same check
-and the same order of actions become one report, which also shows the other error texts. The report gives the number of
-sequences and their seeds, and `summary.json` has them in `failures`. `failed` still counts sequences.
+their text, without numbers. Only the shortest sequence of a group is shrunk, and it keeps failing at the same check
+after the same action (a named invariant can fail after any action). After that, groups with the same check and the
+same order of actions become one report.
+
+The report gives the number of sequences and their first seeds. Two bugs can fail at the same check, so it also lists
+the different values, each with a seed that shows it (`--seed <n> --runs 1`). `summary.json` has all of this in
+`failures`, with up to 100 values per group. `failed` still counts sequences.
 
 A failure that does not repeat counts toward `unconfirmed` and fails the run. PROBE tries up to three sequences of the
 group and saves no reproduction when none of them repeats.
@@ -55,8 +59,13 @@ group and saves no reproduction when none of them repeats.
 ### Cases stay open until they pass
 
 The next run with the same `--out` first replays the `repro-*.json` files of this target. A case that still fails
-fails the run and stays. A case that passes is removed, and the output says so. Files of other targets and files that
-PROBE cannot read stay untouched. `--regressions-only` skips the open cases.
+fails the run and stays. A case that passes moves to `fixed/` in `--out`, because one pass of an unstable system proves
+little. A case that the target can no longer run fails by name. Delete the file if it has no meaning now.
+
+A case belongs to the target by its name and by the path of its model. It is also replayed when that path is gone,
+after a rename for example. PROBE names a case of another model with the same name and leaves it alone, as it does with
+files that it cannot read. `--regressions-only` skips the open cases. Do not start two runs with the same `--out` at the
+same time.
 
 To keep a case for good, move it to the regressions:
 
@@ -69,8 +78,9 @@ valid case. PROBE ignores `summary.json` there and reports malformed JSON. A run
 
 ### Why a mutant survived
 
-For each survivor the output shows the lengths of its sequences and the actions that never followed each other. A
-mutant can also report that its changed code ran. Here the damaged queue takes a callback for that:
+For each survivor the output shows the lengths of its sequences, the actions that never ran and the actions that never
+followed each other. A mutant can also report that its changed code ran. Here the damaged queue takes a callback for
+that:
 
 ```ts
 mutants: {M1_dropCap: ({reached}) => ({q: new BoundedQueue<number>(4, {checkCap: false, onDrop: reached}), model: []})}
@@ -87,15 +97,17 @@ mutants: {M1_dropCap: ({reached}) => ({q: new BoundedQueue<number>(4, {checkCap:
 Reduce `--runs` before you reduce `maxSteps`. Many short sequences miss a failure that needs several steps in a row,
 and one long sequence can reach it.
 
-`--max-time <seconds>` starts no sequence after the limit, so a run ends at most one sequence later. One sequence that
-hangs is not interrupted (`--cmd-timeout` does that for `--cmd`). A run that the limit cut short is `INCOMPLETE`: it
-exits 1, and `summary.json` and `attest` say that it did not finish.
+`--max-time <seconds>` starts no sequence after the limit. What runs at that moment may finish, and a failure that is
+not shortened yet is saved as it is. A sequence that hangs is not interrupted (`--cmd-timeout` does that for `--cmd`).
+A run that the limit cut short never passes. Without a failure it is `INCOMPLETE`: it exits 1, and `summary.json` and
+`attest` say that it did not finish. `runs` then counts only the sequences that ran.
 
 ### Who may change the model
 
 A weaker model finds less, so a change to it needs the review that a changed test needs. Since 1.8.0, `stopbar init`
-counts `*.probe.*` and `*_probe.py` as tests. For a model with another name, and for a setup from an older release, a
-human adds the pattern to `paths.tests` in `config.json`. `probe` and `doctor` name a model that is not covered.
+counts the directory `probes` and files named `*.probe.*` as tests. For a model in another place, and for a setup from an
+older release, a human adds the pattern to `paths.tests` in `config.json`. `probe` and `doctor` name a model that is not
+covered. With `--cmd`, the model is the first file in the command, else the `--target-file`.
 
 A complete example with two mutants: [`examples/bounded-queue.probe.ts`](../examples/bounded-queue.probe.ts)
 (`stopbar probe --target examples/bounded-queue.probe.ts --check-mutants`). TypeScript files need Node's type
@@ -120,6 +132,8 @@ per line on stdout (NDJSON):
 | `{"op":"execute","run":{"seed":123,"actions":[...]},"dir":"<scratch dir>","mutant":"M1"}` | `{"ok":true,"steps":N,"cov":{"push":3}}` (optional with a mutant: `"reached":true`) or `{"ok":false,"mismatch":{"step":2,"action":{...},"what":"...","expected":...,"actual":...}}` |
 
 - `mutant` is sent only with `--check-mutants`. `dir` is an empty scratch directory for each execution.
+- The name of an action is its field `t`, `op`, `type`, `kind`, `action` or `name`, or the first word of a string. PROBE
+  groups failures by it.
 - Any answer can be `{"error":"<text>"}`. stdout is for the protocol only: print logs to stderr.
 - An exception of the code under test is a finding: catch it in `execute` and answer with a mismatch (the
   templates do this). A process that exits, closes stdout, prints a line that is not JSON or gives no answer within
