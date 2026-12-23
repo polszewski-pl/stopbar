@@ -23,6 +23,18 @@ export function isRepoRoot(root: string, dir: string): boolean {
   try { return real(root) === real(dir) } catch { return false }
 }
 
+/** Does `dir` write the root `root` the same way, or the way the file system spells it? Text only, so that no other name of
+ *  the directory counts: Node and Git Bash disagree about `repo.`, `repo::$INDEX_ALLOCATION` and letters that differ only
+ *  outside ASCII. On Windows the separator and the case of ASCII letters are free (since 1.8.1). */
+export function namesRoot(root: string, dir: string): boolean {
+  const win = process.platform === 'win32'
+  const text = (p: string) => {
+    const s = win ? nativePath(p).replace(/\\/g, '/').replace(/[A-Z]/g, (c) => c.toLowerCase()) : p
+    return s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s
+  }
+  try { return [root, realpathSync.native(root)].some((r) => text(r) === text(dir)) } catch { return false }
+}
+
 /** Walks up from `cwd` to the first directory with `.git` (a directory, or a file `gitdir: ...` for worktrees and
  *  submodules). Pure file system: no git process in PreToolUse. */
 export function findRepo(cwd: string): Repo {

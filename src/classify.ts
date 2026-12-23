@@ -513,6 +513,18 @@ export function commitInput(part: string, paths: Paths, shell: 'bash' | 'powersh
   return null
 }
 
+/** `cd <directory> && <rest>` as bash runs it, or null. The directory is one literal absolute word: no expansion, no `~`
+ *  and no option. A relative one is refused, because bash looks a bare name up in CDPATH and a client can report the
+ *  directory after the `cd` with the result. Git Bash reads only `/<letter>/` as a drive and looks `/tmp`, `/Users` or
+ *  `/c/../tmp` up in its own tree, Node on the current drive. */
+const CD_PREFIX = /^[ \t]*cd[ \t]+(?:'([^'\n]+)'|"((?:[^"$`\\!\n]|\\(?!["$`\\!\n]))+)"|([\w./:@%+,=-]+))[ \t]*&&[ \t]*(?=\S)([^]*)$/
+export function leadingCd(cmd: string, windows: boolean): {dir: string; rest: string} | null {
+  const m = CD_PREFIX.exec(cmd)
+  const dir = m?.[1] ?? m?.[2] ?? m?.[3]
+  if (!m || !dir || !(windows ? /^(?:[a-zA-Z]:[\\/]|\/[a-zA-Z](?:\/|$))/ : /^\//).test(dir)) return null
+  return dir.split(/[\\/]/).includes('..') ? null : {dir, rest: m[4]}
+}
+
 export type BashKind =
   | {kind: 'build'} | {kind: 'fulltest'}
   // `via`: the command writes a commit through cherry-pick, merge, revert, am or commit-tree (absent for git commit / push);

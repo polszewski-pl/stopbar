@@ -1,6 +1,6 @@
 // config.json: gate commands, limits and path patterns. Lives in <git-dir>/stopbar/, out of the agent's reach.
 import {hasChain} from './classify.ts'
-import {globToRegExp} from './glob.ts'
+import {globToRegExp, matchAny} from './glob.ts'
 
 export type Paths = {tests: string[]; testConfig: string[]; secrets: string[]}
 export type Config = {
@@ -34,7 +34,7 @@ export const DEFAULT_CLI = 'npx --no-install stopbar'
 const TEST_COMMON = ['**/tests/**', '**/test/**', '**/__tests__/**', 'scripts/*test*',
   'probes/**', '**/*.probe.*'] // the models that `stopbar probe init` writes
 const TEST_JS = ['**/*.test.*', '**/*.spec.*', '**/e2e/**']
-const TEST_PY = ['**/test_*.py', '**/*_test.py']
+const TEST_PY = ['**/test_*.py', '**/*_test.py', '**/test.py', '**/tests.py']
 const TEST_OTHER = ['**/*_test.go', '**/*_test.rs', '**/*Test.java', '**/*Tests.cs']
 
 // the git hook managers (Husky, Lefthook): a change made outside the agent hooks still taints (defense in depth)
@@ -139,6 +139,12 @@ export function isSafeRef(ref: string): boolean {
   return ref.length > 0 && !ref.startsWith('-') && !ref.includes('..') && !ref.endsWith('.') && !ref.endsWith('/') && /^[A-Za-z0-9._/@^~-]+$/.test(ref)
 }
 
+/** The script files that a gate command names (`python test.py`, `bash ./check.sh`), relative to the repository. */
+export function commandFiles(cmd: string): string[] {
+  return [...cmd.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => (m[1] ?? m[2] ?? m[3]).replace(/\\/g, '/').replace(/^\.\//, ''))
+    .filter((w) => /^[\w.@-][\w ./@-]*\.(?:py|sh|bash|ps1|cmd|bat|rb|pl|php|lua|[cm]?[jt]s)$/.test(w) && !w.split('/').includes('..'))
+}
+
 export function makeConfig(a: {buildCmd: string; fullTestCmd: string; profile?: string; maxRetries?: number; cap?: number; costPerCall?: number; baseRef?: string
   cliCmd?: string; stopGate?: string; requireRun?: boolean; requireDigest?: boolean; safeTools?: string[]}): Config {
   const profile = a.profile ?? 'default'
@@ -149,7 +155,7 @@ export function makeConfig(a: {buildCmd: string; fullTestCmd: string; profile?: 
   return validateConfig({
     version: 1, profile, buildCmd: a.buildCmd.trim(), fullTestCmd: a.fullTestCmd.trim(),
     maxRetries: a.maxRetries ?? DEFAULTS.maxRetries, cap: a.cap ?? DEFAULTS.cap, costPerCall: a.costPerCall ?? DEFAULTS.costPerCall,
-    paths: {tests: [...paths.tests], testConfig: [...paths.testConfig], secrets: [...paths.secrets]},
+    paths: {tests: [...paths.tests, ...commandFiles(a.fullTestCmd).filter((f) => !matchAny(f, [...paths.tests, ...paths.testConfig])).map((f) => `/${f}`)], testConfig: [...paths.testConfig], secrets: [...paths.secrets]},
     safeTools: [...(a.safeTools ?? DEFAULT_SAFE_TOOLS)],
     ...(baseRef && baseRef !== 'HEAD' ? {baseRef} : {}),
     ...(cliCmd !== undefined ? {cliCmd} : {}),

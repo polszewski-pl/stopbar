@@ -102,7 +102,8 @@ There is no proof for them.
 
 - **Gates by exact command, never in the background.** Only the exact configured `buildCmd` and `fullTestCmd`, alone and
   in the foreground, count as gate runs. With `;`, `&&`, `||`, `|`, a redirection or `$(...)`, the command is blocked
-  before it runs, because operators hide its exit status. With `run_in_background: true`, the command is blocked before
+  before it runs, because operators hide its exit status. One prefix is allowed since 1.8.1, see "The `cd` prefix"
+  below. With `run_in_background: true`, the command is blocked before
   it runs, and any `PostToolUse` carrying `backgroundTaskId` is ignored (never recorded as a pass), because a client
   sends that `PostToolUse` when the background process starts, before it exits (**[teza]** for 1.3.0: the 1.1.1 entry of
   CHANGELOG.md describes it for Claude Code; no live session of 1.3.0 has shown it). Since 1.3.0 the same holds for a
@@ -222,6 +223,14 @@ There is no proof for them.
   `git commit`, `git push` (agent hooks and git hooks) and a green `stopbar attest` still need green gates and no
   unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see "Other commit
   paths" below); a later `git push` does.
+- **The `cd` prefix.** Since 1.8.1, `cd <directory> && <command>` in Bash is read as `<command>` alone in the repository
+  root when the path is written as that root and the command is one `git commit`, `git push`, build or full test command. `&&`
+  returns the exit status of the command after a successful `cd`. The directory must be one literal
+  absolute path: no expansion, no `~`, no option and no `..`. A relative path is refused, because bash looks a bare name up in
+  `CDPATH` and a client can report the directory after the `cd`. On Windows a path such as `/tmp` is refused too, because
+  Git Bash and Node resolve it differently; `C:/...` and `/c/...` work. The path must match the root as text, with only the
+  separator, the case of ASCII letters (both on Windows) and one final slash free. Another name of the same directory, such as a link, is refused. Self-protection then reads the command without
+  the prefix. Any other prefix or chain is refused as before, also in PowerShell.
 - **Commits.** `git commit` and `git push` must be one command without operators, also with git global options before
   the subcommand (since 1.3.0 an option value with quoted spaces, `git -c user.name="A B" commit`, is one word; before,
   it hid the subcommand). The one allowed form of command substitution is the quoted heredoc that Claude Code writes:
@@ -334,7 +343,9 @@ There is no proof for them.
   E2E suite checks `safeTools: ["*"]`). Keep the globs narrow: a broad glob such as `mcp__*` lets every MCP tool
   through while halted and after a secret read.
 - **`requireRun`.** With `config.requireRun: true`, a build or full test run counts only through `stopbar run
-  build|test`; the same command from the agent's shell is recorded neither as a pass nor as a failure.
+  build|test`; the same command from the agent's shell is recorded neither as a pass nor as a failure. Since 1.8.1 a chain
+  that contains the command runs as an ordinary shell command. It never passes a gate, and a failing test runner in it
+  counts like any failing partial test.
 - **One kernel for every agent.** An adapter per client (Claude Code, Cursor, Codex CLI, Gemini CLI, Antigravity CLI)
   translates the hook payload into one internal event and the decision into the client's output protocol. The
   adapters are wrapper code: the E2E suite runs each with payloads in the client's published schema.
