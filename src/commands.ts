@@ -1,6 +1,7 @@
 // Human commands: init, upgrade, status, approve-tests, approve-shell, clear-secret, resume, reset. The agent cannot run them
 // through its shell (classify.ts protectedCommand) and cannot edit their files (protectedPath).
-import {approvedChanges, reviewIssue, testReview} from './review-tests.ts'
+import {randomBytes} from 'node:crypto'
+import {approvedChanges, approveHint, listed, reviewedChanges, reviewProblem, reviewUnavailable, testReview, withLineCounts} from './review-tests.ts'
 import {githubSummary, recovery} from './recovery.ts'
 import {cpSync, existsSync, mkdirSync, rmSync} from 'node:fs'
 import {join} from 'node:path'
@@ -9,7 +10,7 @@ import {gatesWithoutResult, missingResult} from './outcomes.ts'
 import {activePin, CLAUDE_POST_MATCHER, claudeHooks, hookCommand, installHooks, parseTargets, PINNED_CLI, type Target} from './integrations.ts'
 import {cliOf, type Config, ConfigError, DEFAULT_SAFE_TOOLS, makeConfig, PROFILES} from './config.ts'
 import {decode, initKernel, kstep, MACHINE, type Req} from './engine.ts'
-import {classifyChanges, commitVerdict, openRuns, runsAfterReset, whyBlocked} from './hook.ts'
+import {classifyChanges, commitVerdict, needReview, openRuns, pendingTests, runsAfterReset} from './hook.ts'
 import {CODE_PARTS, PKG_ROOT} from './pkg.ts'
 import {changesSinceRef, findRepo, forgetSnapshots, hasRefTree, markCounted, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, KERNEL_VERSION, paths, readAnyState, readConfig, readEvents, readState, type Saved, type SavedV2, validateState, VERSION, withLock, writeConfig, writeState} from './store.ts'
@@ -36,7 +37,7 @@ const DIRTY_TEST_STEP: Req = {op: 'EDIT_TEST', suspicious: true, cost: 0}
 function dirtyTests(r: Repo, cfg: Config, snap: Snap): Dirty {
   const ref = cfg.baseRef ?? 'HEAD'
   const cls = classifyChanges(r, cfg, changesSinceRef(r, ref, snap.entries), snap.entries)
-  return {ref, suspicious: cls.suspicious, files: cls.why.filter((w) => !w.startsWith('new test') && !w.endsWith('(same as base ref)'))}
+  return {ref, suspicious: cls.suspicious, files: needReview(cls.why)}
 }
 function prepareSession(r: Repo, cfg: Config) {
   const {s, snap} = freshWithSnap(r, cfg)
@@ -51,8 +52,10 @@ function recordDirtyTests(r: Repo, s: Saved, d: Dirty, source: string): string[]
   appendEvent(r, {source, req: DIRTY_TEST_STEP, decision: a.decision, halted: a.halted, testsTainted: a.testsTainted,
     secretTainted: a.secretTainted, shellToken: a.shellToken, treeRev: a.treeRev, suspRev: a.suspRev, buildOkRev: a.buildOkRev, testsOkRev: a.testsOkRev,
     spent: a.spent, capNow: a.capNow, testFails: a.testFails, buildFails: a.buildFails, commitExecuted: a.commitExecuted, ref: d.ref, changes: d.files})
-  return [`WARN: uncommitted test or test-config changes against ${d.ref}: ${d.files.join(', ')}`,
-    `  the session starts with testsTainted = true (suspicious revision ${a.suspRev}); a commit stays blocked until a human reviews them and runs \`stopbar approve-tests\``]
+  // with a base ref the change can be committed already, as in a branch that starts from a reviewed one
+  return [`WARN: ${d.ref === 'HEAD' ? 'uncommitted ' : ''}test or test-config changes against ${d.ref}: ${d.files.join(', ')}`,
+    `  the session starts with testsTainted = true (suspicious revision ${a.suspRev}); a commit stays blocked until a human reviews them: ${approveHint(a.suspRev)}`,
+    ...(d.ref === 'HEAD' ? [] : ['  if a reviewer approved exactly these changes by digest in another worktree of this clone: `stopbar approve-tests --from <that worktree>`'])]
 }
 
 function humanStep(r: Repo, s: Saved, req: Req, source: string, extra: Record<string, unknown> = {}) {
@@ -62,6 +65,27 @@ function humanStep(r: Repo, s: Saved, req: Req, source: string, extra: Record<st
     secretTainted: after.secretTainted, shellToken: after.shellToken, treeRev: after.treeRev, suspRev: after.suspRev, spent: after.spent, capNow: after.capNow,
     testFails: after.testFails, buildFails: after.buildFails, ...extra})
   return after
+}
+
+/** The human approval step. `keep` saves in the state what it covered, only when the kernel allows it. */
+function approveStep(r: Repo, s: Saved, rev: number, extra: Record<string, unknown>, keep: () => void): Out {
+  const after = humanStep(r, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests', extra)
+  if (after.decision !== 'ALLOW') {
+    return {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current suspicious revision ${after.suspRev}`}
+  }
+  keep()
+  return {code: 0, msg: `approved: test changes up to suspicious revision ${rev}; tainted=${after.testsTainted}`}
+}
+/** Approves the counted comparison of `report` and writes the state. The caller holds the lock and checked the digest. */
+export function bindApproval(r: Repo, s: Saved, report: ReturnType<typeof testReview>, extra: Record<string, unknown> = {}): Out {
+  const {digest, protectedHash, tree, reviewRevision} = report
+  s.epoch ??= randomBytes(32).toString('hex')
+  const res = approveStep(r, s, reviewRevision, {reviewDigest: digest, reviewTree: tree, epoch: s.epoch, ...extra}, () => {
+    s.review = {digest, protectedHash, tree, changes: reviewedChanges(report)}
+    delete s.approvedChanges
+  })
+  writeState(r, s)
+  return res
 }
 
 /** Kernel version 2 (1.2.x) -> 3: every field of 1.2.x is kept but the ghost gMaxSusp (gone); suspRev, gSuspRev and the
@@ -115,7 +139,7 @@ export function init(o: Opts): Out {
   let cfg: Config
   try {
     cfg = makeConfig({buildCmd, fullTestCmd, profile: o.get('profile'), maxRetries: o.int('max-retries', 3), cap: o.int('cap', 500), costPerCall: o.int('cost', 1), baseRef: o.get('base-ref'),
-      cliCmd: o.get('cli'), stopGate: o.get('stop-gate'), requireRun: o.has('require-run'), safeTools})
+      cliCmd: o.get('cli'), stopGate: o.get('stop-gate'), requireRun: o.has('require-run'), requireDigest: o.has('require-digest'), safeTools})
   } catch (e) { if (e instanceof ConfigError) return {code: 1, msg: e.message}; throw e }
   if (existsSync(paths(repo).config) && !o.has('force')) return {code: 1, msg: `already initialised (${paths(repo).config}); use --force to replace config and state`}
   const pin = !o.has('no-pin')
@@ -227,7 +251,18 @@ export function secretReason(repo: Repo): {text: string; pattern?: string; path?
   return {text: `matched ${pattern} (${path}) in ${tool} at rev ${hit.treeRev}`, pattern, path, tool, revision: hit.treeRev}
 }
 
-const commitFields = (repo: Repo, s: Saved, cfg: Config, now: Snap, unrecorded: Gate[]) => { const c = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded)); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
+/** The commit verdict for a person: with the test changes that wait for a review and are not counted yet. */
+function verdictNow(repo: Repo, s: Saved, cfg: Config, now: Snap, unrecorded: Gate[]) {
+  let review = reviewProblem(repo, cfg, s, now)
+  if (!review && !decode(s.kernel).testsTainted) {
+    try {
+      const pending = pendingTests(repo, cfg, s, now)
+      if (pending.length) review = `changed tests or test config (${listed(pending)}) need a human review after a gate run counts them`
+    } catch { review = reviewUnavailable(cfg) }
+  }
+  return commitVerdict(s, cfg, now.id, [review, missingResult(unrecorded)].filter(Boolean).join('; '))
+}
+const commitFields = (repo: Repo, s: Saved, cfg: Config, now: Snap, unrecorded: Gate[]) => { const c = verdictNow(repo, s, cfg, now, unrecorded); return {commitAllowedNow: c.allowed, ...(c.why ? {commitBlockedBy: c.why} : {})} }
 
 /** `now`: the working tree as it is now. A change no hook has counted yet (now.id !== s.snapshot) keeps a commit blocked
  *  at the next hook (pre:commit-sync), so status never says `allowed` then. */
@@ -235,11 +270,12 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
   const v = decode(s.kernel)
   const open = openRuns(s)
   const yn = (b: boolean) => (b ? 'yes' : 'no')
+  const uncounted = now.id !== s.snapshot
   const ok = (rev: number, g: Gate) => (open.includes(g) ? `not confirmed: the run started at revision ${v.treeRev} has no saved result`
     : unrecorded.includes(g) ? 'no recorded result in the event log; run it again'
-    : rev === v.treeRev ? `ok at revision ${rev}` : 'not at the current revision')
-  const uncounted = now.id !== s.snapshot
-  const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded))
+    : rev !== v.treeRev ? 'not at the current revision'
+    : uncounted ? `stale: passed at revision ${rev}, before the current changes` : `ok at revision ${rev}`)
+  const verdict = verdictNow(repo, s, cfg, now, unrecorded)
   const commit = verdict.allowed ? 'allowed' : `blocked: ${verdict.why}`
   return [
     `Stopbar ${VERSION}   repo ${repo.root}`,
@@ -247,12 +283,13 @@ function statusText(repo: Repo, cfg: Config, s: Saved, now: Snap, differs: boole
     ...(uncounted ? [`           working tree has uncounted changes since revision ${v.treeRev}; gates will be re-checked on the next hook`] : []),
     `build      ${ok(v.buildOkRev, 'build')}      (${cfg.buildCmd})`,
     `full tests ${ok(v.testsOkRev, 'test')}      (${cfg.fullTestCmd})`,
-    `tainted    ${v.testsTainted ? `yes (suspicious revision ${v.suspRev}: \`stopbar approve-tests --rev ${v.suspRev}\` after a review)` : 'no'}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
-    ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\` (or \`stopbar approve-tests\`)`] : []),
+    `tainted    ${v.testsTainted ? `yes (suspicious revision ${v.suspRev}: a human must review the changes)` : 'no'}   secret read ${v.secretTainted ? `yes (${secretReason(repo)?.text ?? 'reason not in the event log'})` : 'no'}   shell approval held ${yn(v.shellToken)}`,
+    ...(differs === false ? [`note: no existing test or test-config file currently differs from ${cfg.baseRef}; if ${cfg.baseRef} advanced after the previous task, a human can run \`stopbar reset\`, or \`stopbar review-tests\` and \`stopbar approve-tests\` with \`--rev\` and \`--digest\` from that report`] : []),
     `session    ${v.halted ? 'HALTED' : 'running'}   spent ${v.spent}/${v.capNow}   test failures ${v.testFails}/${s.params.maxRetries}   build failures ${v.buildFails}/${s.params.maxRetries}`,
     `commit     ${commit}`,
     `stop gate  ${cfg.stopGate ?? 'block'}${cfg.stopGate === 'warn' ? '   (Stop only warns; git commit and git push stay blocked until the gates pass)' : ''}`,
     ...(cfg.requireRun ? ['requireRun true   (the build and full test gates count only through stopbar run build|test)'] : []),
+    ...(cfg.requireDigest ? ['requireDigest true   (approve-tests needs --digest from stopbar review-tests)'] : []),
     ...(torn ? [`event log  ${torn} torn line(s) kept as they are (see stopbar doctor)`] : []),
   ].join('\n')
 }
@@ -280,7 +317,7 @@ export function human(cmd: string, o: Opts): Out {
     const s = readState(repo)
     if (cmd === 'review-tests') {
       const report = testReview(repo, cfg, snapshot(repo, {fresh: true}), s.snapshot, decode(s.kernel).suspRev)
-      return {code: 0, msg: JSON.stringify(report, null, o.has('json') ? undefined : 2)}
+      return {code: 0, msg: JSON.stringify(withLineCounts(repo, report), null, o.has('json') ? undefined : 2)}
     }
     if (cmd === 'status') {
       if (o.has('agent') || o.has('github-summary')) {
@@ -307,8 +344,6 @@ export function human(cmd: string, o: Opts): Out {
       // edits. An approval stays valid after code edits and is void after the next suspicious edit.
       const cur = decode(s.kernel)
       const rev = o.int('rev', cur.suspRev)
-      let binding: Saved['review']
-      let reviewTree: string | undefined
       if (o.has('digest')) {
         const digest = o.get('digest')
         if (!o.get('rev') || !digest || !/^[0-9a-f]{64}$/.test(digest)) return {code: 1, msg: 'review requires --rev and --digest from review-tests'}
@@ -316,22 +351,14 @@ export function human(cmd: string, o: Opts): Out {
         if (!report.counted || rev !== report.reviewRevision || report.digest !== digest) {
           return {code: 1, msg: 'review is stale or uncounted. Verify the current tree and review again.'}
         }
-        binding = {digest, protectedHash: report.protectedHash}
-        reviewTree = report.tree
+        return bindApproval(repo, s, report)
       }
+      if (cfg.requireDigest) return {code: 1, msg: `refused: this repository requires --digest (config.requireDigest): ${approveHint(cur.suspRev)}`}
       // An approval by revision alone keeps the changes it covered, so a later move of the base cannot widen it.
-      let covered: string[] | undefined
-      if (!binding) {
-        try { covered = approvedChanges(repo, cfg, snapshot(repo, {fresh: true})) }
-        catch { return {code: 1, msg: 'refused: the protected files cannot be compared with the base. Check the base ref and try again.'} }
-      }
-      const after = humanStep(repo, s, {op: 'APPROVE_TESTS', approveRev: rev}, 'human:approve-tests',
-        binding ? {reviewDigest: binding.digest, reviewTree} : {})
-      if (after.decision === 'ALLOW') {
-        if (binding) { s.review = binding; delete s.approvedChanges } else s.approvedChanges = covered
-      }
-      res = after.decision === 'ALLOW' ? {code: 0, msg: `approved: test changes up to suspicious revision ${rev}; tainted=${after.testsTainted}`}
-        : {code: 1, msg: after.halted ? 'refused: the session is halted; run `stopbar resume` first' : `refused: revision ${rev} is not the current suspicious revision ${after.suspRev}`}
+      let covered: string[]
+      try { covered = approvedChanges(repo, cfg, snapshot(repo, {fresh: true})) }
+      catch { return {code: 1, msg: 'refused: the protected files cannot be compared with the base. Check the base ref and try again.'} }
+      res = approveStep(repo, s, rev, {}, () => { s.approvedChanges = covered })
     } else if (cmd === 'clear-secret') {
       const reason = o.get('reason')?.trim()
       if (!reason) return {code: 1, msg: 'clear-secret needs --reason "<why the secret read is no secret>" (it goes to events.jsonl and attest)'}

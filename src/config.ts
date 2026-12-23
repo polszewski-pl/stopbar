@@ -23,6 +23,8 @@ export type Config = {
   /** true: the build and full test gates count only through `stopbar run build|test`; the same command run from the
    *  agent's own shell is not recorded (missing = false). */
   requireRun?: boolean
+  /** true: `approve-tests` needs the digest of the report that was read (missing = false). */
+  requireDigest?: boolean
 }
 export type StopGate = 'block' | 'warn'
 export const STOP_GATES: readonly StopGate[] = ['block', 'warn']
@@ -111,6 +113,7 @@ export function validateConfig(c: unknown): Config {
     throw new ConfigError(`config.stopGate must be ${STOP_GATES.map((g) => JSON.stringify(g)).join(' or ')}, got ${JSON.stringify(o.stopGate)}`)
   }
   if (o.requireRun !== undefined && typeof o.requireRun !== 'boolean') throw new ConfigError(`config.requireRun must be true or false, got ${JSON.stringify(o.requireRun)}`)
+  if (o.requireDigest !== undefined && typeof o.requireDigest !== 'boolean') throw new ConfigError(`config.requireDigest must be true or false, got ${JSON.stringify(o.requireDigest)}`)
   return o as unknown as Config
 }
 
@@ -136,7 +139,7 @@ export function isSafeRef(ref: string): boolean {
 }
 
 export function makeConfig(a: {buildCmd: string; fullTestCmd: string; profile?: string; maxRetries?: number; cap?: number; costPerCall?: number; baseRef?: string
-  cliCmd?: string; stopGate?: string; requireRun?: boolean; safeTools?: string[]}): Config {
+  cliCmd?: string; stopGate?: string; requireRun?: boolean; requireDigest?: boolean; safeTools?: string[]}): Config {
   const profile = a.profile ?? 'default'
   const paths = PROFILES[profile]
   if (!paths) throw new ConfigError(`unknown profile ${JSON.stringify(profile)}; known: ${Object.keys(PROFILES).join(', ')}`)
@@ -151,5 +154,6 @@ export function makeConfig(a: {buildCmd: string; fullTestCmd: string; profile?: 
     ...(cliCmd !== undefined ? {cliCmd} : {}),
     ...(a.stopGate !== undefined ? {stopGate: a.stopGate} : {}),
     ...(a.requireRun === true ? {requireRun: true} : {}),
+    ...(a.requireDigest === true ? {requireDigest: true} : {}),
   })
 }

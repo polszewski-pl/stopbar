@@ -7,7 +7,7 @@ import {CODEC} from './kernel.gen.js'
 import {type PushClaim, validPushClaim} from './push-claim.ts'
 import {FailClosed, type Repo} from './repo.ts'
 
-export const VERSION = '1.6.1'
+export const VERSION = '1.7.0'
 /** The kernel generation (state.json `version`, events.jsonl `kernelVersion`): 3 since 1.3.0 (suspRev, CLEAR_SECRET).
  *  1.2.x wrote state version 2 and log entries without kernelVersion. */
 export const KERNEL_VERSION = 3
@@ -34,7 +34,11 @@ const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous'
 /** `journalHead` (since 1.3.0, optional: a state.json written before it has none): the hash of the last entry of
  *  events.jsonl this state knows. A field of the wrapper, no kernel field: writeState sets it, no caller does. */
 export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim
-  review?: {digest: string; protectedHash: string}
+  /** Since 1.7.0: set at the first approval by digest and gone after init and reset. Every approval names it, so that an
+   *  interrupted reset ends the earlier ones too. */
+  epoch?: string
+  /** `tree` and `changes` (since 1.7.0): the base tree and one hash per approved change, only to say what differs later. */
+  review?: {digest: string; protectedHash: string; tree?: string; changes?: string[]}
   /** Since 1.6.0: the suspicious changes an approval by revision alone covered, one hash each (review-tests.ts). */
   approvedChanges?: string[]}
 /** The kernel fields of a state.json of 1.2.x (version 2): no suspRev, gSuspRev; gMaxSusp, gone since version 3. */
@@ -289,8 +293,10 @@ function validate(s: unknown, version: 2 | 3): Saved | SavedV2 {
   if (typeof o.snapshot !== 'string' || !/^[0-9a-f]{40,64}$/.test(o.snapshot)) bad('snapshot must be a git tree id')
   if (!o.params || !isNat(o.params.maxRetries) || !isNat(o.params.cap) || o.params.maxRetries < 1 || o.params.cap < 1) bad('params.maxRetries and params.cap must be integers >= 1')
   if (o.journalHead !== undefined && !isHash(o.journalHead)) bad('journalHead must be a sha256 in lower-case hex')
+  if (o.epoch !== undefined && !isHash(o.epoch)) bad('epoch must be 64 lower-case hex digits')
   if (Object.hasOwn(o, 'pushClaim') && (version !== 3 || !validPushClaim(o.pushClaim))) bad('invalid pushClaim')
-  if (Object.hasOwn(o, 'review') && (version !== 3 || !o.review || !isHash(o.review.digest) || !isHash(o.review.protectedHash))) bad('invalid review')
+  if (Object.hasOwn(o, 'review') && (version !== 3 || !o.review || !isHash(o.review.digest) || !isHash(o.review.protectedHash) ||
+    (o.review.tree !== undefined && typeof o.review.tree !== 'string') || (o.review.changes !== undefined && (!Array.isArray(o.review.changes) || !o.review.changes.every(isHash))))) bad('invalid review')
   if (Object.hasOwn(o, 'approvedChanges') && (version !== 3 || !Array.isArray(o.approvedChanges) || !o.approvedChanges.every(isHash))) bad('invalid approvedChanges')
   const k = o.kernel
   if (!k || typeof k !== 'object' || !k.scalars || typeof k.scalars !== 'object' || !k.maps || typeof k.maps !== 'object') bad('kernel must hold scalars and maps')

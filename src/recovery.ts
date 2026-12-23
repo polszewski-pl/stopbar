@@ -1,9 +1,9 @@
 import {agentStatus} from './agent-status.ts'
 import type {Config} from './config.ts'
 import {decode} from './engine.ts'
-import {classifyChanges, commitVerdict, openRuns} from './hook.ts'
+import {commitVerdict, openRuns, pendingTests} from './hook.ts'
 import {gatesWithoutResult, missingResult, readGateOutcomes} from './outcomes.ts'
-import {changesSinceHead, countedEntries, diffEntries, type Repo, type Snap} from './repo.ts'
+import type {Repo, Snap} from './repo.ts'
 import {reviewIssue, testReview} from './review-tests.ts'
 import {type EventEntry, readEvents, type Saved} from './store.ts'
 
@@ -25,11 +25,7 @@ export function recovery(repo: Repo, cfg: Config, s: Saved, now: Snap) {
   let issue: string | undefined
   let comparison: string | undefined
   try {
-    if (now.id !== s.snapshot) {
-      const base = countedEntries(repo, s.snapshot)
-      const changes = base ? diffEntries(base, now.entries) : changesSinceHead(repo, now.entries)
-      if (classifyChanges(repo, cfg, changes, now.entries).suspicious) issue = 'review changed'
-    }
+    if (pendingTests(repo, cfg, s, now).length) issue = 'review changed'
     if (s.review || view.testsTainted || issue) {
       const report = testReview(repo, cfg, now, s.snapshot, view.suspRev)
       comparison = report.digest
