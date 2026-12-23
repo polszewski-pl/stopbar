@@ -18,7 +18,7 @@ import {unguardedModels} from '../models.ts'
 import {closeCase, openCases, readRegression, regressionFiles, samePath, sha, writeCase} from './cases.ts'
 import {actionName, failureKey, groupFailures, mergeGroups, sameFailure, survivalText, type Variant, variantsOf, Walk, type WalkReport} from './failures.ts'
 import type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
-import {CmdClient, commandFile, ProbeError} from './stdio.ts'
+import {AnsweredError, CmdClient, commandFile, ProbeError} from './stdio.ts'
 export {keepCase} from './cases.ts'
 
 export type {Mismatch, Outcome, ProbeRun, ProbeTarget} from './sdk.ts'
@@ -43,7 +43,8 @@ function isTarget(v: unknown): v is ProbeTarget<ProbeRun> {
 
 /** What the runner drives: a ProbeTarget, or a --cmd target whose generate answers asynchronously and that must be closed. */
 export type Runnable = Omit<ProbeTarget<ProbeRun>, 'generate'> & {generate(seed: number): ProbeRun | Promise<ProbeRun>; close?(): Promise<void>}
-/** `file` is hashed for the evidence. `model` decides what the probe can find: with --cmd, the program itself. */
+/** `file` is hashed for the evidence. `model` decides what the probe can find: with --cmd, the first file in the command
+ *  (null when there is none: --target-file may name the code under test). */
 export type Resolved = {t: Runnable; spec: string; file: string | null; model: string | null; sha256: string | null; cmd?: string}
 
 let probeHook = false
@@ -95,7 +96,7 @@ export async function loadCmd(cmd: string, o: {cwd?: string; repo?: string; targ
     execute: (run, dir, mutant) => c.execute(run, dir, mutant),
     close: () => c.close(),
   }
-  return {t, spec: info.name, file, model: commandFile(cmd, cwd) ?? file, sha256: file ? sha(readFileSync(file)) : null, cmd}
+  return {t, spec: info.name, file, model: commandFile(cmd, cwd), sha256: file ? sha(readFileSync(file)) : null, cmd}
 }
 
 /** Every execute starts in an empty scratch directory. */
@@ -157,13 +158,13 @@ export async function worker(p: Part) {
   } finally { await t?.close?.() }
 }
 
-const CANNOT_REPLAY = 'cannot replay'
+const CANNOT_REPLAY = 'cannot replay', PROGRAM_FAILED = 'the program failed'
 async function share(t: Runnable, p: Part): Promise<unknown[]> {
   const res: unknown[] = []
   const late = () => p.until !== undefined && Date.now() >= p.until
   const clean = (dir: string) => rmSync(dir, {recursive: true, force: true, maxRetries: 5})
   if (p.mutant !== undefined) {
-    const walk = new Walk(t.actions)
+    const walk = new Walk(Array.isArray(t.actionNames) ? t.actionNames : [])
     let tried = 0
     for (const seed of p.seeds) {
       if (late()) break
@@ -190,7 +191,7 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
     } catch (e) {
       // the model changed since: this case fails by name, and the rest still runs
       if (!(e instanceof ProbeError)) throw e
-      res.push({regression: f, seed: run?.seed ?? 0, run, ok: false, mismatch: {step: -1, action: null, what: CANNOT_REPLAY, expected: 'a sequence that this target can run', actual: e.message}})
+      res.push({regression: f, seed: run?.seed ?? 0, run, ok: false, mismatch: {step: -1, action: null, what: e instanceof AnsweredError ? CANNOT_REPLAY : PROGRAM_FAILED, expected: 'a sequence that this target can run', actual: e.message}})
     }
     clean(dir)
   }
@@ -211,8 +212,8 @@ async function shorten(t: Runnable, seed: number, mismatch: Mismatch, dir: strin
   try {
     const min = await shrink(t, run, dir, mismatch.what, same, late)
     if (late()) return last ? {seed, minimal: min, minimalMismatch: last, cutShort: true} : {seed, run, unconfirmed: true}
-    const again = await exec(t, min, dir)
-    if (!again.ok && same(again.mismatch)) return {seed, minimal: min, minimalMismatch: again.mismatch}
+    const again = last ? await exec(t, min, dir) : null // without a failure so far, nothing was shortened
+    if (again && !again.ok && same(again.mismatch)) return {seed, minimal: min, minimalMismatch: again.mismatch}
     // Keep the failure, but never advertise a passing or unrelated sequence as its reproduction.
     const original = await exec(t, run, dir)
     return {seed, run, unconfirmed: original.ok || !same(original.mismatch)}
@@ -288,8 +289,8 @@ function groupText(members: RunResult[], variants: Variant[]): string {
   const more = (n: number, shown: number, where = '') => n > shown ? ` and ${n - shown} more${where}` : ''
   const lines = [`  ${members.length} sequence${members.length > 1 ? 's fail' : ' fails'} at this check${seen.length ? `, seeds ${seen.slice(0, 10).join(', ')}${more(seen.length, 10)}` : ''}`]
   if (variants.length > 1) {
-    lines.push('  with different values, which can be different bugs:', ...variants.slice(0, 6).map((v) => `    ${v.text}: ${v.count} sequence${v.count > 1 ? 's' : ''}, first seed ${v.seed}`))
-    if (variants.length > 6) lines.push(`   ${more(variants.length, 6, ' in summary.json')}`)
+    lines.push('  with different values, which can be different bugs:', ...variants.slice(0, 6).map((v) => `    ${v.text}: ${v.count} sequence${v.count > 1 ? 's' : ''}, ${v.seed === undefined ? `case ${basename(v.file!)}` : `first seed ${v.seed}`}`))
+    if (variants.length > 6) lines.push(`   ${more(variants.length, 6, variants.length > 100 ? ' (the first 100 are in summary.json)' : ' in summary.json')}`)
   }
   return lines.join('\n')
 }
@@ -312,10 +313,10 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   mkdirSync(work, {recursive: true}); mkdirSync(out, {recursive: true})
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
   const replayInPlace = regDir !== null && samePath(regDir, out)
-  const targetPath = R.file ? relPath(repoDir, R.file) : t.name
+  const targetPath = R.file ? relPath(repoDir, R.file) : t.name, modelPath = R.model ? relPath(repoDir, R.model) : null
   // a failing regression leaves a copy in `out`: the regression itself is replayed, so the copy goes
   const kept = new Set(regs.map((f) => JSON.stringify(readRegression(f))))
-  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: R.file ? targetPath : null, file: R.file, root: rootOf(repoDir)}, log).filter((f) => {
+  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: modelPath, file: R.model, root: rootOf(repoDir)}, log).filter((f) => {
     if (!kept.has(JSON.stringify(readRegression(f)))) return true
     rmSync(f)
     return false
@@ -334,7 +335,7 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
 
   // Saved cases are short already. A new sequence that fails like one of them needs no report of its own.
   const saved = failed.filter((f) => f.regression !== undefined)
-  const known = mergeGroups(saved.map((f) => ({first: f, members: [f], minimal: f.run})).filter((g) => open.includes(g.first.regression!)))
+  const known = mergeGroups(saved.map((f) => ({first: f, members: [f], minimal: f.mismatch.what === CANNOT_REPLAY || f.mismatch.what === PROGRAM_FAILED ? undefined : f.run})).filter((g) => open.includes(g.first.regression!)))
     .concat(saved.filter((f) => !open.includes(f.regression!)).map((f) => ({first: f, members: [f]})))
   const fresh = groupFailures(failed.filter((f) => f.regression === undefined)).filter((g) => {
     const same = known.find((k) => failureKey(k.first.mismatch) === failureKey(g.first.mismatch))
@@ -364,9 +365,9 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
     failures.push(report)
     const about = groupText(members, variants)
     const title = `FAIL seed ${f.seed}${f.regression === undefined ? '' : isOpen ? ` (open case ${basename(f.regression)})` : ` (regression ${f.regression})`}: ${m.what} at step ${m.step}`
-    if (m.what === CANNOT_REPLAY) {
+    if (m.what === CANNOT_REPLAY || (m.what === PROGRAM_FAILED && f.regression !== undefined)) {
       report.repro = basename(f.regression!)
-      log(`FAIL ${isOpen ? 'open case' : 'regression'} (${f.regression}): cannot replay: ${m.actual}\n  The model may have changed since. If the case has no meaning now, delete the file`)
+      log(`FAIL ${isOpen ? 'open case' : 'regression'} (${f.regression}): ${m.what}: ${m.actual}${m.what === CANNOT_REPLAY ? '\n  The model may have changed since. If the case has no meaning now, delete the file' : ''}`)
       continue
     }
     if (s?.unconfirmed) {
@@ -383,7 +384,7 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
       continue
     }
     report.repro = writeCase(out, f.seed, JSON.stringify([f.regression ?? null, run]),
-      JSON.stringify({target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, found: new Date().toISOString(), mismatch: m, run}, null, 1) + '\n', !replayInPlace)
+      JSON.stringify({target: t.name, ...(R.file ? {targetPath} : {}), ...cmdField, ...(cmdField.targetCmd !== undefined && modelPath ? {modelPath} : {}), found: new Date().toISOString(), mismatch: m, run}, null, 1) + '\n', !replayInPlace)
     const kind = f.regression !== undefined ? 'reproduction' : !s ? 'reproduction, not shortened because of the time limit'
       : s.cutShort ? 'reproduction, shortened until the time limit' : s.minimal ? 'minimal reproduction' : 'reproduction, not shortened: no shorter sequence fails every time'
     log(`${details}  ${kind} (${run.actions.length} steps): ${join(out, report.repro)}\n${about}`)
@@ -431,12 +432,11 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
     `${summary.steps} steps${summary.hookCalls ? `, ${summary.hookCalls} hook calls` : ''}, ${summary.seconds} s, ${jobs} jobs\n  coverage ${JSON.stringify(coverage)}\n  summary ${summaryFile}`)
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
 
-  const modelPath = R.model ? relPath(repoDir, R.model) : null
   if (modelPath && unguardedModels(repoDir, [modelPath]).length) {
     log(`note: ${modelPath} is not guarded: an agent can weaken this model without a review. A human adds it to paths.tests in config.json`)
   }
-  const recorded = o.record === false ? null : record(repoDir, {target: t.name, targetPath, ...(modelPath && modelPath !== targetPath ? {modelPath} : {}), ...cmdField, targetSha256: R.sha256, runs: summary.runs, regressions: summary.regressions,
-    passed: summary.passed, failed: summary.failed, steps: summary.steps, ok: passOk, ...(finished ? {} : {complete: false}), kinds: failures.length, mutants: mutants ? {killed: mutants.killed, total: mutants.total, survived: mutants.survived} : null,
+  const recorded = o.record === false ? null : record(repoDir, {target: t.name, targetPath, ...(modelPath ? {modelPath} : {}), ...cmdField, targetSha256: R.sha256, runs: summary.runs, regressions: summary.regressions,
+    passed: summary.passed, failed: summary.failed, steps: summary.steps, ok: passOk, ...(finished ? {} : {complete: false}), kinds: failures.length, mutants: mutants ? {killed: mutants.killed, total: mutants.total, survived: mutants.survived, ...(mutants.unfinished ? {unfinished: mutants.unfinished} : {})} : null,
     summarySha256: sha(summaryText)})
   if (recorded) log(`recorded probe:result in ${recorded}`)
   return {ok: passOk, summary, recorded}

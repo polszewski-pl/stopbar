@@ -1,6 +1,6 @@
 // Saved sequences: the open cases in the output directory of a target and the permanent regressions.
 import {createHash} from 'node:crypto'
-import {existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {basename, dirname, join, resolve} from 'node:path'
 import type {ProbeRun} from './sdk.ts'
 import {ProbeError} from './stdio.ts'
@@ -37,21 +37,26 @@ export function regressionFiles(dir: string): string[] {
 }
 
 const REPRO = /^repro--?\d+(?:-[a-f0-9]{16})?\.json$/
-/** `path` is relative to `root` and `file` is the same file; both are null for a target without a file. */
+/** `path` is the model, relative to `root`, and `file` is the same file. Both are null when no file is known. */
 export type CaseOwner = {name: string; path: string | null; file: string | null; root: string}
 
 /** The reproductions of this target that an earlier run left in `out`. They stay open until they pass. A case of
  *  another path is also ours when that file is gone: the model was renamed or moved. */
 export function openCases(out: string, owner: CaseOwner, log: (s: string) => void): string[] {
   return readdirSync(out).filter((f) => REPRO.test(f)).sort().map((f) => join(out, f)).filter((f) => {
-    let saved: {target?: unknown; targetPath?: unknown}
+    let saved: {target?: unknown; targetPath?: unknown; targetCmd?: unknown; modelPath?: unknown}
     try { readRegression(f); saved = JSON.parse(readFileSync(f, 'utf8')) }
     catch { log(`note: ${f} is no readable case. It was not replayed and stays`); return false }
-    if (saved.target !== owner.name) return false
-    if (owner.path === null || owner.file === null || typeof saved.targetPath !== 'string' || saved.targetPath === owner.path) return true
-    const other = resolve(owner.root, saved.targetPath)
+    const path = saved.modelPath ?? (saved.targetCmd === undefined ? saved.targetPath : undefined)
+    if (saved.target !== owner.name) {
+      // targets share the default directory, so only a renamed target of this model is worth a note
+      if (path !== undefined && path === owner.path) log(`note: ${f} belongs to the target ${saved.target} of this model. It was not replayed and stays`)
+      return false
+    }
+    if (owner.path === null || owner.file === null || typeof path !== 'string' || path === owner.path) return true
+    const other = resolve(owner.root, path)
     if (!existsSync(other) || samePath(other, owner.file)) return true
-    log(`note: ${f} belongs to ${saved.targetPath}, a model of the same name. It was not replayed and stays`)
+    log(`note: ${f} belongs to ${path}, a model of the same name. It was not replayed and stays`)
     return false
   })
 }
@@ -67,20 +72,10 @@ export function writeCase(out: string, seed: number, id: string, text: string, p
   return hashed
 }
 
-/** A case that passes leaves the open cases, but its file stays: one pass of an unstable system proves little. */
-export function closeCase(file: string): string {
-  const dir = join(dirname(file), 'fixed'), to = join(dir, basename(file))
-  mkdirSync(dir, {recursive: true})
-  try { renameSync(file, to) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
-  return to
-}
-
-/** `stopbar probe keep`: a reproduction becomes a permanent regression. */
-export function keepCase(file: string, dir: string): string {
-  if (!existsSync(file)) throw new ProbeError(`no such case: ${file}`)
-  readRegression(file)
-  mkdirSync(dir, {recursive: true})
+/** Moves a case to `dir`. A name that is taken by another case gets a hash, so no file is replaced. */
+function moveCase(file: string, dir: string): string {
   const text = readFileSync(file)
+  mkdirSync(dir, {recursive: true})
   for (const name of [basename(file), `${basename(file, '.json')}-${sha(text).slice(0, 16)}.json`]) {
     const to = join(dir, name)
     try { writeFileSync(to, text, {flag: 'wx'}) }
@@ -89,8 +84,18 @@ export function keepCase(file: string, dir: string): string {
       if (samePath(to, file)) throw new ProbeError(`${file} is already in ${dir}`)
       if (!readFileSync(to).equals(text)) continue
     }
-    rmSync(file)
-    return `kept as ${to}\nReplay it with every run: --regressions ${dir}`
+    rmSync(file, {force: true})
+    return to
   }
   throw new ProbeError(`${dir} already holds other files with the names for ${file}`)
+}
+
+/** A case that passes leaves the open cases, but its file stays: one pass of an unstable system proves little. */
+export const closeCase = (file: string) => moveCase(file, join(dirname(file), 'fixed'))
+
+/** `stopbar probe keep`: a reproduction becomes a permanent regression. */
+export function keepCase(file: string, dir: string): string {
+  if (!existsSync(file)) throw new ProbeError(`no such case: ${file}`)
+  readRegression(file)
+  return `kept as ${moveCase(file, dir)}\nReplay it with every run: --regressions ${dir}`
 }

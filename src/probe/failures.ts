@@ -7,7 +7,7 @@ export function actionName(action: unknown): string {
   const first = Array.isArray(action) ? action[0] : action
   if (typeof first === 'string') return first.trim().split(/[\s(]/, 1)[0].slice(0, 60) || 'action'
   if (first && typeof first === 'object') {
-    for (const key of ['t', 'op', 'type', 'kind', 'action', 'name']) {
+    for (const key of ['t', 'op', 'type', 'kind', 'action', 'method', 'command', 'cmd', 'event', 'name']) {
       const v = (first as Record<string, unknown>)[key]
       if (typeof v === 'string') return v.slice(0, 60)
     }
@@ -23,12 +23,16 @@ function errorKind(m: Mismatch): string {
   const text = typeof m.actual === 'string' ? m.actual : JSON.stringify(m.actual) ?? ''
   return text.split('\n', 1)[0].replace(NUMBERS, '#')
 }
-export const failureKey = (m: Mismatch) => JSON.stringify([m.what, actionName(m.action), errorKind(m)])
-/** A shorter sequence shows the same failure: the same check after the same action. An invariant can fail after any. */
+// a teardown runs after any last action
+const inTeardown = (m: Mismatch) => m.what.startsWith('teardown: ')
+export const failureKey = (m: Mismatch) => JSON.stringify([m.what, inTeardown(m) ? '' : actionName(m.action), errorKind(m)])
+/** A shorter sequence shows the same failure: the same check after the same action. A named invariant and a teardown can
+ *  fail after any. */
 export const sameFailure = (a: Mismatch, b: Mismatch) => a.what === b.what && errorKind(a) === errorKind(b) &&
-  (a.what.startsWith('invariant ') || actionName(a.action) === actionName(b.action))
+  (a.what.startsWith('invariant ') || inTeardown(a) || actionName(a.action) === actionName(b.action))
 
-export type Failure = {seed: number; mismatch: Mismatch}
+/** `regression`: the file of a saved case. */
+export type Failure = {seed: number; regression?: string; mismatch: Mismatch}
 export type Group<F extends Failure> = {first: F; members: F[]}
 
 /** The shortest failing sequence comes first in its group. The groups keep the order of their first seeds. */
@@ -42,26 +46,47 @@ export function groupFailures<F extends Failure>(failures: F[]): Group<F>[] {
   return [...groups.values()].map(members => ({first: members.reduce((a, b) => b.mismatch.step < a.mismatch.step ? b : a), members}))
 }
 
-const brief = (v: unknown) => (typeof v === 'string' ? v.split('\n', 1)[0] : JSON.stringify(v) ?? 'undefined').slice(0, 200)
-/** How the sequences of one group failed, most frequent first: the same check can hide two bugs with different values.
- *  Texts that differ only in numbers count as one. `seed`: the first sequence that failed this way. */
-export type Variant = {text: string; count: number; seed: number}
+const oneLine = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? 'undefined').replace(/\s+/g, ' ')
+const common = (a: string, b: string) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return i }
+/** `text`, or 200 characters of a long one around position `from`, where it differs from the other values. */
+function excerpt(text: string, from: number): string {
+  if (text.length <= 200) return text
+  const start = from < 150 ? 0 : Math.min(from, text.length - 1) - 50
+  return `${start ? '...' : ''}${text.slice(start, start + 200)}${start + 200 < text.length ? '...' : ''}`
+}
+/** How the sequences of one group failed: the same check can hide two bugs with different values. `seed`: the first
+ *  random sequence that failed this way. `file`: a saved case, when no random sequence did. */
+export type Variant = {text: string; count: number; seed?: number; file?: string}
+/** Every different value is a variant of its own. Those that differ in more than numbers come first. */
 export function variantsOf(members: Failure[]): Variant[] {
-  const found = new Map<string, Variant>()
-  for (const {seed, mismatch: m} of members) {
-    const text = `${m.what} at ${actionName(m.action)}: ${brief(m.actual)} (expected ${brief(m.expected)})`
-    const key = text.replace(NUMBERS, '#'), known = found.get(key)
-    if (known) known.count++
-    else found.set(key, {text, count: 1, seed})
+  type Found = Omit<Variant, 'text'> & {at: string; actual: string; expected: string}
+  const found = new Map<string, Found>()
+  for (const {seed, regression, mismatch: m} of members) {
+    const at = `${m.what} at ${actionName(m.action)}`, key = JSON.stringify([at, m.actual, m.expected])
+    let v = found.get(key)
+    if (!v) found.set(key, v = {at, actual: oneLine(m.actual), expected: oneLine(m.expected), count: 0})
+    v.count++
+    if (regression === undefined) v.seed ??= seed
+    else v.file ??= regression
   }
-  return [...found.values()].sort((a, b) => b.count - a.count)
+  const all = [...found.values()].sort((a, b) => b.count - a.count), top = all[0]
+  // a long value is shown where it differs from the most frequent one, and that one where another leaves it last
+  const cut = (v: Found, k: 'actual' | 'expected') =>
+    excerpt(v[k], v !== top ? common(v[k], top[k]) : v[k].length <= 200 ? 0 : Math.max(0, ...all.filter((x) => x[k] !== v[k]).map((x) => common(v[k], x[k]))))
+  const shapes = new Set<string>(), fresh: Variant[] = [], rest: Variant[] = []
+  for (const v of all) {
+    const shape = (v.at + v.actual + v.expected).replace(NUMBERS, '#')
+    ;(shapes.has(shape) ? rest : fresh).push({text: `${v.at}: ${cut(v, 'actual')} (expected ${cut(v, 'expected')})`, count: v.count, ...(v.seed === undefined ? {file: v.file} : {seed: v.seed})})
+    shapes.add(shape)
+  }
+  return [...fresh, ...rest]
 }
 
 /** After shrinking, two groups with the same check and the same order of actions are one report. */
 export function mergeGroups<F extends Failure>(groups: (Group<F> & {minimal?: ProbeRun})[]) {
   const merged = new Map<string, Group<F> & {minimal?: ProbeRun}>()
-  for (const g of groups) {
-    const key = g.minimal ? JSON.stringify([g.first.mismatch.what, actionOrder(g.minimal)]) : JSON.stringify(['seed', g.first.seed])
+  for (const [i, g] of groups.entries()) {
+    const key = g.minimal ? JSON.stringify([g.first.mismatch.what, actionOrder(g.minimal)]) : `alone ${i}`
     const into = merged.get(key)
     if (into) into.members = [...into.members, ...g.members].sort((a, b) => a.seed - b.seed)
     else merged.set(key, g)

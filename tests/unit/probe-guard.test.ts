@@ -41,6 +41,7 @@ createInterface({input: process.stdin}).on('line', l => {
   const doctor = () => { const r = repo.sb('doctor'); return r.stdout + r.stderr }
   assert.doesNotMatch(probe('node models/server.probe.mjs'), /not guarded/)
   assert.match(doctor(), /\[OK +\] probe models/)
+  assert.doesNotMatch(repo.ok('probe', '--cmd', 'node --import=./models/server.probe.mjs -e 0', '--target-file', 'app.js', '--runs', '1', '--jobs', '1'), /not guarded/)
   repo.write('models/server.mjs', readFileSync(join(repo.cwd, 'models', 'server.probe.mjs')))
   assert.match(probe('node models/server.mjs'), /note: models\/server\.mjs is not guarded/)
   assert.match(doctor(), /\[WARN\] probe models +models\/server\.mjs/)
@@ -56,4 +57,20 @@ test('attest calls a probe that the time limit cut short incomplete', t => {
   assert.ok(entry.runs > 0 && entry.runs < 2000)
   const r = repo.sb('attest', '--format', 'md')
   assert.match(r.stdout + r.stderr, /- m: INCOMPLETE, \d+ runs/)
+})
+
+test('doctor names the model of a plain --cmd, also when another model of the same name is guarded', t => {
+  const repo = repository(t).worktree('one', 'main')
+  repo.init()
+  const server = `import {createInterface} from 'node:readline'
+createInterface({input: process.stdin}).on('line', l => {
+  const m = JSON.parse(l)
+  console.log(JSON.stringify(m.op === 'info' ? {name: 's', description: 'd'} : m.op === 'generate' ? {seed: m.seed, actions: ['a']} : {ok: true, steps: 1, cov: {}}))
+})`
+  for (const file of ['server.mjs', 'server.probe.mjs']) {
+    repo.write(file, server)
+    repo.ok('probe', '--cmd', `node ${file}`, '--runs', '1', '--jobs', '1')
+  }
+  const r = repo.sb('doctor')
+  assert.match(r.stdout + r.stderr, /\[WARN\] probe models +server\.mjs not guarded/)
 })

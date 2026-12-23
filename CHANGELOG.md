@@ -6,11 +6,11 @@
 - Keep the action of a failure while shrinking. Before, a reproduction could end with another action that fails at the same check.
 - Keep the reproductions in `--out` until they pass. The next run replays them first, and a case that passes moves to `fixed/`. Before, every run deleted the files of the run before. A CI job that shares `--out` between runs now fails until the failure is fixed or the file is removed.
 - Add `stopbar probe keep <repro.json> --regressions <dir>`, which moves a case to the permanent regressions.
-- Report a saved case that the target cannot run any more as a failure of that case. Before, it stopped the whole run.
+- Report a saved case that the target refuses, or that crashes the program of `--cmd`, as a failure of that case. Before, it stopped the whole run.
 - Recognize `--regressions` and `--out` as one directory also through a link or another case of the name. Before, the run could delete the regressions.
-- Say why a mutant survived: the lengths of its sequences, the actions that never ran or never followed each other and, when the model reports it with `reached`, whether the changed code ran.
+- Say why a mutant survived: the lengths of its sequences, the actions that never followed each other, with `defineModel` the actions that never ran, and, when the model reports it with `reached`, whether the changed code ran.
 - Add `stopbar probe --max-time <seconds>`. A run that the limit cut short never passes, and `attest` shows it as `INCOMPLETE`.
-- Count the directory `probes` and `*.probe.*` files as tests in new setups, so a change to a probe model needs a review. `probe` and `doctor` name a model that `paths.tests` does not cover. The `doctor` warning fails `doctor --strict`.
+- Count the directory `probes` at the repository root and `*.probe.*` files as tests in new setups, so a change to a probe model needs a review. `probe` and `doctor` name a model that `paths.tests` does not cover. The `doctor` warning fails `doctor --strict`.
 - Explain on Windows how to write a relative program path in `--cmd`.
 
 ## [1.7.0] (2026-12-23)

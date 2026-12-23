@@ -14,6 +14,8 @@ import type {Outcome, ProbeRun} from './sdk.ts'
 
 /** A refusal of the user's input (unknown file, bad export, no mutants, a broken --cmd): the CLI exits 1 with it. */
 export class ProbeError extends Error {}
+/** The program is alive and refused the request: an old sequence may name an action that is gone. */
+export class AnsweredError extends ProbeError {}
 
 export type CmdInfo = {name: string; description: string; mutants?: string[]}
 export type CmdOptions = {cwd?: string; /** per answer, default 300000 ms; 0 = no limit */ timeoutMs?: number}
@@ -134,7 +136,7 @@ export class CmdClient {
 
   private async ask(msg: Record<string, unknown>): Promise<Record<string, unknown>> {
     const v = await this.request(msg)
-    if (isObj(v) && typeof v.error === 'string') throw new ProbeError(`probe command ${JSON.stringify(this.cmd)} answered ${msg.op} with an error: ${v.error}${this.stderrTail()}`)
+    if (isObj(v) && typeof v.error === 'string') throw new AnsweredError(`probe command ${JSON.stringify(this.cmd)} answered ${msg.op} with an error: ${v.error}${this.stderrTail()}`)
     if (!isObj(v)) throw new ProbeError(`probe command ${JSON.stringify(this.cmd)}: the answer to ${msg.op} is not a JSON object: ${JSON.stringify(v)?.slice(0, 200)}`)
     return v
   }

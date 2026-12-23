@@ -220,18 +220,19 @@ test('the walk of a surviving mutant names only pairs that never occurred', () =
 test('a case belongs to a target by name and path, and a new case takes another name when its own is taken', async () => {
   const f = fixture('names'), copy = join(f.out, '..', 'out2')
   f.write(model({late: true}))
-  await f.run({runs: 5})
+  const work = join(f.out, '..')
+  await f.run({runs: 5, repo: work})
   const [name] = f.cases(), own = f.read(name)
   mkdirSync(copy)
   const foreign = JSON.stringify({...own, target: 'other'}), elsewhere = JSON.stringify({...own, targetPath: 'elsewhere/model.probe.mjs'})
   writeFileSync(join(copy, name), foreign)
   writeFileSync(join(copy, 'repro-4242.json'), elsewhere)
-  const work = join(f.out, '..')
   mkdirSync(join(work, 'elsewhere'))
   writeFileSync(join(work, 'elsewhere', 'model.probe.mjs'), model())
   const {summary, text} = await f.run({runs: 5, out: copy, repo: work})
   assert.equal(summary.open, undefined)
   assert.match(text, /repro-4242\.json belongs to elsewhere\/model\.probe\.mjs/)
+  assert.match(text, /belongs to the target other/)
   assert.equal(readFileSync(join(copy, name), 'utf8'), foreign)
   assert.equal(readFileSync(join(copy, 'repro-4242.json'), 'utf8'), elsewhere)
   assert.equal(readdirSync(copy).filter(x => x.startsWith('repro-')).length, 3)
@@ -246,7 +247,7 @@ export default {name: '${name}', description: 'fixture', generate: seed => ({see
 
 test('a second wrong value behind the same check is named, also behind a saved case', async () => {
   const f = fixture('variants'), dir = join(f.out, '..', 'regressions')
-  f.write(plain("[{t: 'get'}]", "run => ({actual: run.seed % 5 ? 'stale ' + run.seed : 'CORRUPT'})"))
+  f.write(plain("[{t: 'get'}]", "run => ({actual: run.seed % 5 ? 'stale' : 'CORRUPT'})"))
   mkdirSync(dir)
   writeFileSync(join(dir, 'known.json'), JSON.stringify({run: {seed: 1, actions: [{t: 'get'}]}}))
   for (const regressions of [undefined, dir]) {
@@ -329,14 +330,20 @@ test('a case that the target cannot run fails by name, and the other sequences s
   writeFileSync(server, `import {createInterface} from 'node:readline'
 createInterface({input: process.stdin}).on('line', l => {
   const m = JSON.parse(l)
+  if (m.run?.actions[0].t === 'crash') process.exit(3)
   const r = m.op === 'info' ? {name: 'st', description: 'd'} : m.op === 'generate' ? {seed: m.seed, actions: [{t: 'push'}]}
     : m.run.actions.every(a => a.t === 'push') ? {ok: true, steps: 1, cov: {}} : {error: 'unknown action'}
   process.stdout.write(JSON.stringify(r) + '\\n')
 })`)
   mkdirSync(f.out)
   writeFileSync(join(f.out, 'repro-7.json'), JSON.stringify({target: 'st', run: {seed: 7, actions: [{t: 'old'}]}}))
+  writeFileSync(join(f.out, 'repro-8.json'), JSON.stringify({target: 'st', run: {seed: 8, actions: [{t: 'old'}]}}))
+  writeFileSync(join(f.out, 'repro-9.json'), JSON.stringify({target: 'st', run: {seed: 9, actions: [{t: 'crash'}]}}))
   const {ok, summary, text} = await f.run({target: undefined, cmd: `"${process.execPath}" "${server}"`, runs: 5})
-  assert.deepEqual([ok, summary.passed, summary.failed], [false, 5, 1])
+  assert.deepEqual([ok, summary.passed, summary.failed], [false, 5, 3])
+  assert.match(text, /repro-8\.json\): cannot replay/)
+  // a crash can be the bug itself, so nothing advises to delete that case
+  assert.match(text, /repro-9\.json\): the program failed: .*exited with code 3[^\n]*\n(?!.*delete the file)/)
   assert.match(text, /repro-7\.json\): cannot replay: .*unknown action[\s\S]*delete the file/)
 })
 
@@ -364,7 +371,7 @@ test('a mutant that the time limit cut short is unfinished, and a full survivor 
 })
 
 test('actions without a name field are grouped by their kind, never by their whole content', () => {
-  assert.deepEqual([{t: 'a', name: 'x'}, {op: 'create', name: 'x'}, {kind: 'push', value: 1}, 'pop 7', ['pop', 7], {value: 1}, null].map(actionName), ['a', 'create', 'push', 'pop', 'pop', 'action', 'none'])
+  assert.deepEqual([{t: 'a', name: 'x'}, {op: 'create', name: 'x'}, {kind: 'push', value: 1}, {method: 'GET', name: 'x'}, 'pop 7', ['pop', 7], {value: 1}, null].map(actionName), ['a', 'create', 'push', 'GET', 'pop', 'pop', 'action', 'none'])
   const at = (action: unknown) => groupFailures([1, 2].map(n => ({seed: n, mismatch: {step: 0, what: 'w', action: typeof action === 'function' ? action(n) : action, expected: 0, actual: 0}}))).length
   for (const make of [(n: number) => ({kind: 'push', value: n}), (n: number) => `push ${n}`, (n: number) => ['push', n], (n: number) => ({value: n}), (n: number) => ({op: 'create', name: `user${n}`})]) assert.equal(at(make), 1, make.toString())
 })
@@ -376,4 +383,59 @@ test('many different actions do not blow up the report of a survivor, and action
   assert.equal(r.missingPairCount, 20000 ** 2 - 19999)
   assert.ok(r.missingPairs.length <= 20)
   assert.deepEqual(r.neverRan, ['never'])
+})
+
+test('values that differ in a number or at the end of a long text are separate variants, and new shapes come first', async () => {
+  const f = fixture('exact')
+  const long = "'x'.repeat(900)"
+  f.write(plain("[{t: 'get'}]", `run => run.seed <= 20 ? {actual: run.seed === 7 ? 404 : 500} : run.seed <= 25 ? {what: 'list', actual: ${long} + (run.seed === 23 ? 'CORRUPT' : 'STALE')} : {what: 'many', actual: run.seed === 60 ? 'odd one' : 1000 + run.seed}`))
+  const {summary, text} = await f.run({runs: 60})
+  const texts = (what: string) => summary.failures.find(x => x.what === what)!.variants.map(v => [v.text, v.count] as const)
+  assert.deepEqual(texts('size').map(([t, n]) => [/get: (\d+)/.exec(t)?.[1], n]), [['500', 19], ['404', 1]])
+  assert.ok(texts('list').some(([t]) => t.includes('CORRUPT')) && texts('list').some(([t]) => t.includes('STALE')))
+  assert.ok(texts('list').every(([t]) => t.length < 500))
+  assert.match(text, /odd one/)
+})
+
+test('a failing teardown is one report, whatever the last action was', async () => {
+  const f = fixture('teardown')
+  f.write(`import {defineModel} from 'stopbar/probe'
+export default defineModel({name: 'td', description: 'fixture', minSteps: 1, maxSteps: 3, setup: () => ({}), teardown: () => { throw Error('leak') },
+  actions: ['a', 'b', 'c', 'd'].map(name => ({name, gen: () => ({}), run: () => {}}))})`)
+  const {summary} = await f.run({runs: 30})
+  assert.deepEqual([summary.failures.length, f.cases().length], [1, 1])
+})
+
+test('a target with a field of its own called actions still gets its mutant report', async () => {
+  const f = fixture('own-field')
+  f.write(plain("[{t: 'get'}]", 'run => null').replace("description: 'fixture',", "description: 'fixture', actions: {get() {}}, mutants: ['M1'],"))
+  const {summary} = await f.run({runs: 1, checkMutants: true, mutantRuns: 2})
+  assert.deepEqual(summary.mutants!.survived, ['M1'])
+})
+
+test('fixed keeps both cases when two of them had the same name', async () => {
+  const f = fixture('fixed-twice')
+  for (const kind of ['one', 'two']) {
+    f.write(plain("[{t: 'get'}]", 'run => null'))
+    mkdirSync(f.out, {recursive: true})
+    writeFileSync(join(f.out, 'repro-4.json'), JSON.stringify({target: 'plain', run: {seed: 4, actions: [{t: kind}]}}))
+    assert.equal((await f.run({runs: 1})).summary.open?.fixed, 1)
+  }
+  assert.equal(readdirSync(join(f.out, 'fixed')).length, 2)
+})
+
+test('an open case of a --cmd target survives another --target-file', async () => {
+  const f = fixture('cmd-owner'), server = join(f.out, '..', 'server.mjs'), code = join(f.out, '..', 'code.mjs')
+  writeFileSync(code, '')
+  writeFileSync(server, `import {createInterface} from 'node:readline'
+createInterface({input: process.stdin}).on('line', l => {
+  const m = JSON.parse(l)
+  const r = m.op === 'info' ? {name: 'srv', description: 'd'} : m.op === 'generate' ? {seed: m.seed, actions: [{t: m.seed < 10 ? 'bad' : 'good'}]}
+    : m.run.actions[0].t === 'good' ? {ok: true, steps: 1, cov: {}} : {ok: false, mismatch: {step: 0, action: m.run.actions[0], what: 'w', expected: 0, actual: 1}}
+  process.stdout.write(JSON.stringify(r) + '\\n')
+})`)
+  const base = {target: undefined, cmd: `"${process.execPath}" "${server}"`}
+  await f.run({...base, runs: 1})
+  const {ok, summary} = await f.run({...base, runs: 1, seed: 50, targetFile: code})
+  assert.deepEqual([ok, summary.open?.failing], [false, 1])
 })
