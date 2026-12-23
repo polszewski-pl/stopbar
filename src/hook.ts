@@ -150,9 +150,26 @@ export function shellFileLookup(input: HookEvent): (name: string) => boolean {
   const dir = shellDirOf(input)
   return name => existsSync(resolve(dir, name))
 }
+/** `cd <repository root> && <one commit or gate command>` means that command alone in the root, so the event is read as
+ *  that. Every other directory, chain or command leaves the event as it is (since 1.8.1). */
+function fromRoot(repo: Repo, cfg: Config, input: HookEvent): HookEvent {
+  const ti = obj(input.tool_input)
+  const at = input.tool_name === 'PowerShell' ? null : K.leadingCd(String(ti.command ?? ''), process.platform === 'win32')
+  if (!at || !isRepoRoot(repo.root, nativePath(at.dir))) return input
+  if (!['commit', 'build', 'fulltest'].includes(K.classifyBash(at.rest, cfg).kind)) return input
+  const {shellDir: _dir, ...meta} = obj(input.stopbar)
+  return {...input, cwd: repo.root, tool_input: {...ti, command: at.rest}, ...(input.stopbar === undefined ? {} : {stopbar: meta})}
+}
+/** With config.requireRun the agent's own run never counts, so a chain around a gate command hides nothing: it is a plain
+ *  shell command. `inChain` is the gate command that it contains. */
+function classifyShell(cmd: string, cfg: Config, shell: 'bash' | 'powershell', exists?: (name: string) => boolean): {k: K.BashKind; inChain?: string} {
+  const k = K.classifyBash(cmd, cfg, shell, exists)
+  if (k.kind !== 'gate-chained' || cfg.requireRun !== true) return {k}
+  return {k: K.classifyBash(cmd, {...cfg, buildCmd: '', fullTestCmd: ''}, shell, exists), inChain: k.gate}
+}
 /** The note for a build or full test command that ran outside the repository root: neither a pass nor a failure. */
 const outsideNote = (cfg: Config, gate: Gate, cmd: string) =>
-  `NOTE (stopbar): \`${cmd}\` ran outside the repository root, so its result is not recorded as the ${gate} gate and counts no failure. Run it from the repository root, or run \`${runHint(cfg, gate)}\`.`
+  `NOTE (stopbar): \`${cmd}\` ran outside the repository root, so its result is not recorded as the ${gate} gate and counts no failure. ${cfg.requireRun ? 'Run' : 'Run it from the repository root, or run'} \`${runHint(cfg, gate)}\`.`
 
 // ---------------------------------------------------------------- gate runs without a saved result (since 1.3.0)
 // A counted build or full test run is saved as open in state.json before it starts (PreToolUse of the client, or the
@@ -281,13 +298,15 @@ export function runsAfterReset(old: Runs | undefined): Runs | undefined {
   return Object.keys(kept).length ? kept : undefined
 }
 
-export function whyBlocked(v: View, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd'>, open: readonly Gate[] = []): string {
+export function whyBlocked(v: View, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd' | 'requireRun'>, open: readonly Gate[] = []): string {
   const r: string[] = []
+  // with requireRun the command itself is not recorded, so it is no way to pass the gate
+  const how = (command: string, g: Gate) => (cfg.requireRun ? `run \`${runHint(cfg, g)}\`` : `run \`${command}\` exactly, alone, or \`${runHint(cfg, g)}\``)
   const unsaved = (g: Gate, what: string) => `the ${what} run started at revision ${v.treeRev} has no saved result (still running, interrupted, started in the background, reported without an exit status or without a match to one run, or its result could not be saved, or the session was halted or at its budget when it reported): re-run \`${runHint(cfg, g)}\``
   if (open.includes('build')) r.push(unsaved('build', 'build'))
-  else if (v.buildOkRev !== v.treeRev) r.push(`no passing build at revision ${v.treeRev} (run \`${cfg.buildCmd}\` exactly, alone, or \`${runHint(cfg, 'build')}\`)`)
+  else if (v.buildOkRev !== v.treeRev) r.push(`no passing build at revision ${v.treeRev} (${how(cfg.buildCmd, 'build')})`)
   if (open.includes('test')) r.push(unsaved('test', 'FULL test suite'))
-  else if (v.testsOkRev !== v.treeRev) r.push(`no passing FULL test suite at revision ${v.treeRev} (run \`${cfg.fullTestCmd}\` exactly, alone, or \`${runHint(cfg, 'test')}\`)`)
+  else if (v.testsOkRev !== v.treeRev) r.push(`no passing FULL test suite at revision ${v.treeRev} (${how(cfg.fullTestCmd, 'test')})`)
   if (v.testsTainted) r.push(`existing tests or test config changed: a human must run \`stopbar review-tests\`, then \`stopbar approve-tests --rev ${v.suspRev}\` with the \`--digest\` from that report`)
   return r.join('; ') || 'kernel decision'
 }
@@ -296,7 +315,7 @@ export const UNCOUNTED = 'uncommitted working-tree changes not yet counted (run 
 /** The commit decision as `status` and `attest` report it, from the saved state and the working tree now (`nowId`): the
  *  gates of the counted revision, no gate run without a saved result, and no change since the counted snapshot (the
  *  hooks count such a change before the COMMIT step, so a pass of the earlier snapshot allows nothing). */
-export function commitVerdict(s: Saved, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd'>, nowId: string, review?: string): {allowed: boolean; why?: string} {
+export function commitVerdict(s: Saved, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd' | 'requireRun'>, nowId: string, review?: string): {allowed: boolean; why?: string} {
   const v = decode(s.kernel), open = openRuns(s)
   if (v.halted) return {allowed: false, why: 'session halted'}
   const why = [
@@ -404,7 +423,8 @@ const bgHow = (tool: string) => (tool === 'Monitor' ? 'Monitor runs every comman
 
 // ---------------------------------------------------------------- PreToolUse
 function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
-  const tool = String(input.tool_name ?? ''), ti = obj(input.tool_input)
+  const tool = String(input.tool_name ?? '')
+  let ti = obj(input.tool_input)
   const {repo, cfg} = ctx
   const shell = tool === 'PowerShell' ? 'powershell' as const : 'bash' as const
   // self-protection: unconditional, before the kernel, also when halted
@@ -415,6 +435,8 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
     }
   }
   if (SHELL_TOOLS.has(tool)) {
+    input = fromRoot(repo, cfg, input)
+    ti = obj(input.tool_input)
     const cmd = String(ti.command ?? '')
     const why = K.protectedCommand(K.commandForSelfProtect(cmd, shell), ctx.protect, shell)
     if (why) { appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: why}); return block(`${why}. Ask the human.`) }
@@ -477,18 +499,20 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
   if (SHELL_TOOLS.has(tool)) {
     const cmd = String(ti.command ?? '')
     const exists = shellFileLookup(input)
-    const k = K.classifyBash(cmd, cfg, shell, exists)
+    const {k} = classifyShell(cmd, cfg, shell, exists)
     const scoped = clientPush(ctx, input, k.kind === 'commit' ? K.commitSecurityText(cmd, shell) : cmd)
     if (scoped) return scoped
     if (k.kind === 'commit-chained') {
       appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained commit (${k.reason})${k.via ? ` via git ${k.via}` : ''}`})
       if (k.via) return block(`\`git ${k.via}\` writes a commit outside \`git commit\`: run it as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${makerHint(k.via)}`)
-      return block(`run \`git commit\` / \`git push\` as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ` +
+      const first = /\bgit(?:\.exe)?\s+add\b/.test(cmd) ? 'Run `git add` as its own command first, then the commit in a second call. ' : ''
+      return block(`run \`git commit\` / \`git push\` as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${first}` +
+        `Only \`cd <absolute path of the repository root> && \` may stand before it; for another directory use \`git -C <directory>\`. ` +
         `For a multi-line message use -m "..." or exactly: git commit -m "$(cat <<'EOF'\\n<message>\\nEOF\\n)" with the quoted 'EOF' delimiter and nothing else in the command.`)
     }
     if (k.kind === 'gate-chained') {
       appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained gate command (${k.reason})`})
-      return block(`run \`${k.gate}\` exactly as configured, alone: no ;, &&, ||, |, redirections or $(...). Chained operators hide its exit status.`)
+      return block(`run \`${k.gate}\` exactly as configured, alone: no ;, &&, ||, |, redirections or $(...). Chained operators hide its exit status. Only \`cd <absolute path of the repository root> && \` may stand before it.`)
     }
     if ((k.kind === 'build' || k.kind === 'fulltest') && !isRepoRoot(repo.root, shellDirOf(input))) {
       // since 1.3.0: the command runs outside the repository root, so it is no gate run: no run is started and it pays its
@@ -505,7 +529,7 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
         const which = k.kind === 'build' ? 'build' : 'test'
         const gate = k.kind === 'build' ? cfg.buildCmd : cfg.fullTestCmd
         appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `background gate command (${k.kind})`})
-        return block(`do not run \`${gate}\` in the background (${bgHow(tool)}): the hook fires before the process finishes, so its exit status is unknown. Run \`${gate}\` in the foreground, or start \`${runHint(cfg, which)}\` in the background so Stopbar records the real exit status only when it finishes.`)
+        return block(`do not run \`${gate}\` in the background (${bgHow(tool)}): the hook fires before the process finishes, so its exit status is unknown. ${cfg.requireRun ? 'Start' : `Run \`${gate}\` in the foreground, or start`} \`${runHint(cfg, which)}\` in the background so Stopbar records the real exit status only when it finishes.`)
       }
       // a counted run starts: saved as open before the command runs (a failed write refuses it); the result is recorded
       // in PostToolUse. With config.requireRun the agent's own run is not counted, so it opens nothing.
@@ -618,11 +642,13 @@ function exitCodeOf(tr: unknown): number | undefined {
 }
 
 function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
-  const tool = String(input.tool_name ?? ''), ti = obj(input.tool_input)
   const {repo, cfg} = ctx
+  const tool = String(input.tool_name ?? '')
+  if (SHELL_TOOLS.has(tool)) input = fromRoot(repo, cfg, input)
+  const ti = obj(input.tool_input)
   const msgs: string[] = []
   if (SHELL_TOOLS.has(tool)) {
-    const k = K.classifyBash(String(ti.command ?? ''), cfg, tool === 'PowerShell' ? 'powershell' : 'bash')
+    const {k, inChain} = classifyShell(String(ti.command ?? ''), cfg, tool === 'PowerShell' ? 'powershell' : 'bash')
     const tr = input.tool_response, r = obj(tr)
     const meta = metaOf(input.stopbar)
     // the event log entries of this call, written once the gate outcome (a result, a closed run, an unconfirmed gate) is
@@ -664,6 +690,10 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
     const curRev = decode(ctx.s.kernel).treeRev
     const ownStale = !!own && (own.rev !== curRev || own.snapshot !== ctx.s.snapshot)
     const partial = k.kind === 'shell' && k.partialTests
+    if (inChain !== undefined) {
+      const which = inChain === cfg.buildCmd.trim() ? 'build' : 'test'
+      msgs.push(`NOTE (stopbar): \`${inChain}\` from the agent's shell is not recorded (config.requireRun). Only \`${runHint(cfg, which)}\` counts.`)
+    }
     const via = meta.adapter === 'run' ? 'run' : 'client'
     const countedSource: GateSource = code !== undefined ? 'exit-code' : passed ? 'adapter-success' : 'failure-event'
     // Keep evidence on the existing kernel entry, or on the payload for an ignored post.
@@ -692,7 +722,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
       ignored('background')
       log({source: 'post:refused-background-gate', tool, kind: k.kind})
       ctx.facts.skipped = 'a gate command with run_in_background is refused in PreToolUse'
-      msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with ${tool === 'Monitor' ? 'Monitor' : 'run_in_background'} is refused before it runs, so this result reports no counted run and was not recorded. Run \`${gateCmd}\` in the foreground, or start \`${runHint(cfg, gate)}\` in the background.`)
+      msgs.push(`BLOCK (stopbar): \`${gateCmd}\` with ${tool === 'Monitor' ? 'Monitor' : 'run_in_background'} is refused before it runs, so this result reports no counted run and was not recorded. ${cfg.requireRun ? 'Start' : `Run \`${gateCmd}\` in the foreground, or start`} \`${runHint(cfg, gate)}\` in the background.`)
     } else if (cfg.requireRun === true && (meta.adapter !== 'run' || !meta.attempt) && (k.kind === 'build' || k.kind === 'fulltest')) {
       ignored('require-run')
       // config.requireRun: a gate counts only through `stopbar run build|test`, never from the agent's own shell

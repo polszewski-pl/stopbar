@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os'
 import {isAbsolute, join, relative} from 'node:path'
 import {hasChain, UNGATED_BY_AGENT_HOOKS} from './classify.ts'
 import {fresh, HOOK_MATCHERS} from './commands.ts'
-import {cliOf, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
+import {cliOf, commandFiles, DEFAULT_SAFE_TOOLS, makeConfig} from './config.ts'
 import {decode, MACHINE} from './engine.ts'
 import {runHook} from './hook.ts'
 import {activePin, CLAUDE_FAIL_CLOSED_EVENTS, gitHooksDir, PINNED_CLI, portableHookHint, traceGitHook} from './integrations.ts'
@@ -422,6 +422,10 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
         if (s.params.maxRetries !== cfg.maxRetries || s.params.cap !== cfg.cap) add('WARN', 'state.json', `state params ${JSON.stringify(s.params)} differ from config; a human runs \`stopbar reset\` to apply the config`)
       } catch (e) { add('FAIL', 'state.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
     } catch (e) { add('FAIL', 'config.json', e instanceof FailClosed ? `${e.message}. Fix: ${e.fix}` : String(e)) }
+    if (cfgOk) {
+      const open = unguardedModels(repo.root, commandFiles(readConfig(repo).fullTestCmd))
+      if (open.length) add('WARN', 'test command', `${open.join(', ')} not guarded: the full test command runs it, and an agent can weaken it without a review. A human adds it to paths.tests in config.json`)
+    }
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
     checkHookNode(ev.events, add)

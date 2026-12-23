@@ -409,6 +409,9 @@ your agent. The npm package includes it.
 }
 ```
 
+Since 1.8.1, `init` adds the script files that the full test command names, such as `/check.sh` for `bash ./check.sh`, to
+`paths.tests` when no pattern covers them. The leading `/` means this file only, not every `check.sh`. `doctor` warns about such a file in an older setup.
+
 The three lists in this example are shortened. `init` writes the full lists of the profile (`PROFILES` in
 `src/config.ts`).
 
@@ -476,7 +479,8 @@ profile by editing the lists: no code change is necessary.
 - **`requireRun`** (optional, set via `stopbar init --require-run`, default `false`): the build and full test gates
   count only when they run through `stopbar run build` or `stopbar run test`. The same command run from the agent's own
   shell is not recorded (neither a pass nor a failure); the hook answers with a `NOTE` that names `stopbar run` and logs
-  `post:require-run`. `status`, `doctor` and `attest` show `requireRun: true` when it is on.
+  `post:require-run`. Since 1.8.1 a chain that contains the command runs too and never passes a gate.
+  `status`, `doctor` and `attest` show `requireRun: true` when it is on.
 - **`requireDigest`** (optional, set via `stopbar init --require-digest`, default `false`): `approve-tests` needs the
   digest of the report, so nobody approves a revision without its comparison. Releases before 1.7.0 ignore it.
 

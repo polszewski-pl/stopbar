@@ -49,7 +49,8 @@ set another one with `stopbar init --cli "<cmd>"`.
   )"
   ```
 
-- Do not chain `git add` and `git commit`. Run them as two commands.
+- Do not chain `git add` and `git commit`. Run them as two commands. Since 1.8.1 only `cd <absolute path of the
+  repository root> && ` may stand before a commit or a gate command.
 
 ### Respect a block
 
