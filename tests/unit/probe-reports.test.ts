@@ -36,6 +36,7 @@ function fixture(name: string) {
     read: (file: string) => JSON.parse(readFileSync(join(opts.out, file), 'utf8')),
   }
 }
+type MutantDetail = {name: string; reached: number | null; steps: {min: number; median: number; max: number}; missingPairs: string[]}
 const kinds = (run: {actions: {t: string}[]}) => run.actions.map(a => a.t).join('>')
 
 test('two bugs in many sequences give two reports, with counts and seeds, and neither hides the other', async () => {
@@ -50,7 +51,7 @@ test('two bugs in many sequences give two reports, with counts and seeds, and ne
   assert.ok(summary.failed > 20)
   for (const x of summary.failures) {
     assert.equal(x.seeds.length, x.count)
-    assert.ok(f.cases().includes(x.repro))
+    assert.ok(f.cases().includes(x.repro!))
     assert.match(text, new RegExp(`${x.count} sequence`))
   }
 })
@@ -75,7 +76,7 @@ test('an open case is replayed first and stays until it passes', async () => {
   const before = readFileSync(join(f.out, saved), 'utf8')
   const again = await f.run({runs: 1, seed: 90000})
   assert.equal(again.ok, false)
-  assert.equal(again.summary.open.failing, 1)
+  assert.equal(again.summary.open?.failing, 1)
   assert.match(again.text, new RegExp(`FAIL .*open case ${saved.replace('.', '\\.')}`))
   assert.equal(readFileSync(join(f.out, saved), 'utf8'), before)
   // more sequences with the known bug add no second report
@@ -91,8 +92,10 @@ test('an open case is replayed first and stays until it passes', async () => {
 
 test('cases of another target and unreadable files stay untouched and do not fail the run', async () => {
   const f = fixture('foreign')
-  f.write(model({wrong: true, name: 'other'}))
-  await f.run({runs: 5})
+  // a file of its own: this process keeps the first module it loaded from a path
+  const target = join(f.out, '..', 'other.probe.mjs')
+  writeFileSync(target, model({wrong: true, name: 'other'}))
+  await f.run({runs: 5, target})
   const [other] = f.cases()
   writeFileSync(join(f.out, 'repro-7777.json'), '{')
   f.write(model())
@@ -133,7 +136,7 @@ test('a surviving mutant says whether its changed code ran', async () => {
     silent: () => ({a: false, c: 0})`}))
   const {ok, summary, text} = await f.run({runs: 2, checkMutants: true, mutantRuns: 5})
   assert.equal(ok, false)
-  const by = Object.fromEntries(summary.mutants.details.map((d: {name: string}) => [d.name, d]))
+  const by = Object.fromEntries((summary.mutants!.details as MutantDetail[]).map(d => [d.name, d]))
   assert.deepEqual([by.unnoticed.reached, by.unreached.reached, by.silent.reached], [5, 0, null])
   assert.match(text, /mutant unnoticed: SURVIVED 5 runs.*ran in 5 of 5 .*no check/)
   assert.match(text, /mutant unreached: SURVIVED 5 runs.*never ran/)
@@ -159,4 +162,22 @@ test('--max-time ends the run after the current sequence, and the result is no p
   const short = await f.run({runs: 2, maxTime: 60})
   assert.deepEqual([short.ok, short.summary.complete], [true, true])
   await assert.rejects(f.run({maxTime: 0}), ProbeError)
+})
+
+test('a failure that does not repeat for one sequence is shortened from the next one of its group', async () => {
+  const f = fixture('flaky')
+  // the first try of every sequence fails after `a`; only sequences with an even seed fail again
+  f.write(`import {existsSync, writeFileSync} from 'node:fs'\n` + model()
+    .replace('setup: () => ({a: false, c: 0})', `setup: ({seed}) => ({a: false, c: 0, seed})`)
+    .replace("run: (s, {n}) => { s.c = 0;", `run: (s, {n}) => {
+      const mark = ${JSON.stringify(join(f.out, '..', 'mark-'))} + s.seed
+      if (s.seed % 2 && existsSync(mark)) return
+      writeFileSync(mark, '')
+      throw Error('lost')`))
+  const {summary, text} = await f.run({runs: 12})
+  assert.equal(summary.failures.length, 1, text)
+  assert.equal(summary.failures[0].unconfirmed, undefined, text)
+  assert.equal(f.cases().length, 1)
+  assert.equal(f.read(f.cases()[0]).run.seed % 2, 0)
+  f.write(model())
 })

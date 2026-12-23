@@ -97,7 +97,7 @@ export function attestation(repoDir: string) {
     const probes = [...latest.keys()].sort().map((k) => {
       const {line, e} = latest.get(k)!
       const m = e.mutants && typeof e.mutants === 'object' ? e.mutants : null
-      return {target: k, targetPath: e.targetPath ?? null, ...(typeof e.targetCmd === 'string' ? {targetCmd: e.targetCmd} : {}), targetSha256: e.targetSha256 ?? null, ok: e.ok === true, runs: e.runs ?? 0, regressions: e.regressions ?? 0,
+      return {target: k, targetPath: e.targetPath ?? null, ...(typeof e.targetCmd === 'string' ? {targetCmd: e.targetCmd} : {}), targetSha256: e.targetSha256 ?? null, ok: e.ok === true, ...(e.complete === false ? {complete: false} : {}), runs: e.runs ?? 0, regressions: e.regressions ?? 0,
         passed: e.passed ?? 0, failed: e.failed ?? 0, steps: e.steps ?? 0,
         mutants: m ? {killed: m.killed ?? 0, total: m.total ?? 0, survived: Array.isArray(m.survived) ? m.survived : []} : null,
         treeSnapshot: e.treeSnapshot ?? null, atCurrentSnapshot: e.treeSnapshot === now.id, summarySha256: e.summarySha256 ?? null, line, ts: e.ts ?? null}
@@ -172,7 +172,7 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     `| Kernel steps / blocks / commits allowed | ${a.log.kernelSteps} / ${a.log.blocks} / ${a.log.commitsAllowed} |`,
     `| Consistent | ${yn(a.consistent)} |`, '',
     `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${h.carriedFrom ? ` carried from entry ${h.carriedFrom.entry}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${'reason' in h ? ` reason ${JSON.stringify(h.reason)}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
-    `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
+    `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : p.complete === false && !p.failed ? 'INCOMPLETE' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
       `${p.mutants ? `, mutants ${p.mutants.killed}/${p.mutants.total} killed${p.mutants.survived.length ? ` (survived: ${p.mutants.survived.join(', ')})` : ''}` : ''}` +
       `, at current snapshot: ${yn(p.atCurrentSnapshot)}${p.targetSha256 ? `, target sha256 \`${String(p.targetSha256).slice(0, 16)}\`` : ''} (line ${p.line})`) : ['- none']), '',
     `## Checks`, '', ...a.checks.map((c) => `- [${c.ok ? 'x' : ' '}] ${c.name}: ${c.detail}`), '',

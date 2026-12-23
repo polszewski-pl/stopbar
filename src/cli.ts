@@ -61,17 +61,20 @@ Four pillars:
           (npm run verify:lean checks the Lean export with lake build in Docker)
   PROBE   stopbar probe [--target wrapper|<file> | --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]]
                         [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir]
-                        [--regressions-only] [--check-mutants] [--mutant-runs 50] [--no-record]
+                        [--regressions-only] [--check-mutants] [--mutant-runs 50] [--max-time <seconds>] [--no-record]
           stateful probing: --target wrapper (default) checks the hooks against the proven kernel on real git
           repositories; --target <file.ts|.mts|.js|.mjs> runs a model of any TS/JS project (defineModel from
-          'stopbar/probe', export default or export target). A failure is shrunk to repro-<seed>.json in --out.
+          'stopbar/probe', export default or export target). Each kind of failure is shrunk once
+          to repro-<seed>.json in --out. The next run with the same --out replays it first and removes it when it passes.
           --cmd: a program in any language (Python, Go, Rust, ...), one process per job, NDJSON on stdin/stdout:
             {"op":"info"} -> {"name","description","mutants"?}   {"op":"generate","seed":N} -> {"seed":N,"actions":[...]}
             {"op":"execute","run":{...},"dir":"...","mutant"?} -> {"ok":true,"steps","cov"} | {"ok":false,"mismatch":{...}}
             --target-file: the file hashed as targetSha256 (default: the first existing file in the command)
             --cmd-timeout: ms to wait for one answer (0 = no limit); a crash or bad answer exits 1 with its stderr
           --check-mutants: every mutant of the target must fail within --mutant-runs seeds (exit 0 only if all do)
+          --max-time: start no sequence after this many seconds. A run that it cuts short exits 1 as INCOMPLETE
           --no-record: do not append probe:result to events.jsonl (else recorded when Stopbar is initialised)
+          stopbar probe keep <repro.json> --regressions <dir>   moves a case to the permanent regressions
           stopbar probe init [--lang ts|py] [--name sample] [--out probes] [--force] [--repo <dir>]
                                    writes a starter target (<name>.probe.ts or <name>_probe.py, 2 mutants) and
                                    prints the command that runs it
@@ -97,7 +100,7 @@ function opts(a: string[]) {
 
 // flags that take a value: a --help right after one of them is that value (e.g. --cmd --help), not a request for help
 const VALUE_FLAGS = new Set(['build', 'test', 'profile', 'base-ref', 'max-retries', 'cap', 'cost', 'hooks', 'repo', 'cli', 'stop-gate', 'safe-tools', 'rev', 'digest', 'from', 'extra', 'reason',
-  'target', 'cmd', 'target-file', 'cmd-timeout', 'runs', 'seed', 'jobs', 'work', 'out', 'regressions', 'mutant-runs', 'lang', 'name', 'format', 'lean', 'adapter', 'worker', 'worker-file'].map((f) => `--${f}`))
+  'target', 'cmd', 'target-file', 'cmd-timeout', 'runs', 'seed', 'jobs', 'work', 'out', 'regressions', 'mutant-runs', 'max-time', 'lang', 'name', 'format', 'lean', 'adapter', 'worker', 'worker-file'].map((f) => `--${f}`))
 /** --help or -h as a word of its own after the subcommand: print the help, run nothing. */
 const wantsHelp = (a: string[]) => a.some((x, i) => (x === '--help' || x === '-h') && !VALUE_FLAGS.has(a[i - 1] ?? ''))
 
@@ -167,9 +170,14 @@ async function main(): Promise<Result> {
         const r = (await import('./probe/init.ts')).initProbe({lang: io.get('lang'), name: io.get('name'), out: io.get('out'), force: io.has('force'), repo: io.get('repo')})
         return {code: 0, msg: r.message}
       }
-      for (const f of ['target', 'cmd', 'target-file']) if (o.has(f) && o.get(f) === undefined) throw new P.ProbeError(`--${f} needs a value`)
+      if (argv[1] === 'keep') {
+        const dir = opts(argv.slice(2)).get('regressions')
+        if (argv.length !== 5 || argv[3] !== '--regressions' || !argv[2] || !dir) throw new P.ProbeError('usage: stopbar probe keep <repro.json> --regressions <dir>')
+        return {code: 0, msg: P.keepCase(argv[2], dir)}
+      }
+      for (const f of ['target', 'cmd', 'target-file', 'max-time']) if (o.has(f) && o.get(f) === undefined) throw new P.ProbeError(`--${f} needs a value`)
       const r = await P.probe({target: o.get('target'), cmd: o.get('cmd'), targetFile: o.get('target-file'), cmdTimeoutMs: num('cmd-timeout'), runs: num('runs'), seed: num('seed'), jobs: num('jobs'), work: o.get('work'), out: o.get('out'),
-        regressions: o.get('regressions'), regressionsOnly: o.has('regressions-only'), checkMutants: o.has('check-mutants'), mutantRuns: num('mutant-runs'),
+        regressions: o.get('regressions'), regressionsOnly: o.has('regressions-only'), checkMutants: o.has('check-mutants'), mutantRuns: num('mutant-runs'), maxTime: num('max-time'),
         repo: o.get('repo'), record: !o.has('no-record')})
       return {code: r.ok ? 0 : 1}
     } catch (e) {

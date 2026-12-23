@@ -68,7 +68,10 @@ export class CmdClient {
 
   private stderrTail(): string {
     const t = this.err.trim()
-    return t ? `; stderr: ${t.length > 600 ? '...' + t.slice(-600) : t}` : '; stderr: (empty)'
+    // cmd.exe reads `t/py/x.exe` as the program `t` with the option `/py/x.exe`
+    const slash = process.platform === 'win32' && this.exited !== null && /^[^\s"'/\\]+\//.test(this.cmd.trim())
+    return (t ? `; stderr: ${t.length > 600 ? '...' + t.slice(-600) : t}` : '; stderr: (empty)') +
+      (slash ? '\nOn Windows, write a relative path to the program with backslashes or in double quotes' : '')
   }
 
   private fail(why: string) {
@@ -161,7 +164,8 @@ export class CmdClient {
       if (!NAT(v.steps)) this.bad('execute', 'steps must be an integer >= 0', v)
       const cov = v.cov ?? {}
       if (!isObj(cov) || !Object.values(cov).every(NAT)) this.bad('execute', 'cov must map names to integers >= 0', v)
-      return {ok: true, steps: v.steps, cov: cov as Record<string, number>}
+      if (v.reached !== undefined && typeof v.reached !== 'boolean') this.bad('execute', 'reached must be true or false', v)
+      return {ok: true, steps: v.steps, cov: cov as Record<string, number>, ...(typeof v.reached === 'boolean' ? {reached: v.reached} : {})}
     }
     if (v.ok === false) {
       const m = v.mismatch

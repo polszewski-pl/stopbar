@@ -96,3 +96,11 @@ test('1.2.2 hook-manager files are test config (a change outside the agent hooks
   for (const f of ['src/husky.ts', 'docs/lefthook.md']) assert.equal(isTestConfigPath(f, p), false, f)
   for (const c of ['node .husky/stopbar.mjs', 'node x/.lefthook/stopbar.mjs']) assert.ok(cliCmdProblem(c), c)
 })
+
+test('a probe model is a test path in every profile, under the names that `probe init` writes', () => {
+  for (const profile of ['default', 'ts', 'python', 'strict']) {
+    const p = makeConfig({buildCmd: 'b', fullTestCmd: 't', profile}).paths
+    for (const f of ['probes/sample.probe.ts', 'queue.probe.mjs', 'probes/sample_probe.py']) assert.ok(isTestPath(f, p), `${profile}: ${f}`)
+    for (const f of ['src/probe.ts', 'src/probe/index.ts', 'app/health.py']) assert.ok(!isTestPath(f, p), `${profile}: ${f}`)
+  }
+})

@@ -7,7 +7,8 @@ import {isDeepStrictEqual} from 'node:util'
 
 // ---------------------------------------------------------------- the target contract (shared with the runner)
 export type Mismatch = {step: number; action: unknown; what: string; expected: unknown; actual: unknown}
-export type Outcome = {ok: true; steps: number; hooks?: number; cov: Record<string, number>} | {ok: false; mismatch: Mismatch}
+/** `reached` (runs with a mutant): whether the changed code ran. Absent: the target does not report it. */
+export type Outcome = {ok: true; steps: number; hooks?: number; cov: Record<string, number>; reached?: boolean} | {ok: false; mismatch: Mismatch}
 export type ProbeRun = {seed: number; actions: unknown[]}
 export interface ProbeTarget<R extends ProbeRun> {
   name: string
@@ -121,7 +122,9 @@ export type ActionSpec<S> = {
   run(state: S, args: unknown, check: Check): Awaitable<void>
 }
 export type Invariant<S> = ((state: S, check: Check) => Awaitable<void>) | {name: string; check(state: S, check: Check): Awaitable<void>}
-export type MutantSpec<S> = ((ctx: {seed: number; dir: string}) => Awaitable<S>) | {description?: string; setup(ctx: {seed: number; dir: string}): Awaitable<S>}
+/** `reached`: call it where the changed code runs. A report of a surviving mutant then says whether it ran at all. */
+export type MutantCtx = {seed: number; dir: string; reached: () => void}
+export type MutantSpec<S> = ((ctx: MutantCtx) => Awaitable<S>) | {description?: string; setup(ctx: MutantCtx): Awaitable<S>}
 export type ModelSpec<S> = {
   name: string
   description: string
@@ -165,7 +168,7 @@ export function defineModel<S>(spec: ModelSpec<S>): ProbeTarget<ModelRun> & {mut
     if (inv && typeof inv.check === 'function' && typeof inv.name === 'string') return inv
     return bad(`invariant ${i} must be a function or {name, check}`)
   })
-  const mutants = new Map<string, (ctx: {seed: number; dir: string}) => Awaitable<S>>()
+  const mutants = new Map<string, (ctx: MutantCtx) => Awaitable<S>>()
   for (const [name, m] of Object.entries(spec.mutants ?? {})) {
     if (typeof m === 'function') mutants.set(name, m)
     else if (m && typeof m.setup === 'function') mutants.set(name, (ctx) => m.setup(ctx))
@@ -202,14 +205,16 @@ export function defineModel<S>(spec: ModelSpec<S>): ProbeTarget<ModelRun> & {mut
         }
       }
       let out: Outcome
+      let reached: boolean | undefined // set as soon as the mutant takes the function that reports it
+      const mutantCtx: MutantCtx = {seed: run.seed, dir, get reached() { reached ??= false; return () => { reached = true } }}
       try {
-        let setup: (c: Ctx) => Awaitable<S> = spec.setup
+        let setup: () => Awaitable<S> = () => spec.setup(ctx)
         if (mutant !== undefined) {
           const m = mutants.get(mutant)
           if (!m) throw new MismatchError('unknown mutant', [...mutants.keys()], mutant)
-          setup = m
+          setup = () => m(mutantCtx)
         }
-        state = await setup(mutant === undefined ? ctx : {seed: run.seed, dir})
+        state = await setup()
         ready = true
         await checkAll()
         for (let i = 0; i < run.actions.length; i++) {
@@ -222,7 +227,7 @@ export function defineModel<S>(spec: ModelSpec<S>): ProbeTarget<ModelRun> & {mut
           await def.run(state as S, structuredClone(a.args), check)
           await checkAll()
         }
-        out = {ok: true, steps: run.actions.length, cov}
+        out = {ok: true, steps: run.actions.length, cov, ...(reached === undefined ? {} : {reached})}
       } catch (e) {
         out = e instanceof Tagged ? mismatch(e.cause, e.prefix) : mismatch(e)
       }

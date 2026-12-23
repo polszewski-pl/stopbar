@@ -16,6 +16,7 @@ import {PKG_ROOT} from './pkg.ts'
 import {verifierCheck} from './verifier.ts'
 import {FailClosed, findRepo, git, hasRefTree, type Repo} from './repo.ts'
 import {chainDetail} from './attest.ts'
+import {unguardedModels} from './models.ts'
 import {type EventEntry, paths, readConfig, readEvents, readJournalChain, readState, VERSION, writeConfig, writeState} from './store.ts'
 
 type Check = {status: 'OK' | 'WARN' | 'FAIL' | 'SKIP'; name: string; detail: string}
@@ -424,6 +425,12 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
     checkHookNode(ev.events, add)
+    const models = [...new Set(ev.events.filter((e) => e.source === 'probe:result' && typeof e.targetPath === 'string' && e.targetPath !== e.target).map((e) => e.targetPath as string))]
+    if (models.length && cfgOk) {
+      const open = unguardedModels(repo.root, models)
+      add(open.length ? 'WARN' : 'OK', 'probe models', open.length ? `${open.join(', ')} not guarded: an agent can weaken a model without a review. A human adds it to paths.tests in config.json`
+        : 'every probed model needs a review when it changes')
+    }
     // WARN, as for the journal chain: a crash between the two writes leaves this too
     try {
       const unrecorded = missingResult(gatesWithoutResult(ev.events, readState(repo)))
