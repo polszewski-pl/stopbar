@@ -141,8 +141,8 @@ export function isSafeRef(ref: string): boolean {
 
 /** The script files that a gate command names (`python test.py`, `bash ./check.sh`), relative to the repository. */
 export function commandFiles(cmd: string): string[] {
-  return cmd.trim().split(/\s+/).map((w) => w.replace(/^(["'])(.*)\1$/, '$2').replace(/\\/g, '/').replace(/^\.\//, ''))
-    .filter((w) => /^[\w@-][\w./@-]*\.(?:py|sh|bash|ps1|rb|pl|php|lua|[cm]?[jt]s)$/.test(w) && !w.split('/').includes('..'))
+  return [...cmd.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => (m[1] ?? m[2] ?? m[3]).replace(/\\/g, '/').replace(/^\.\//, ''))
+    .filter((w) => /^[\w.@-][\w ./@-]*\.(?:py|sh|bash|ps1|cmd|bat|rb|pl|php|lua|[cm]?[jt]s)$/.test(w) && !w.split('/').includes('..'))
 }
 
 export function makeConfig(a: {buildCmd: string; fullTestCmd: string; profile?: string; maxRetries?: number; cap?: number; costPerCall?: number; baseRef?: string

@@ -224,11 +224,12 @@ There is no proof for them.
   unapproved taint. A commit that `rebase` writes itself does not pass through the commit gate (see "Other commit
   paths" below); a later `git push` does.
 - **The `cd` prefix.** Since 1.8.1, `cd <directory> && <command>` in Bash is read as `<command>` alone in the repository
-  root when the directory is that root and the command is one `git commit`, `git push`, build or full test command. `&&`
+  root when the path is written as that root and the command is one `git commit`, `git push`, build or full test command. `&&`
   returns the exit status of the command after a successful `cd`. The directory must be one literal
   absolute path: no expansion, no `~`, no option and no `..`. A relative path is refused, because bash looks a bare name up in
   `CDPATH` and a client can report the directory after the `cd`. On Windows a path such as `/tmp` is refused too, because
-  Git Bash and Node resolve it differently; `C:/...` and `/c/...` work. Self-protection then reads the command without
+  Git Bash and Node resolve it differently; `C:/...` and `/c/...` work. The path must match the root as text, with only the
+  separator, the case of ASCII letters (both on Windows) and one final slash free. Another name of the same directory, such as a link, is refused. Self-protection then reads the command without
   the prefix. Any other prefix or chain is refused as before, also in PowerShell.
 - **Commits.** `git commit` and `git push` must be one command without operators, also with git global options before
   the subcommand (since 1.3.0 an option value with quoted spaces, `git -c user.name="A B" commit`, is one word; before,

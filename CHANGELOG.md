@@ -2,7 +2,7 @@
 
 ## [1.8.1] (2026-12-23)
 
-- Accept `cd <absolute path of the repository root> && ` before one `git commit`, `git push`, build or full test command in Bash. The command is checked and recorded as if it stood alone. Before, it was refused also after both gates had passed. Every other chain stays refused.
+- Accept `cd <absolute path of the repository root> && ` before one `git commit`, `git push`, build or full test command in Bash. The command is checked and recorded as if it stood alone. Before, it was refused also after both gates had passed. Every other chain and every other name of the directory stay refused.
 - Say in the refusal of a chained commit to run `git add` as its own command, and name `git -C <directory>` for another directory.
 - With `requireRun`, name only `stopbar run build` and `stopbar run test` in the hints. The configured commands in the agent's shell do not count there. A chain with such a command now runs as an ordinary shell command with a note, instead of a refusal. It never passes a gate.
 - Count `test.py`, `tests.py` and the script files that the full test command names as tests in new setups, so a change to them needs a review. In an existing setup, `doctor` warns about an unguarded script of the full test command. A human adds it to `paths.tests` in `config.json`. The warning fails `doctor --strict`.

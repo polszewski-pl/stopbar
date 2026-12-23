@@ -122,12 +122,30 @@ test('cd to the root before a gate command records the result of that gate', t =
   wait(f.pre(`cd "${f.dir}" && git commit -am x`), 0, 'commit after both gates')
 })
 
+test('a directory whose name only Node or Windows reads as the root is another directory', t => {
+  const f = fixture(t, [], 'work')
+  f.change('module.exports = 3\n') // the suite of the repository fails
+  const names = [`${f.dir}::$INDEX_ALLOCATION`, `${f.dir}.`, `${f.dir} `, `${f.dir}/.`, `${f.dir}//`, f.dir.replace(/work$/, 'wor\u212A')]
+  for (const name of names) for (const c of [`cd '${name}' && ${TEST}`, `cd '${name}' && git commit -am x`]) {
+    const r = f.pre(c); wait(r, 2, c); assert.match(r.text, /alone|as a single command/, c)
+    f.post(c)
+    assert.notEqual(f.status().testsOkRev, f.status().treeRev, c)
+  }
+})
+
 test('a gate command in another directory or in a longer chain records nothing', t => {
   const f = fixture(t)
   f.change()
   for (const c of [`cd "${f.other}" && ${TEST}`, `cd "${f.dir}/sub" && ${TEST}`, `cd "${f.dir}" && ${TEST} | tail`, `cd "${f.dir}" && ${TEST} || true`, `cd "${f.dir}"; ${TEST}`]) {
     wait(f.pre(c), 2, c); f.post(c)
     assert.notEqual(f.status().testsOkRev, f.status().treeRev, c)
+  }
+})
+
+test('a refused chain of git add and commit says to run git add alone, also with -C', t => {
+  const f = fixture(t)
+  for (const c of ['git add -A && git commit -m x', `git -C "${f.dir}" add -A && git -C "${f.dir}" commit -m x`]) {
+    const r = f.pre(c); wait(r, 2, c); assert.match(r.text, /`git add` as its own command/, c)
   }
 })
 
@@ -185,6 +203,8 @@ test('new setups guard test.py, tests.py and the files that the test command nam
     assert.ok(tests.includes('**/test.py') && tests.includes('**/tests.py'), profile)
     assert.ok(!tests.includes('/test.py'), 'no second entry for a guarded file')
   }
+  for (const [i, [suite, file]] of ([['bash ./.ci/check.sh', '/.ci/check.sh'], ['bash "./run checks.sh"', '/run checks.sh'], ["bash 'check.sh'", '/check.sh'], ['python tools\\check.py', '/tools/check.py'], ['check.cmd', '/check.cmd']] as const).entries())
+    assert.ok(make(`script-${i}`, suite, 'ts').config().paths.tests.includes(file), suite)
   const named = make('named', 'bash ./check.sh --all', 'ts')
   assert.ok(named.config().paths.tests.includes('/check.sh'), 'this file only, not every check.sh')
   assert.ok(!named.config().paths.tests.some((p: string) => p.includes('func.py')), 'a file of the build command is product code')

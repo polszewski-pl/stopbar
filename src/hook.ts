@@ -13,7 +13,7 @@ import {matchAny} from './glob.ts'
 import {decode, kstep, type Req, type View} from './engine.ts'
 import {hasInstalledPushHook, hasManagedPushHook} from './integrations.ts'
 import {makePushClaim, ownsPushClaim, pushOwnerAlive, takePushClaim, validPushRemote, validPushTarget, type PushScope} from './push-claim.ts'
-import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, git, gitCalls, isRepoRoot, markCounted, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
+import {changesSinceHead, countedEntries, diffEntries, differsFromHead, type Entries, FailClosed, findRepo, git, gitCalls, isRepoRoot, markCounted, namesRoot, nativePath, oidOf, readHooksPath, refEntries, type Repo, type Snap, snapshot} from './repo.ts'
 import {appendEvent, type Gate, type GateRun, MAX_DONE_RUNS, persistenceMs, readConfig, readState, type RunVia, type Runs, type Saved, withLock, writeState} from './store.ts'
 import {codeDirs} from './pkg.ts'
 import {compareCommit} from './commit-index.ts'
@@ -155,7 +155,7 @@ export function shellFileLookup(input: HookEvent): (name: string) => boolean {
 function fromRoot(repo: Repo, cfg: Config, input: HookEvent): HookEvent {
   const ti = obj(input.tool_input)
   const at = input.tool_name === 'PowerShell' ? null : K.leadingCd(String(ti.command ?? ''), process.platform === 'win32')
-  if (!at || !isRepoRoot(repo.root, nativePath(at.dir))) return input
+  if (!at || !namesRoot(repo.root, at.dir)) return input
   if (!['commit', 'build', 'fulltest'].includes(K.classifyBash(at.rest, cfg).kind)) return input
   const {shellDir: _dir, ...meta} = obj(input.stopbar)
   return {...input, cwd: repo.root, tool_input: {...ti, command: at.rest}, ...(input.stopbar === undefined ? {} : {stopbar: meta})}
@@ -505,7 +505,7 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
     if (k.kind === 'commit-chained') {
       appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: `chained commit (${k.reason})${k.via ? ` via git ${k.via}` : ''}`})
       if (k.via) return block(`\`git ${k.via}\` writes a commit outside \`git commit\`: run it as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${makerHint(k.via)}`)
-      const first = /\bgit(?:\.exe)?\s+add\b/.test(cmd) ? 'Run `git add` as its own command first, then the commit in a second call. ' : ''
+      const first = /\bgit(?:\.exe)?(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))*\s+add\b/.test(cmd) ? 'Run `git add` as its own command first, then the commit in a second call. ' : ''
       return block(`run \`git commit\` / \`git push\` as a single command (${k.reason}): no &&, ;, |, redirections or $(...). ${first}` +
         `Only \`cd <absolute path of the repository root> && \` may stand before it; for another directory use \`git -C <directory>\`. ` +
         `For a multi-line message use -m "..." or exactly: git commit -m "$(cat <<'EOF'\\n<message>\\nEOF\\n)" with the quoted 'EOF' delimiter and nothing else in the command.`)
