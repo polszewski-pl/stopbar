@@ -128,7 +128,8 @@ test('recovery never unlinks a live replacement after a failed removal', () => {
   crashedWriter(lock)
   let calls = 0
   interrupt('rmSync', p => p === lock, 'EBUSY', 1,
-    () => assert.throws(() => withLock(r, () => calls++, 100), /busy/),
+    // long enough for a slow disk: a call that ends before the removal does not test it
+    () => assert.throws(() => withLock(r, () => calls++, 2000), /busy/),
     () => fs.writeFileSync(lock, String(process.pid)))
   assert.equal(calls, 0)
   assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid))
