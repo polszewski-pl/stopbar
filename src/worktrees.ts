@@ -51,7 +51,7 @@ function parse(argv: string[]): Options | undefined {
     repo: values.get('--repo') ?? process.cwd(), baseRef, requireRun}
 }
 
-function enumerate(repo: Repo): Entry[] {
+export function enumerate(repo: Repo): Entry[] {
   const raw = git(repo.root, ['worktree', 'list', '--porcelain', '-z'])
   if (!raw.endsWith('\0\0') || raw.includes('\uFFFD')) throw new FailClosed('invalid Git worktree list')
   return raw.slice(0, -2).split('\0\0').map(block => {
@@ -65,7 +65,7 @@ function enumerate(repo: Repo): Entry[] {
 
 /** Only a direct child of the common worktrees directory may own linked state.
  * A missing checkout must not fall through to a different repository in its parent. */
-function resolveEntry(path: string, common: string): Repo {
+export function resolveEntry(path: string, common: string): Repo {
   const repo = findRepo(path)
   if (!isRepoRoot(repo.root, path) || !isRepoRoot(common, commonDirectory(repo))) throw new Error('foreign worktree')
   const gd = realpathSync.native(repo.gitDir)

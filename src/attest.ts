@@ -6,7 +6,7 @@ import {createHash} from 'node:crypto'
 import {existsSync, readFileSync} from 'node:fs'
 import {decode, initKernel, MACHINE, type View} from './engine.ts'
 import {secretReason} from './commands.ts'
-import {reviewIssue} from './review-tests.ts'
+import {reviewProblem} from './review-tests.ts'
 import {commitVerdict, openRuns} from './hook.ts'
 import {gateOutcomes, gatesWithoutResult, missingResult} from './outcomes.ts'
 import {findRepo, git, snapshot} from './repo.ts'
@@ -52,6 +52,7 @@ export function attestation(repoDir: string) {
     const human = events.filter(({e}) => typeof e.source === 'string' && e.source.startsWith('human:'))
     const approvals = human.map(({line, e}) => ({line, ts: e.ts, action: e.source.slice('human:'.length),
       ...(e.req?.approveRev !== undefined && e.source === 'human:approve-tests' ? {revision: e.req.approveRev} : {}),
+      ...(e.source === 'human:approve-tests' && e.carriedFrom ? {carriedFrom: {entry: e.carriedFrom.entry, ts: e.carriedFrom.ts}} : {}),
       ...(e.req?.extra !== undefined && e.source === 'human:resume' ? {extra: e.req.extra} : {}),
       ...(e.source === 'human:clear-secret' && typeof e.reason === 'string' ? {reason: e.reason} : {}),
       ...(e.source === 'human:reset' && 'prevTestsTainted' in e ? {prevTestsTainted: e.prevTestsTainted} : {}),
@@ -106,7 +107,7 @@ export function attestation(repoDir: string) {
     // a commit needs the working tree of the counted snapshot (the same verdict as `stopbar status`)
     const open = openRuns(s), unrecorded = gatesWithoutResult(events.map(({e}) => e), s)
     checks.push({name: 'gate results recorded', ok: !unrecorded.length, detail: missingResult(unrecorded) ?? 'every passed gate has its entry'})
-    const verdict = commitVerdict(s, cfg, now.id, reviewIssue(repo, cfg, s, now) ?? missingResult(unrecorded)), commitNow = verdict.allowed
+    const verdict = commitVerdict(s, cfg, now.id, [reviewProblem(repo, cfg, s, now, false), missingResult(unrecorded)].filter(Boolean).join('; ')), commitNow = verdict.allowed
     const sha256 = createHash('sha256').update(raw).digest('hex')
     const outcomes = gateOutcomes(events.map(({e}) => e), s, now.id, cfg,
       chain.status === 'ok' && checks.every(c => c.ok || c.name === 'working tree counted' || c.name === 'gate results recorded'))
@@ -122,7 +123,7 @@ export function attestation(repoDir: string) {
       kernel: {...MACHINE, version: KERNEL_VERSION},
       repository: {head, headTree, snapshot: s.snapshot, workingTreeSnapshot: now.id, treeRevision: v.treeRev, suspiciousRevision: v.suspRev},
       config: {profile: cfg.profile, buildCmd: cfg.buildCmd, fullTestCmd: cfg.fullTestCmd, maxRetries: cfg.maxRetries, cap: cfg.cap, costPerCall: cfg.costPerCall, ...(cfg.baseRef ? {baseRef: cfg.baseRef} : {}),
-        stopGate: cfg.stopGate ?? 'block', ...(cfg.cliCmd ? {cliCmd: cfg.cliCmd} : {}), ...(cfg.requireRun ? {requireRun: true} : {})},
+        stopGate: cfg.stopGate ?? 'block', ...(cfg.cliCmd ? {cliCmd: cfg.cliCmd} : {}), ...(cfg.requireRun ? {requireRun: true} : {}), ...(cfg.requireDigest ? {requireDigest: true} : {})},
       gates: {build: v.buildOkRev === v.treeRev && !open.includes('build') && !unrecorded.includes('build'),
         fullTests: v.testsOkRev === v.treeRev && !open.includes('test') && !unrecorded.includes('test'),
         ...(open.length ? {unconfirmed: open} : {}), tainted: v.testsTainted, secretRead: v.secretTainted,
@@ -170,7 +171,7 @@ export function attestMarkdown(a: ReturnType<typeof attestation>): string {
     `| Entries per kernel version | ${Object.entries(a.log.kernelVersions).map(([k, n]) => `${k === 'none' ? 'none (1.2.x)' : k}: ${n}`).join(', ') || 'none'} |`,
     `| Kernel steps / blocks / commits allowed | ${a.log.kernelSteps} / ${a.log.blocks} / ${a.log.commitsAllowed} |`,
     `| Consistent | ${yn(a.consistent)} |`, '',
-    `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${'reason' in h ? ` reason ${JSON.stringify(h.reason)}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
+    `## Human actions`, '', ...(a.humanActions.length ? a.humanActions.map((h) => `- line ${h.line}, ${h.ts}: ${h.action}${'revision' in h ? ` revision ${h.revision}` : ''}${h.carriedFrom ? ` carried from entry ${h.carriedFrom.entry}` : ''}${'extra' in h ? ` extra ${h.extra}` : ''}${'reason' in h ? ` reason ${JSON.stringify(h.reason)}` : ''}${h.decision ? ` -> ${h.decision}` : ''}`) : ['- none']), '',
     `## Probe evidence`, '', ...(a.probes.length ? a.probes.map((p) => `- ${p.target}: ${p.ok ? 'PASS' : 'FAIL'}, ${p.runs} runs, ${p.steps} steps` +
       `${p.mutants ? `, mutants ${p.mutants.killed}/${p.mutants.total} killed${p.mutants.survived.length ? ` (survived: ${p.mutants.survived.join(', ')})` : ''}` : ''}` +
       `, at current snapshot: ${yn(p.atCurrentSnapshot)}${p.targetSha256 ? `, target sha256 \`${String(p.targetSha256).slice(0, 16)}\`` : ''} (line ${p.line})`) : ['- none']), '',
@@ -183,5 +184,5 @@ export function attest(o: {repo?: string; format?: string}) {
   if (fmt !== 'json' && fmt !== 'md') return {code: 1, msg: '--format must be json or md'}
   const a = attestation(o.repo ?? process.cwd())
   // exit 1 also for a broken hash chain of the log (the check `journal chain`), which `consistent` does not cover
-  return {code: a.consistent && a.log.chain.ok ? 0 : 1, msg: fmt === 'md' ? attestMarkdown(a) : JSON.stringify(a, null, 1)}
+  return {code: a.consistent && a.log.chain.ok ? 0 : 1, msg: fmt === 'md' ? attestMarkdown(a) : JSON.stringify(a, null, 1), report: true, decision: a.evidence.decision}
 }

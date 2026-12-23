@@ -124,7 +124,7 @@ export const MUTANTS: Mutant[] = [
     test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor with the ws source is an outbound call: after a secret read it pauses as WebFetch, approve-shell lets one call through, and it pays the cost of a call'}},
   {id: 'W31', bug: 'the post side does not take Monitor as a background call, so its post event with the run id of a run that Bash opened passes the gate',
     edits: [
-      {file: HOOK, find: '    const bg = isBackgroundInput(tool, ti) || isBackgroundResponse(tr)', replace: "    const bg = isBackgroundInput('Bash', ti) || isBackgroundResponse(tr)"},
+      {file: HOOK, find: '    const bg = isBackgroundInput(tool, ti) || signals.background === true', replace: "    const bg = isBackgroundInput('Bash', ti) || signals.background === true"},
       {file: HOOK, find: '    const refusedBg = !!gate && isBackgroundInput(tool, ti) &&', replace: "    const refusedBg = !!gate && isBackgroundInput('Bash', ti) &&"},
     ],
     test: {file: 'tests/unit/monitor-tool.test.ts', name: 'Monitor: a post event with the run id of a run that Bash opened passes no gate; a failure event counts as for Bash in the background'}},

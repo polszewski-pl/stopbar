@@ -34,7 +34,9 @@ checked the certificate. The laws hold for every sequence of requests, every bud
 
 Since 1.3.0 (kernel version 3) `approve-tests` approves only the current suspicious revision. The approval stays valid
 after code edits and is void after the next suspicious edit. Since 1.6.0 the wrapper, not the kernel, also refuses a
-commit when the base has changed a protected file since the approval. `clear-secret` lifts the secret gate and needs a reason,
+commit when the base has changed a protected file since the approval. Since 1.7.0 a human can reuse an approval by digest
+from another worktree (`approve-tests --from`). The kernel takes the same approval step. The wrapper compares the digests
+and checks the hash chain of the source journal, which does not stop a program that can write the state directory of the source worktree. `clear-secret` lifts the secret gate and needs a reason,
 which goes to `events.jsonl`. Both, and `approve-shell`, do nothing in the halted state (L4.4). The laws that changed
 from 1.2.x: L2.1 (the approval of a suspicious revision), L2.3 (new), L3.1 (`CLEAR_SECRET`), L4.2 (`CLEAR_SECRET`, like
 the other human steps, does not halt at the budget cap) and L4.4 (the secret gate and the suspicious revision are key

@@ -212,7 +212,7 @@ EOF
 
 | Command | Who | What it does |
 |---|---|---|
-| `stopbar init --build "<cmd>" --test "<cmd>" [--profile p] [--base-ref <ref>] [--cli "<cmd>"] [--stop-gate block\|warn] [--require-run] [--safe-tools "<glob>,<glob>"] [--max-retries 3] [--cap 500] [--cost 1] [--hooks <targets>] [--no-git-hooks] [--no-pin] [--force] [--force-hooks]` | human | Writes `config.json` and a fresh state, pins the runtime, writes or prints the hooks. Targets: `claude` (`local`), `claude-project` (`project`), `cursor`, `codex`, `gemini`, `antigravity` (`agy`), `git`, comma separated; `git` is added to any other target unless `--no-git-hooks`. `--require-run`: the build and full test gates count only through `stopbar run build\|test`. `--build` and `--test` must be different commands. `--base-ref` sets the git ref used to judge whether a test file already existed (default `HEAD`). `--cli` sets the Stopbar command in hints (default `npx --no-install stopbar`). `--stop-gate warn` lets a turn end with unverified changes (default `block`); commit and push stay gated. `--safe-tools` sets `safeTools` (comma separated globs); without it `--force` keeps the list of the previous `config.json`. |
+| `stopbar init --build "<cmd>" --test "<cmd>" [--profile p] [--base-ref <ref>] [--cli "<cmd>"] [--stop-gate block\|warn] [--require-run] [--require-digest] [--safe-tools "<glob>,<glob>"] [--max-retries 3] [--cap 500] [--cost 1] [--hooks <targets>] [--no-git-hooks] [--no-pin] [--force] [--force-hooks]` | human | Writes `config.json` and a fresh state, pins the runtime, writes or prints the hooks. Targets: `claude` (`local`), `claude-project` (`project`), `cursor`, `codex`, `gemini`, `antigravity` (`agy`), `git`, comma separated; `git` is added to any other target unless `--no-git-hooks`. `--require-run`: the build and full test gates count only through `stopbar run build\|test`. `--require-digest`: `approve-tests` needs the digest of the report. `--build` and `--test` must be different commands. `--base-ref` sets the git ref used to judge whether a test file already existed (default `HEAD`). `--cli` sets the Stopbar command in hints (default `npx --no-install stopbar`). `--stop-gate warn` lets a turn end with unverified changes (default `block`); commit and push stay gated. `--safe-tools` sets `safeTools` (comma separated globs); without it `--force` keeps the list of the previous `config.json`. |
 | `stopbar upgrade [--hooks <targets>] [--force-hooks]` | human | After you update the Stopbar package: re-pins the hook runtime in `.git/stopbar/runtime` and, with `--hooks`, rewrites the hooks. `config.json` and the snapshots stay as they are; `state.json` keeps revision, gates, taint and budget (only its journal head moves, to the entry of the upgrade), so an active session keeps its green gates. After every `upgrade`, run the build and the full test suite again: the kept passes were recorded under the rules of the old runtime. The hooks keep running the old pinned runtime until you run it: installing a new package alone changes nothing for them. A `state.json` of 1.2.x (kernel version 2) is converted to version 3 (suspicious revision 0) and starts a new journal chain; with tainted tests `upgrade` refuses and changes nothing, so the 1.2.x runtime stays pinned: review the tests, run `stopbar reset` (it does not re-pin), run `stopbar upgrade` again, then the build and the full test suite. Use it instead of `init --force`. |
 | `stopbar hook [--adapter auto\|claude\|cursor\|codex\|gemini\|antigravity]` | agent | The hook. JSON on stdin; the decision in the client's format (see Supported agents). |
 | `stopbar git-hook pre-commit\|pre-push` | git | The git fallback gate. Exit 1 aborts the commit or push. An allowed commit whose index differs from the checked working tree goes on with a `WARNING`. |
@@ -222,7 +222,9 @@ EOF
 | `stopbar push [<remote> [<branch>]]` | agent or human | Pushes HEAD to one branch through the managed pre-push hook. Defaults to `origin` and the current branch. Direct CLI callers can select the worktree with `--repo <dir>`. |
 | `stopbar run build\|test` | human, agent, CI | Runs the configured gate command and records its real exit status. |
 | `stopbar status [--json]` | human | Revision, gates, taint, budget, why a commit is blocked, and which file or token turned the secret gate on. |
-| `stopbar approve-tests [--rev N]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit or a protected change of the base; any other N is refused. |
+| `stopbar review-tests [--json]` | human | Lists the changed tests and test config against the base: path, blob IDs before and after, added and removed lines, with the revision and digest for the approval. |
+| `stopbar approve-tests --from <worktree>` | human | Reuses the approval by digest of exactly the same changes in another worktree of this clone. See [Branches that start from a reviewed branch](#branches-that-start-from-a-reviewed-branch). |
+| `stopbar approve-tests [--rev N [--digest SHA256]]` | human | You reviewed the changed tests or test config up to suspicious revision N (the count of suspicious test or test-config edits, as `stopbar status` prints it; default: the current one). The approval stays valid after code edits and is void after the next suspicious edit or a protected change of the base; any other N is refused. |
 | `stopbar approve-shell` | human | Allows **one** risky or outbound call after a secret read. With both the agent hook and the managed Git hook, the agent then uses `stopbar push`. Given before the read, the approval is held until the first risky call after a later read. |
 | `stopbar clear-secret --reason "<why>"` | human | Lifts the secret gate when the read was no secret (for example a test fixture). The reason goes to `events.jsonl` and `attest`; without `--reason` it refuses. |
 | `stopbar resume --extra N` | human | Lifts a halt (retry limit or budget), sets the failure counters to 0 and adds N to the budget (default 0: after a halt at the budget, the next call that takes a kernel step halts again, also a step with cost 0). |
@@ -231,7 +233,7 @@ EOF
 | `stopbar prove [--out f.json] [--lean f.lean] [--write-proofs]` | human, CI | PROVE: the inductive proof of the kernel and the 13 mutants; it also checks that `proofs/` equals a new Lean export and has no `sorry`. `--write-proofs` writes `proofs/` from the export after a change of `src/kernel.ts`. Exit 0 only if everything holds. `verify` is an alias. |
 | `stopbar probe [--target wrapper\|<file> \| --cmd "<command>" [--target-file <path>] [--cmd-timeout 300000]] [--runs 200] [--seed 1] [--jobs N] [--work dir] [--out dir] [--regressions dir] [--regressions-only] [--check-mutants] [--mutant-runs 50] [--no-record]` | human, CI | PROBE: stateful probing of the hooks against the proven kernel (`wrapper`, needs the full package with gdp-wired), of your own model in a `.ts`, `.mts`, `.js` or `.mjs` file, or of a program in any language over NDJSON (`--cmd`, see [docs/probe.md](probe.md)). `--target` and `--cmd` exclude each other. A failure is shrunk to a minimal JSON reproduction. |
 | `stopbar probe init [--lang ts\|py] [--name sample] [--out probes] [--force] [--repo <dir>]` | human, agent | Writes a starter target with 2 actions, 1 invariant and 2 mutants (`<name>.probe.ts` or `<name>_probe.py`) and prints the command that runs it. It does not overwrite a file without `--force`. |
-| `stopbar attest [--format json\|md]` | human, CI | ATTEST: the session attestation. The same state and log give the same output. Exit 1 if the state and the log disagree or the hash chain of the log is broken, exit 2 if a file is damaged. `probes` (Markdown: `## Probe evidence`) lists the latest `probe:result` per target since the last `init` or `reset`, with `atCurrentSnapshot`. |
+| `stopbar attest [--format json\|md] [--require-allow]` | human, CI | ATTEST: the session attestation. The same state and log give the same output. Exit 1 if the state and the log disagree or the hash chain of the log is broken, exit 2 if a file is damaged. Exit 0 does not mean that a commit is allowed: with `--require-allow` it exits 1 for every decision other than `ALLOW`. The report goes to stdout for every exit code. `probes` (Markdown: `## Probe evidence`) lists the latest `probe:result` per target since the last `init` or `reset`, with `atCurrentSnapshot`. |
 
 All commands take `--repo <dir>` and `--help` / `-h` (prints the help, runs nothing). The hooks block the human
 commands for the agent by a text rule. Some forms pass that rule, for example a word built from escapes or a
@@ -310,7 +312,35 @@ Stopbar rechecks both under the lock and records the human decision and digest. 
 fresh gates but preserve the approval. Moving an explicit base tree requires a fresh review. After a normal
 commit, HEAD can contain the approved protected files.
 
-`stopbar approve-tests` without a digest still works. Since 1.6.0 it records the changes it covered: the path and the
+Each change also has `added`, `removed` and `onlyAdded`. The numbers help you to find the edits that take something
+away. They are not part of the digest, and `null` means that Git counts no lines, as in a binary file. `onlyAdded`
+is no proof that a test is as strong as before: one added line can skip it.
+
+`stopbar status` calls a passed gate `stale` while the working tree has changes that no gate run has counted, and its
+`commit` line lists every blocker. `review changed` names the files without an approval, says that the base moved, or
+says that an approved change is gone.
+
+### Branches that start from a reviewed branch
+
+A new worktree starts with its own state. If its branch already contains reviewed test changes and `--base-ref` names
+the common base, `init` asks for a review of the same changes again. If a reviewer approved them **by digest** in
+another worktree of this clone, a human can reuse that decision:
+
+```sh
+stopbar run build
+stopbar run test
+stopbar approve-tests --from ../reviewed-worktree
+```
+
+Stopbar compares the digests. They are equal only for the same base ref, the same base tree and the same protected
+changes. It accepts approvals since the last `init` or `reset` of the source whose journal passes the chain check, and
+writes `carriedFrom` with the hash of the source entry to the journal of this worktree. It refuses an approval by
+revision alone, a different change and a moved base. Then review the changes here. The main checkout
+of a submodule or of a repository with a separate Git directory cannot be the source. The gates are not carried: each
+worktree runs its own build and tests. The agent hooks block this command for the agent, like every approval.
+
+`stopbar approve-tests` without a digest still works, unless the repository was set up with
+`stopbar init --require-digest`. Since 1.6.0 it records the changes it covered: the path and the
 content before and after each edit of an existing test or test config. If the base later changes a protected file, or
 can no longer be read, the commit stops and asks for a new review. New tests, production edits and a base move that
 touches only other files keep the approval. An approval saved by an older release has no such record. Approve again
@@ -446,6 +476,8 @@ profile by editing the lists: no code change is necessary.
   count only when they run through `stopbar run build` or `stopbar run test`. The same command run from the agent's own
   shell is not recorded (neither a pass nor a failure); the hook answers with a `NOTE` that names `stopbar run` and logs
   `post:require-run`. `status`, `doctor` and `attest` show `requireRun: true` when it is on.
+- **`requireDigest`** (optional, set via `stopbar init --require-digest`, default `false`): `approve-tests` needs the
+  digest of the report, so nobody approves a revision without its comparison. Releases before 1.7.0 ignore it.
 
 A damaged or empty `config.json` or `state.json` blocks every tool call (exit 2) with a message that says how to
 repair it.
@@ -560,11 +592,12 @@ evidence:
 - run: npx stopbar doctor --strict
 - run: claude -p "<task>" --setting-sources project,local --max-turns 20
 - run: npx stopbar status --json > stopbar-status.json
-- run: npx stopbar attest --format md > stopbar-attest.md
 - run: cp .git/stopbar/events.jsonl stopbar-events.jsonl
+- run: npx stopbar attest --format md --require-allow > stopbar-attest.md
 ```
 
-`stopbar attest` tells whether a commit is allowed at the end and lists every human action. Its sha256 of
+`stopbar attest` tells whether a commit is allowed at the end and lists every human action. `--require-allow` fails the
+job if it is not. Leave the option out if the job only collects the report. Its sha256 of
 `events.jsonl` ties the report to the log, which has one line for each kernel step and each block, with the reason.
 
 ## Hook latency

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.0] (2026-12-23)
+
+- Add `stopbar approve-tests --from <worktree>`. A human reuses an approval by digest from another worktree of the same clone when the base and every protected change are identical. The journal names the source entry. An approval by revision alone is never carried, and no approval is carried without this command.
+- Show a passed gate as `stale` in `stopbar status` while the working tree holds changes that no gate run has counted. The `commit` line of a running session now lists every blocker, including a changed test that will need a review.
+- Say what to do after `review changed`: the changed files, or the moved base, and the commands to run. Outputs meant for sharing (`attest`, `status --agent`) leave the file names out.
+- Point to `stopbar review-tests` and an approval with `--digest` when a changed test blocks a commit. Set `stopbar init --require-digest` to refuse approvals by revision alone.
+- Report `added`, `removed` and `onlyAdded` lines per file in `review-tests`. The digest is unchanged. A change that only adds lines can still disable a test.
+- Add `stopbar attest --require-allow`, which exits 1 unless the decision is `ALLOW`. Without it, exit 0 only means that log and state agree.
+- Write the `attest` report to stdout for every exit code. Before, a report with exit 1 went to stderr, so a redirected file was empty.
+- Refuse unknown options of `attest` with exit 1. Before, a misspelled option was ignored.
+- Correct the `init` warning about test changes that are already committed in the branch. The decision kernel is unchanged.
+
 ## [1.6.1] (2026-12-22)
 
 - Warn in the native `pre-commit` hook when the commit differs from the working tree that the gates checked: other content, files left out, or files deleted only in the working tree. The commit still goes on, because a partial commit is normal work. The comparison is that of `git status`, with its limits (SECURITY.md).

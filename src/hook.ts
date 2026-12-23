@@ -4,7 +4,7 @@ import {createHash, randomUUID} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import {resolve} from 'node:path'
 import * as K from './classify.ts'
-import {reviewIssue} from './review-tests.ts'
+import {reviewIssue, reviewProblem} from './review-tests.ts'
 import {gateSignals} from './adapters/types.ts'
 import {commandIssue, INPUT_LIMIT, MAX_HOOK_BYTES} from './hook-input.ts'
 import {type GateSource, runRef} from './outcomes.ts'
@@ -288,7 +288,7 @@ export function whyBlocked(v: View, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd'
   else if (v.buildOkRev !== v.treeRev) r.push(`no passing build at revision ${v.treeRev} (run \`${cfg.buildCmd}\` exactly, alone, or \`${runHint(cfg, 'build')}\`)`)
   if (open.includes('test')) r.push(unsaved('test', 'FULL test suite'))
   else if (v.testsOkRev !== v.treeRev) r.push(`no passing FULL test suite at revision ${v.treeRev} (run \`${cfg.fullTestCmd}\` exactly, alone, or \`${runHint(cfg, 'test')}\`)`)
-  if (v.testsTainted) r.push(`existing tests or test config changed: a human must review and run \`stopbar approve-tests --rev ${v.suspRev}\``)
+  if (v.testsTainted) r.push(`existing tests or test config changed: a human must run \`stopbar review-tests\`, then \`stopbar approve-tests --rev ${v.suspRev}\` with the \`--digest\` from that report`)
   return r.join('; ') || 'kernel decision'
 }
 
@@ -299,10 +299,12 @@ export const UNCOUNTED = 'uncommitted working-tree changes not yet counted (run 
 export function commitVerdict(s: Saved, cfg: Pick<Config, 'buildCmd' | 'fullTestCmd' | 'cliCmd'>, nowId: string, review?: string): {allowed: boolean; why?: string} {
   const v = decode(s.kernel), open = openRuns(s)
   if (v.halted) return {allowed: false, why: 'session halted'}
-  if (v.buildOkRev !== v.treeRev || v.testsOkRev !== v.treeRev || v.testsTainted || open.length) return {allowed: false, why: whyBlocked(v, cfg, open)}
-  if (nowId !== s.snapshot) return {allowed: false, why: UNCOUNTED}
-  if (review) return {allowed: false, why: review}
-  return {allowed: true}
+  const why = [
+    ...(nowId !== s.snapshot ? [UNCOUNTED] : []),
+    ...(v.buildOkRev !== v.treeRev || v.testsOkRev !== v.treeRev || v.testsTainted || open.length ? [whyBlocked(v, cfg, open)] : []),
+    ...(review ? [review] : []),
+  ]
+  return why.length ? {allowed: false, why: why.join('; ')} : {allowed: true}
 }
 
 /** Classifies changed paths against the reference tree (baseRef, else HEAD). One git process, and only when a test or
@@ -321,6 +323,17 @@ export function classifyChanges(repo: Repo, cfg: Config, changes: {status: strin
     return {...cls, why: cls.why.map((w) => (w.startsWith('existing test') ? `${w} (HEAD has no commit)` : w))}
   }
   return K.classifyTreeChange(changes, (p) => inRef.has(p), cfg.paths, same)
+}
+
+/** The reasons of a classification without its new tests and files equal to the base ref: these need no approval. */
+export const needReview = (why: string[]) => why.filter((w) => !w.startsWith('new test') && !w.endsWith('(same as base ref)'))
+
+/** The changes since the counted snapshot that the next hook will count as a suspicious test edit. Read only. */
+export function pendingTests(repo: Repo, cfg: Config, s: Saved, now: Snap): string[] {
+  if (now.id === s.snapshot) return []
+  const base = countedEntries(repo, s.snapshot)
+  const cls = classifyChanges(repo, cfg, base ? diffEntries(base, now.entries) : changesSinceHead(repo, now.entries), now.entries)
+  return cls.suspicious ? needReview(cls.why) : []
 }
 
 /** Counts a working-tree change the kernel has not seen yet. */
@@ -526,7 +539,7 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
           return {code: 0, msg: `NOTE (stopbar): this call reuses the run id of a ${gate} run that already reported, so its result will not be recorded and the ${gate} gate stays unconfirmed. Re-run \`${runHint(cfg, gate)}\`.`}
         }
         startRun(ctx, gate, id ?? randomUUID(), id ? 'client' : 'anon')
-        if (r?.cls.suspicious) return {code: 0, msg: `PAUSE (stopbar): existing tests or test config changed (${r.cls.why.join(', ')}). Commit is blocked until a human reviews the change and runs \`stopbar approve-tests\`.`}
+        if (r?.cls.suspicious) return {code: 0, msg: `PAUSE (stopbar): existing tests or test config changed (${r.cls.why.join(', ')}). Commit is blocked until a human runs \`stopbar review-tests\`, reviews the change and approves it: \`stopbar approve-tests\` with \`--rev\` and \`--digest\` from that report.`}
       }
       return {code: 0}
     }
@@ -536,7 +549,7 @@ function pre(ctx: Ctx, input: HookEvent, fromGit: boolean): Out {
       const issue = reviewIssue(repo, cfg, ctx.s, ctx.now!)
       if (issue) {
         appendEvent(repo, {source: 'pre', tool, wrapper: 'BLOCK', reason: issue})
-        return block(issue + '. Check the base and run stopbar review-tests again.')
+        return block('commit refused: ' + reviewProblem(repo, cfg, ctx.s, ctx.now!))
       }
       const via = k.via ? ` \`git ${k.via}\` writes a commit outside \`git commit\`, so the commit gate applies. ${makerHint(k.via)}` : ''
       const open = openRuns(ctx.s), v1 = decode(ctx.s.kernel)
@@ -804,7 +817,7 @@ function post(ctx: Ctx, input: HookEvent, failure: boolean): Out {
   if (SHELL_TOOLS.has(tool) || EDIT_TOOLS.has(tool)) {
     // after SHELL the cost was paid in PreToolUse; an edit pays here
     const r = syncTree(ctx, EDIT_TOOLS.has(tool) ? cfg.costPerCall : 0, `post:${tool}`)
-    if (r?.cls.suspicious) msgs.push(`PAUSE (stopbar): existing tests or test config changed (${r.cls.why.join(', ')}). Commit is blocked until a human reviews the change and runs \`stopbar approve-tests\`.`)
+    if (r?.cls.suspicious) msgs.push(`PAUSE (stopbar): existing tests or test config changed (${r.cls.why.join(', ')}). Commit is blocked until a human runs \`stopbar review-tests\`, reviews the change and approves it: \`stopbar approve-tests\` with \`--rev\` and \`--digest\` from that report.`)
   }
   const v = decode(ctx.s.kernel)
   // `stopbar run`: its sync event also saves the start of the run (a failed write throws: the command is not started)
@@ -826,7 +839,8 @@ function stop(ctx: Ctx, input: HookEvent): Out {
   if (issue) {
     const warn = ctx.cfg.stopGate === 'warn'
     appendEvent(ctx.repo, {source: warn ? 'stop:warn' : 'stop:review', reason: issue, treeRev: v.treeRev})
-    return warn ? {code: 0, msg: 'WARN (stopbar): ' + issue} : block(issue + '. Run stopbar review-tests again.')
+    const problem = reviewProblem(ctx.repo, ctx.cfg, ctx.s, ctx.now!)
+    return warn ? {code: 0, msg: 'WARN (stopbar): ' + problem} : block(problem ?? issue)
   }
   if (ctx.cfg.stopGate === 'warn') {
     const commitOk = !v.halted && v.buildOkRev === v.treeRev && v.testsOkRev === v.treeRev && !v.testsTainted && !open.length
@@ -900,7 +914,7 @@ function pushDecision(cwd: string, decide: (ctx: Ctx) => Out): Out {
 /** Recheck the working tree, open runs, budget and HEAD while holding the repository lock. */
 function pushGates(ctx: Ctx, oid: string, cost: number): Out | undefined {
   syncTree(ctx, 0, 'pre:commit-sync')
-  const verdict = commitVerdict(ctx.s, ctx.cfg, ctx.now!.id, reviewIssue(ctx.repo, ctx.cfg, ctx.s, ctx.now!))
+  const verdict = commitVerdict(ctx.s, ctx.cfg, ctx.now!.id, reviewProblem(ctx.repo, ctx.cfg, ctx.s, ctx.now!))
   if (!verdict.allowed) return block(`push refused: ${verdict.why}`)
   if (git(ctx.repo.root, ['rev-parse', '--verify', 'HEAD']) !== oid) return block('HEAD changed before the push')
   const req: Req = {op: 'COMMIT', cost}

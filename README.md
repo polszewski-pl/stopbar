@@ -25,7 +25,7 @@ Use Bash or Git Bash. Start in a fresh temporary directory and stop if any setup
 work=$(mktemp -d) && git init "$work/stopbar-demo" && cd "$work/stopbar-demo"
 npm init -y
 echo node_modules/ > .gitignore
-npm install --save-dev stopbar@1.6.1
+npm install --save-dev stopbar@1.7.0
 echo 'module.exports = 42' > answer.cjs
 echo "require('node:assert/strict').equal(require('./answer.cjs'), 42)" > answer.test.cjs
 git add .gitignore package*.json answer*.cjs
@@ -58,7 +58,7 @@ The report goes back to `run_build`. The same check Git runs before a commit exi
 Start in a trusted checkout. Replace the two npm commands below with your actual build and **full** test commands. Check existing hooks first. This example installs Codex hooks and Git's pre-commit and pre-push hooks.
 
 ```sh
-npm install --save-dev stopbar@1.6.1
+npm install --save-dev stopbar@1.7.0
 npx stopbar init --hooks codex,git --require-run --build "npm run build" --test "npm test"
 npx stopbar doctor --canary
 ```
@@ -74,6 +74,7 @@ With `--require-run`, use `npx stopbar run build` and `npx stopbar run test`. Th
 1. Ask the agent to read `npx stopbar status --agent` and follow the reported `action`. At `request_review`, the agent stops.
 2. As the reviewer, inspect the Git diff and run `npx stopbar review-tests --json` locally. Compare the listed files with the changes you intended. Keep private paths out of public reports.
 3. If you accept the changes and `counted` is true, use `npx stopbar approve-tests --rev N --digest SHA256`. Replace both placeholders with `reviewRevision` and `digest` from that report. Check status again.
+4. Did you approve the same changes in another worktree of this clone? Run `npx stopbar approve-tests --from <worktree>` here instead. [When it applies](docs/reference.md#branches-that-start-from-a-reviewed-branch).
 
 [All recovery actions](docs/reference.md#recover-after-a-blocked-turn) · [Instructions for agents](skills/stopbar/SKILL.md) · [GitHub Actions summaries](docs/reference.md#use-in-ci)
 
