@@ -333,7 +333,13 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
   const replayInPlace = regDir !== null && resolve(regDir) === resolve(out)
   const targetPath = R.file ? relPath(repoDir, R.file) : t.name
-  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, t.name, R.file ? targetPath : null, log)
+  // a failing regression leaves a copy in `out`: the regression itself is replayed, so the copy goes
+  const kept = new Set(regs.map((f) => JSON.stringify(readRegression(f))))
+  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, t.name, R.file ? targetPath : null, log).filter((f) => {
+    if (!kept.has(JSON.stringify(readRegression(f)))) return true
+    rmSync(f)
+    return false
+  })
   const cmdField = R.cmd !== undefined ? {targetCmd: R.cmd} : {}
   const shared = {target: R.spec, work, ...(until === undefined ? {} : {until}), ...(R.cmd !== undefined ? {cmd: R.cmd, ...(o.cmdTimeoutMs !== undefined ? {timeoutMs: o.cmdTimeoutMs} : {})} : {})}
   log(`probe ${t.name}: ${t.description}; ${seeds.length} random runs + ${regs.length} regression(s)${open.length ? ` + ${open.length} open case(s)` : ''}, ${jobs} jobs${R.cmd !== undefined ? `\n  command ${R.cmd}` : ''}` +

@@ -6,6 +6,7 @@ import {existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'n
 import {join, resolve} from 'node:path'
 import {after, test} from 'node:test'
 import {probe, ProbeError} from '../../dist/probe/index.js'
+import {groupFailures, Walk} from '../../dist/probe/failures.js'
 import {removeDir, tempDir} from '../lib.ts'
 
 const root = tempDir('probe-reports'), CLI = resolve(import.meta.dirname, '../../bin/stopbar.mjs')
@@ -110,6 +111,18 @@ test('cases of another target and unreadable files stay untouched and do not fai
   assert.equal(readFileSync(join(f.out, other), 'utf8'), before)
 })
 
+test('a failing regression is reported once, also when its copy is in --out', async () => {
+  const f = fixture('copy'), dir = join(f.out, '..', 'regressions')
+  f.write(model({late: true}))
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'lost.json'), JSON.stringify({run: {seed: 1, actions: ['c', 'c', 'c'].map(t => ({t, args: {n: 0}}))}}))
+  for (let i = 0; i < 2; i++) {
+    const {summary, text} = await f.run({runs: 1, regressions: dir})
+    assert.equal(summary.failures.length, 1, text)
+    assert.equal(f.cases().length, 1)
+  }
+})
+
 test('probe keep moves a case to the regressions and never overwrites one', async () => {
   const f = fixture('keep')
   f.write(model({late: true}))
@@ -165,19 +178,57 @@ test('--max-time ends the run after the current sequence, and the result is no p
 })
 
 test('a failure that does not repeat for one sequence is shortened from the next one of its group', async () => {
-  const f = fixture('flaky')
-  // the first try of every sequence fails after `a`; only sequences with an even seed fail again
-  f.write(`import {existsSync, writeFileSync} from 'node:fs'\n` + model()
-    .replace('setup: () => ({a: false, c: 0})', `setup: ({seed}) => ({a: false, c: 0, seed})`)
-    .replace("run: (s, {n}) => { s.c = 0;", `run: (s, {n}) => {
-      const mark = ${JSON.stringify(join(f.out, '..', 'mark-'))} + s.seed
-      if (s.seed % 2 && existsSync(mark)) return
-      writeFileSync(mark, '')
-      throw Error('lost')`))
-  const {summary, text} = await f.run({runs: 12})
+  const f = fixture('flaky'), mark = JSON.stringify(join(f.out, '..', 'mark-'))
+  // seeds 1 and 3 fail first, but only once; seed 2 fails later and every time
+  f.write(`import {existsSync, writeFileSync} from 'node:fs'
+import {defineModel} from 'stopbar/probe'
+export default defineModel({name: 'flaky', description: 'fixture', minSteps: 10, maxSteps: 10, setup: ({seed}) => ({seed, n: 0}),
+  actions: [{name: 'a', gen: () => ({}), run: s => {
+    if (++s.n < (s.seed % 2 ? 1 : 4) || (s.seed % 2 && existsSync(${mark} + s.seed))) return
+    writeFileSync(${mark} + s.seed, '')
+    throw Error('lost')
+  }}]})`)
+  const {summary, text} = await f.run({runs: 3})
   assert.equal(summary.failures.length, 1, text)
-  assert.equal(summary.failures[0].unconfirmed, undefined, text)
-  assert.equal(f.cases().length, 1)
-  assert.equal(f.read(f.cases()[0]).run.seed % 2, 0)
-  f.write(model())
+  assert.deepEqual([summary.failures[0].count, summary.failures[0].unconfirmed, summary.failures[0].steps], [3, undefined, 4], text)
+  assert.deepEqual(f.cases(), ['repro-2.json'])
+})
+
+test('two errors of one action are two reports, and shortening does not turn one into the other', async () => {
+  const f = fixture('texts')
+  // `c` after `a` fails at once; `b` after `a` clears that, and only then the third `c` fails: without `b` it is the other error
+  f.write(model().replace("s.c = 0;  }", "s.c = 0; s.armed ||= s.a; s.a = false }").replace("s.c++; ", "if (s.a) throw Error('after a'); if (++s.c === 3 && s.armed) throw Error('entry lost') "))
+  const {summary, text} = await f.run({runs: 40})
+  assert.deepEqual(f.cases().map(c => [f.read(c).mismatch.actual, kinds(f.read(c).run)]).sort(), [['Error: after a', 'a>c'], ['Error: entry lost', 'a>b>c>c>c']], text)
+  assert.equal(summary.failures.length, 2)
+})
+
+test('groups ignore numbers in an error text and start with the shortest sequence', () => {
+  const failure = (seed: number, step: number, actual: string, what = 'exception') => ({seed, mismatch: {step, what, action: {t: 'a'}, expected: '', actual}})
+  const groups = groupFailures([failure(1, 9, 'Error: row 12\n at x'), failure(2, 3, 'Error: row 7\n at y'), failure(3, 5, 'Error: no row'), failure(4, 1, '3', 'size'), failure(5, 1, 'x', 'size')])
+  assert.deepEqual(groups.map(g => [g.first.seed, g.members.map(m => m.seed)]), [[2, [1, 2]], [3, [3]], [4, [4, 5]]])
+})
+
+test('the walk of a surviving mutant names only pairs that never occurred', () => {
+  const walk = new Walk()
+  walk.add({seed: 1, actions: ['a', 'b', 'a']}, undefined)
+  walk.add({seed: 2, actions: ['b', 'b', 'b', 'b', 'b']}, undefined)
+  walk.add({seed: 3, actions: ['a']}, undefined)
+  assert.deepEqual(walk.report(), {reached: null, steps: {min: 1, median: 3, max: 5}, missingPairs: ['a>a'], missingPairCount: 1})
+})
+
+test('a case belongs to a target by name and path, and a new case takes another name when its own is taken', async () => {
+  const f = fixture('names'), copy = join(f.out, '..', 'out2')
+  f.write(model({late: true}))
+  await f.run({runs: 5})
+  const [name] = f.cases(), own = f.read(name)
+  mkdirSync(copy)
+  const foreign = JSON.stringify({...own, target: 'other'}), elsewhere = JSON.stringify({...own, targetPath: 'elsewhere/model.probe.mjs'})
+  writeFileSync(join(copy, name), foreign)
+  writeFileSync(join(copy, 'repro-4242.json'), elsewhere)
+  const {summary} = await f.run({runs: 5, out: copy})
+  assert.equal(summary.open, undefined)
+  assert.equal(readFileSync(join(copy, name), 'utf8'), foreign)
+  assert.equal(readFileSync(join(copy, 'repro-4242.json'), 'utf8'), elsewhere)
+  assert.equal(readdirSync(copy).filter(x => x.startsWith('repro-')).length, 3)
 })
