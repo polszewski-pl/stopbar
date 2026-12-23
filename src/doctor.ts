@@ -425,8 +425,8 @@ export async function doctor(o: {repo?: string; json?: boolean; strict?: boolean
     const ev = readEvents(repo)
     add(ev.torn.length ? 'WARN' : 'OK', 'events.jsonl', `${ev.events.length} entries${ev.torn.length ? `; ${ev.torn.length} torn line(s) (crash mid-write) at line ${ev.torn.map((t) => t.line).join(', ')}: kept, later entries are intact` : ''}`)
     checkHookNode(ev.events, add)
-    // every model that was probed here and still exists; an entry of 1.7 with a command does not name its model
-    const models = [...new Set(ev.events.filter((e) => e.source === 'probe:result').map((e) => e.modelPath ?? (e.targetCmd === undefined && e.targetPath !== e.target ? e.targetPath : null))
+    // every model that was probed since the last init or reset and still exists; an entry of 1.7 with a command does not name its model
+    const models = [...new Set(ev.events.slice(ev.events.findLastIndex((e) => e.source === 'human:init' || e.source === 'human:reset') + 1).filter((e) => e.source === 'probe:result').map((e) => e.modelPath ?? (e.targetCmd === undefined && e.targetPath !== e.target ? e.targetPath : null))
       .filter((p) => typeof p === 'string'))]
     if (models.length && cfgOk) {
       const open = unguardedModels(repo.root, models)

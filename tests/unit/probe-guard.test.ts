@@ -72,5 +72,9 @@ createInterface({input: process.stdin}).on('line', l => {
     repo.ok('probe', '--cmd', `node ${file}`, '--runs', '1', '--jobs', '1')
   }
   const r = repo.sb('doctor')
-  assert.match(r.stdout + r.stderr, /\[WARN\] probe models +server\.mjs not guarded/)
+  assert.match(r.stdout + r.stderr, /\[WARN\] probe models +server\.mjs not guarded/)  // a human who moved the model and looked at the setup is not warned about the old path for ever
+  repo.ok('reset')
+  repo.ok('probe', '--cmd', 'node server.probe.mjs', '--runs', '1', '--jobs', '1')
+  const later = repo.sb('doctor')
+  assert.match(later.stdout + later.stderr, /\[OK +\] probe models/)
 })

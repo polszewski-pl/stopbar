@@ -37,8 +37,9 @@ export function regressionFiles(dir: string): string[] {
 }
 
 const REPRO = /^repro--?\d+(?:-[a-f0-9]{16})?\.json$/
-/** `path` is the model, relative to `root`, and `file` is the same file. Both are null when no file is known. */
-export type CaseOwner = {name: string; path: string | null; file: string | null; root: string}
+/** `path` is the model, relative to `root`, and `file` is the same file. Both are null when no file is known.
+ *  `code` is the file that --target-file names next to the model of a --cmd target. */
+export type CaseOwner = {name: string; path: string | null; file: string | null; code: string | null; root: string}
 
 /** The reproductions of this target that an earlier run left in `out`. They stay open until they pass. A case of
  *  another path is also ours when that file is gone: the model was renamed or moved. */
@@ -52,6 +53,14 @@ export function openCases(out: string, owner: CaseOwner, log: (s: string) => voi
       // targets share the default directory, so only a renamed target of this model is worth a note
       if (path !== undefined && path === owner.path) log(`note: ${f} belongs to the target ${saved.target} of this model. It was not replayed and stays`)
       return false
+    }
+    // one --cmd model can test several implementations: a pass of one says nothing about a case of another
+    if (saved.targetCmd !== undefined && typeof saved.targetPath === 'string' && saved.targetPath !== path && owner.code !== null) {
+      const code = resolve(owner.root, saved.targetPath)
+      if (existsSync(code) && !samePath(code, owner.code)) {
+        log(`note: ${f} is a case of ${saved.targetPath}, not of this --target-file. It was not replayed and stays`)
+        return false
+      }
     }
     if (owner.path === null || owner.file === null || typeof path !== 'string' || path === owner.path) return true
     const other = resolve(owner.root, path)

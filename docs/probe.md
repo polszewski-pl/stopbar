@@ -44,7 +44,7 @@ export default defineModel<{q: BoundedQueue<number>; model: number[]}>({
 
 ### One report per kind of failure
 
-PROBE groups the failing sequences by the check (`what`) and the action. Exceptions also differ by the first line of
+PROBE groups the failing sequences by the check (`what`) and the action. A failing teardown is grouped without the action. Exceptions also differ by the first line of
 their text, without numbers. Only the shortest sequence of a group is shrunk, and it keeps failing at the same check
 after the same action (a named invariant and a teardown can fail after any action). After that, groups with the same check and the
 same order of actions become one report.
@@ -65,8 +65,9 @@ crashes on a case is reported as such, because the crash can be the bug.
 
 A case belongs to the target by its name and by the path of its model (with `--cmd`, the first file in the command). It is also replayed when that path is gone,
 after a rename for example. PROBE names a case of another model with the same name and leaves it alone, as it does with
-files that it cannot read. `--regressions-only` skips the open cases. Do not start two runs with the same `--out` at the
-same time.
+files that it cannot read. When one `--cmd` model tests several implementations, name each with `--target-file`: a case
+is then replayed only against its own. `--regressions-only` skips the open cases. Do not start two runs with the same
+`--out` at the same time.
 
 To keep a case for good, move it to the regressions:
 
@@ -108,7 +109,7 @@ A run that the limit cut short never passes. Without a failure it is `INCOMPLETE
 A weaker model finds less, so a change to it needs the review that a changed test needs. Since 1.8.0, `stopbar init`
 counts the directory `probes` at the root of the repository and files named `*.probe.*` as tests. For a model in another place, and for a setup from an
 older release, a human adds the pattern to `paths.tests` in `config.json`. `probe` and `doctor` name a model that is not
-covered. With `--cmd`, that is the first file in the command. PROBE cannot name
+covered (`doctor`: of the runs since the last `init` or `reset`). With `--cmd`, that is the first file in the command. PROBE cannot name
 a model that the command does not mention, for example with `python -m`.
 
 A complete example with two mutants: [`examples/bounded-queue.probe.ts`](../examples/bounded-queue.probe.ts)
@@ -135,7 +136,8 @@ per line on stdout (NDJSON):
 
 - `mutant` is sent only with `--check-mutants`. `dir` is an empty scratch directory for each execution.
 - The name of an action is its field `t`, `op`, `type`, `kind`, `action`, `method`, `command`, `cmd`, `event` or
-  `name`, or the first word of a string. PROBE groups failures by it. All actions without such a field count as one.
+  `name`, the first word of a string, or the first element of an array. PROBE groups failures by it. All actions
+  without a name count as one.
 - Any answer can be `{"error":"<text>"}`. stdout is for the protocol only: print logs to stderr.
 - An exception of the code under test is a finding: catch it in `execute` and answer with a mismatch (the
   templates do this). A process that exits, closes stdout, prints a line that is not JSON or gives no answer within

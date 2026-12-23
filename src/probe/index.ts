@@ -189,9 +189,8 @@ async function share(t: Runnable, p: Part): Promise<unknown[]> {
       const x = await exec(t, run, dir)
       res.push({regression: f, seed: run.seed, ...x, ...(x.ok ? {} : {run})})
     } catch (e) {
-      // the model changed since: this case fails by name, and the rest still runs
-      if (!(e instanceof ProbeError)) throw e
-      res.push({regression: f, seed: run?.seed ?? 0, run, ok: false, mismatch: {step: -1, action: null, what: e instanceof AnsweredError ? CANNOT_REPLAY : PROGRAM_FAILED, expected: 'a sequence that this target can run', actual: e.message}})
+      // the model changed since, or the case breaks the target: it fails by name, and the rest still runs
+      res.push({regression: f, seed: run?.seed ?? 0, run, ok: false, mismatch: {step: -1, action: null, what: e instanceof AnsweredError ? CANNOT_REPLAY : PROGRAM_FAILED, expected: 'a sequence that this target can run', actual: e instanceof Error ? e.message : String(e)}})
     }
     clean(dir)
   }
@@ -312,11 +311,12 @@ async function probeWith(R: Resolved, o: ProbeOptions, log: (s: string) => void,
   if (!regs.length && !seeds.length) throw new ProbeError('no probe cases: specify --runs or a nonempty --regressions directory')
   mkdirSync(work, {recursive: true}); mkdirSync(out, {recursive: true})
   for (const f of readdirSync(work)) if (/^(run|reg|mut|worker)-/.test(f)) rmSync(join(work, f), {recursive: true, force: true, maxRetries: 5})
+  rmSync(join(out, 'summary.json'), {force: true}) // a run that stops with an error must not leave the result of another
   const replayInPlace = regDir !== null && samePath(regDir, out)
   const targetPath = R.file ? relPath(repoDir, R.file) : t.name, modelPath = R.model ? relPath(repoDir, R.model) : null
   // a failing regression leaves a copy in `out`: the regression itself is replayed, so the copy goes
   const kept = new Set(regs.map((f) => JSON.stringify(readRegression(f))))
-  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: modelPath, file: R.model, root: rootOf(repoDir)}, log).filter((f) => {
+  const open = replayInPlace || o.regressionsOnly ? [] : openCases(out, {name: t.name, path: modelPath, file: R.model, code: R.cmd !== undefined && R.file && !(R.model && samePath(R.file, R.model)) ? R.file : null, root: rootOf(repoDir)}, log).filter((f) => {
     if (!kept.has(JSON.stringify(readRegression(f)))) return true
     rmSync(f)
     return false

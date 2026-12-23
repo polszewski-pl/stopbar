@@ -6,7 +6,7 @@ import {existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSyn
 import {join, resolve} from 'node:path'
 import {after, test} from 'node:test'
 import {probe, ProbeError} from '../../dist/probe/index.js'
-import {actionName, groupFailures, Walk} from '../../dist/probe/failures.js'
+import {actionName, groupFailures, variantsOf, Walk} from '../../dist/probe/failures.js'
 import {removeDir, tempDir} from '../lib.ts'
 
 const root = tempDir('probe-reports'), CLI = resolve(import.meta.dirname, '../../bin/stopbar.mjs')
@@ -438,4 +438,44 @@ createInterface({input: process.stdin}).on('line', l => {
   await f.run({...base, runs: 1})
   const {ok, summary} = await f.run({...base, runs: 1, seed: 50, targetFile: code})
   assert.deepEqual([ok, summary.open?.failing], [false, 1])
+})
+
+test('a pass of another implementation behind the same --cmd does not close an open case', async () => {
+  const f = fixture('two-suts'), dir = join(f.out, '..'), server = join(dir, 'adapter.mjs')
+  for (const name of ['a', 'b']) writeFileSync(join(dir, `${name}.mjs`), `// ${name}`)
+  writeFileSync(server, `import {createInterface} from 'node:readline'
+createInterface({input: process.stdin}).on('line', l => {
+  const m = JSON.parse(l)
+  const r = m.op === 'info' ? {name: 'srv', description: 'd'} : m.op === 'generate' ? {seed: m.seed, actions: [{t: 'x'}]}
+    : process.argv[2] === 'b' || m.run.seed > 9 ? {ok: true, steps: 1, cov: {}} : {ok: false, mismatch: {step: 0, action: m.run.actions[0], what: 'w', expected: 0, actual: 1}}
+  process.stdout.write(JSON.stringify(r) + '\\n')
+})`)
+  const run = (name: string, seed: number) => f.run({target: undefined, cmd: `"${process.execPath}" "${server}" ${name}`, targetFile: join(dir, `${name}.mjs`), runs: 1, seed})
+  assert.equal((await run('a', 1)).ok, false)
+  const other = await run('b', 50)
+  assert.equal(other.ok, true)
+  assert.match(other.text, /repro-1\.json is a case of .*a\.mjs.*stays/)
+  const again = await run('a', 50)
+  assert.deepEqual([again.ok, again.summary.open?.failing], [false, 1])
+})
+
+test('long values are cut where the nearest other value differs, and equal values look equal', () => {
+  const x = 'x'.repeat(900), m = (seed: number, actual: string) => ({seed, mismatch: {step: 0, action: 'get', what: 'v', expected: x, actual}})
+  const texts = variantsOf([m(1, x + 'TOP'), m(2, x + 'TOP'), m(3, x + 'b' + x + 'ONE'), m(4, x + 'b' + x + 'TWO')]).map(v => v.text)
+  assert.ok(texts[0].includes('TOP') && texts.some(t => t.includes('ONE')) && texts.some(t => t.includes('TWO')))
+  assert.equal(new Set(texts.map(t => t.slice(t.indexOf('(expected')))).size, 1)
+  const many = Array.from({length: 130_000}, (_, i) => m(i, x.slice(0, 200) + i))
+  assert.equal(variantsOf(many).length, many.length)
+})
+
+test('a saved case that makes the target throw fails alone, and an aborted run leaves no old summary', async () => {
+  const f = fixture('throws')
+  f.write(plain("[{t: 'get'}]", "run => { if (run.seed > 90) throw Error('broken target'); return null }"))
+  assert.equal((await f.run({runs: 1})).ok, true)
+  writeFileSync(join(f.out, 'repro-99.json'), JSON.stringify({target: 'plain', run: {seed: 99, actions: [{t: 'old'}]}}))
+  const {summary, text} = await f.run({runs: 3})
+  assert.deepEqual([summary.passed, summary.failed], [3, 1])
+  assert.match(text, /repro-99\.json\): the program failed: broken target/)
+  await assert.rejects(f.run({runs: 1, seed: 95}))
+  assert.equal(existsSync(join(f.out, 'summary.json')), false)
 })

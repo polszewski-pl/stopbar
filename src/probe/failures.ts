@@ -48,11 +48,17 @@ export function groupFailures<F extends Failure>(failures: F[]): Group<F>[] {
 
 const oneLine = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? 'undefined').replace(/\s+/g, ' ')
 const common = (a: string, b: string) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return i }
-/** `text`, or 200 characters of a long one around position `from`, where it differs from the other values. */
+/** `text`, or 200 characters of a long one around position `from`. */
 function excerpt(text: string, from: number): string {
   if (text.length <= 200) return text
   const start = from < 150 ? 0 : Math.min(from, text.length - 1) - 50
   return `${start ? '...' : ''}${text.slice(start, start + 200)}${start + 200 < text.length ? '...' : ''}`
+}
+/** The text to show for each value: a long one is cut where it differs from the most similar other value. In sorted
+ *  order that value is a neighbor. */
+function excerpts(values: string[]): Map<string, string> {
+  const sorted = [...new Set(values)].sort()
+  return new Map(sorted.map((v, i) => [v, excerpt(v, Math.max(i ? common(v, sorted[i - 1]) : 0, i + 1 < sorted.length ? common(v, sorted[i + 1]) : 0))]))
 }
 /** How the sequences of one group failed: the same check can hide two bugs with different values. `seed`: the first
  *  random sequence that failed this way. `file`: a saved case, when no random sequence did. */
@@ -69,14 +75,12 @@ export function variantsOf(members: Failure[]): Variant[] {
     if (regression === undefined) v.seed ??= seed
     else v.file ??= regression
   }
-  const all = [...found.values()].sort((a, b) => b.count - a.count), top = all[0]
-  // a long value is shown where it differs from the most frequent one, and that one where another leaves it last
-  const cut = (v: Found, k: 'actual' | 'expected') =>
-    excerpt(v[k], v !== top ? common(v[k], top[k]) : v[k].length <= 200 ? 0 : Math.max(0, ...all.filter((x) => x[k] !== v[k]).map((x) => common(v[k], x[k]))))
+  const all = [...found.values()].sort((a, b) => b.count - a.count)
+  const cut = {actual: excerpts(all.map((v) => v.actual)), expected: excerpts(all.map((v) => v.expected))}
   const shapes = new Set<string>(), fresh: Variant[] = [], rest: Variant[] = []
   for (const v of all) {
     const shape = (v.at + v.actual + v.expected).replace(NUMBERS, '#')
-    ;(shapes.has(shape) ? rest : fresh).push({text: `${v.at}: ${cut(v, 'actual')} (expected ${cut(v, 'expected')})`, count: v.count, ...(v.seed === undefined ? {file: v.file} : {seed: v.seed})})
+    ;(shapes.has(shape) ? rest : fresh).push({text: `${v.at}: ${cut.actual.get(v.actual)} (expected ${cut.expected.get(v.expected)})`, count: v.count, ...(v.seed === undefined ? {file: v.file} : {seed: v.seed})})
     shapes.add(shape)
   }
   return [...fresh, ...rest]
