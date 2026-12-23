@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.8.0] (unreleased)
+## [1.8.0] (2026-12-23)
 
 - Report each kind of `probe` failure once, with the number of sequences, their seeds and the different values behind the same check. Before, every failing seed was shrunk and reported on its own. `summary.json` has the groups in `failures`, and `failed` still counts sequences.
 - Keep the action of a failure while shrinking. Before, a reproduction could end with another action that fails at the same check.

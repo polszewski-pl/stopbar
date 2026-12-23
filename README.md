@@ -25,7 +25,7 @@ Use Bash or Git Bash. Start in a fresh temporary directory and stop if any setup
 work=$(mktemp -d) && git init "$work/stopbar-demo" && cd "$work/stopbar-demo"
 npm init -y
 echo node_modules/ > .gitignore
-npm install --save-dev stopbar@1.7.0
+npm install --save-dev stopbar@1.8.0
 echo 'module.exports = 42' > answer.cjs
 echo "require('node:assert/strict').equal(require('./answer.cjs'), 42)" > answer.test.cjs
 git add .gitignore package*.json answer*.cjs
@@ -58,7 +58,7 @@ The report goes back to `run_build`. The same check Git runs before a commit exi
 Start in a trusted checkout. Replace the two npm commands below with your actual build and **full** test commands. Check existing hooks first. This example installs Codex hooks and Git's pre-commit and pre-push hooks.
 
 ```sh
-npm install --save-dev stopbar@1.7.0
+npm install --save-dev stopbar@1.8.0
 npx stopbar init --hooks codex,git --require-run --build "npm run build" --test "npm test"
 npx stopbar doctor --canary
 ```
