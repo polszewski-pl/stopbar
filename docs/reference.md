@@ -335,7 +335,7 @@ stopbar approve-tests --from ../reviewed-worktree
 Stopbar compares the digests. They are equal only for the same base ref, the same base tree and the same protected
 changes. It accepts approvals since the last `init` or `reset` of the source whose journal passes the chain check, and
 writes `carriedFrom` with the hash of the source entry to the journal of this worktree. It refuses an approval by
-revision alone, a different change and a moved base. Then review the changes here. The main checkout
+revision alone, one given with Stopbar 1.6, a different change and a moved base. Then review the changes here. The main checkout
 of a submodule or of a repository with a separate Git directory cannot be the source. The gates are not carried: each
 worktree runs its own build and tests. The agent hooks block this command for the agent, like every approval.
 

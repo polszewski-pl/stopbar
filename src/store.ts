@@ -34,7 +34,8 @@ const RUN_KEYS: readonly string[] = ['id', 'rev', 'snapshot', 'via', 'ambiguous'
 /** `journalHead` (since 1.3.0, optional: a state.json written before it has none): the hash of the last entry of
  *  events.jsonl this state knows. A field of the wrapper, no kernel field: writeState sets it, no caller does. */
 export type Saved = {version: 3; kernel: KState; snapshot: string; params: {maxRetries: number; cap: number}; runs?: Runs; journalHead?: string; pushClaim?: PushClaim
-  /** Since 1.7.0: a new value for every init and reset. An approval names it, so that an interrupted reset ends it too. */
+  /** Since 1.7.0: set at the first approval by digest and gone after init and reset. Every approval names it, so that an
+   *  interrupted reset ends the earlier ones too. */
   epoch?: string
   /** `tree` and `changes` (since 1.7.0): the base tree and one hash per approved change, only to say what differs later. */
   review?: {digest: string; protectedHash: string; tree?: string; changes?: string[]}

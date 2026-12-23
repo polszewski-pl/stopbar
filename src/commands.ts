@@ -23,7 +23,7 @@ function freshWithSnap(r: Repo, c: Config): {s: Saved; snap: Snap} {
   const params = {maxRetries: c.maxRetries, cap: c.cap}
   const snap = snapshot(r)
   markCounted(r)
-  return {s: {version: KERNEL_VERSION, kernel: initKernel(params), snapshot: snap.id, params, epoch: randomBytes(32).toString('hex')}, snap}
+  return {s: {version: KERNEL_VERSION, kernel: initKernel(params), snapshot: snap.id, params}, snap}
 }
 export const fresh = (r: Repo, c: Config): Saved => freshWithSnap(r, c).s
 
@@ -79,7 +79,8 @@ function approveStep(r: Repo, s: Saved, rev: number, extra: Record<string, unkno
 /** Approves the counted comparison of `report` and writes the state. The caller holds the lock and checked the digest. */
 export function bindApproval(r: Repo, s: Saved, report: ReturnType<typeof testReview>, extra: Record<string, unknown> = {}): Out {
   const {digest, protectedHash, tree, reviewRevision} = report
-  const res = approveStep(r, s, reviewRevision, {reviewDigest: digest, reviewTree: tree, ...(s.epoch ? {epoch: s.epoch} : {}), ...extra}, () => {
+  s.epoch ??= randomBytes(32).toString('hex')
+  const res = approveStep(r, s, reviewRevision, {reviewDigest: digest, reviewTree: tree, epoch: s.epoch, ...extra}, () => {
     s.review = {digest, protectedHash, tree, changes: reviewedChanges(report)}
     delete s.approvedChanges
   })

@@ -24,14 +24,14 @@ function sourceWorktree(target: Repo, path: string): Repo | undefined {
   return relative(source.stateDir, target.stateDir) ? source : undefined
 }
 
-/** The approvals by digest since the last init or reset. Undefined: the journal and its state do not agree. */
+/** The approvals by digest since the last init or reset, without those of 1.6.x, which name no epoch. Undefined: the journal and its state do not agree. */
 function approvalsOf(source: Repo): EventEntry[] | undefined {
   const {journalHead, epoch} = readState(source)
   const chain = verifyJournal(readFileSync(paths(source).events), journalHead)
   if (chain.status !== 'ok' || !chain.stateBound || chain.afterStateHead) return
   const log = readEvents(source)
   const start = log.events.findLastIndex(e => e.source === 'human:init' || e.source === 'human:reset')
-  return log.events.slice(start + 1).filter(e => e.source === 'human:approve-tests' && e.decision === 'ALLOW' && typeof e.reviewDigest === 'string' && e.epoch === epoch)
+  return log.events.slice(start + 1).filter(e => e.source === 'human:approve-tests' && e.decision === 'ALLOW' && typeof e.reviewDigest === 'string' && epoch !== undefined && e.epoch === epoch)
 }
 
 export function carryApproval(from: string, dir = process.cwd()): Out {

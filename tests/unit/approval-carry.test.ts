@@ -120,6 +120,16 @@ test('an interrupted reset or init ends the earlier approvals too', t => {
   }
 })
 
+test('an approval without the marker of 1.7 is refused, and the next approval there can be reused', t => {
+  const {one, two} = stacked(t)
+  const file = join(one.stateDir(), 'state.json'), {epoch, ...saved} = JSON.parse(readFileSync(file, 'utf8'))
+  assert.match(epoch, /^[0-9a-f]{64}$/)
+  writeFileSync(file, JSON.stringify(saved))
+  refused(two, one.cwd, /no approval of this comparison/)
+  one.approve()
+  assert.match(two.ok('approve-tests', '--from', one.cwd), /reused from/)
+})
+
 test('a source that another repository has replaced is refused', t => {
   const {main, one, two} = stacked(t)
   main.git('worktree', 'lock', one.cwd)
